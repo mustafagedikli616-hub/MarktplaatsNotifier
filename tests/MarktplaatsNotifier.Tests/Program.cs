@@ -48,6 +48,14 @@ try
     Check("Case-insensitive duplicate check", sl.Add("TEST ITEM;50").StartsWith("⚠️"));
     Check("Case-insensitive Remove", sl.Remove("TEST ITEM", out string remKey).StartsWith("🗑️") && remKey == "test item");
 
+    // Duplicate lines in searches.txt should warn & skip instead of failing startup
+    string dupDir = Path.Combine(simDir, "dup_test");
+    Directory.CreateDirectory(dupDir);
+    File.WriteAllText(Path.Combine(dupDir, "searches.txt"), "ddr5 32gb;65;322\nDDR5 32GB;90;322\nrtx 4070;300;322\n");
+    SearchList dupList = new SearchList(dupDir);
+    Check("Duplicate line in searches.txt warns & skips without crashing Load()",
+        dupList.Load() == "" && dupList.Rules.Count == 2 && dupList.Rules["ddr5 32gb"].MaxPrice == 65);
+
     Console.WriteLine("\n=== 2. Filters (Negation, MatchesSearch, Description Price) ===");
     string[] monSkip = { "barst", "gebarsten", "strepen", "waterschade" };
     Check("Catches barst after 'geen beeld'", Filters.FindBadFault("Monitor geen beeld met barst in scherm", monSkip) == "barst");
@@ -158,6 +166,28 @@ try
         Check("Handles >int.MaxValue priceCents without overflow", Math.Abs(ad.Price - 99999999.0) < 0.01);
         Check("Handles null cityName & attribute safely", ad.City == "Onbekend" && ad.Condition == "" && ad.PhotoUrls.Count == 2);
     }
+
+    string minBidZeroJson = """{"itemId":"m2499999998","title":"DDR5 32GB 6000MHz","priceInfo":{"priceCents":0,"priceType":"MIN_BID"},"location":{"distanceMeters":2000,"cityName":"Utrecht"}}""";
+    using (JsonDocument doc = JsonDocument.Parse(minBidZeroJson))
+    {
+        Listing ad = Listing.FromJson(doc.RootElement);
+        Check("MIN_BID with priceCents 0 parses as Price 0 / 'Bieden' (caught after page fetch)",
+            ad.PriceType == "MIN_BID" && ad.Price == 0 && ad.PriceText == "Bieden");
+    }
+
+    string minBidJson = """{"itemId":"m2499999999","title":"DDR5 32GB 6000MHz","priceInfo":{"priceCents":70000,"priceType":"MIN_BID"},"location":{"distanceMeters":2000,"cityName":"Utrecht"}}""";
+    using (JsonDocument doc = JsonDocument.Parse(minBidJson))
+    {
+        Listing ad = Listing.FromJson(doc.RootElement);
+        Check("MIN_BID with priceCents 70000 parses as €700 ('Bieden vanaf €700')",
+            ad.PriceType == "MIN_BID" && ad.Price == 700 && ad.PriceText == "Bieden vanaf €700");
+    }
+
+    SearchScheduler sched = new SearchScheduler();
+    sched.Done("ddr5 32gb", foundNew: false, urgent: true, night: false, quiet: false, coveredByFirehose: true);
+    int backupSec = sched.SecondsUntil("ddr5 32gb");
+    Check("SearchScheduler spaces firehose-covered searches to ~15 min backup (±20% jitter)",
+        backupSec >= 700 && backupSec <= 1100);
 
     ListingHistory hist = new ListingHistory(simDir);
     Listing dropAd = new Listing { Id = "m1001", Title = "Odyssey", SellerName = "Jan", CategoryId = 322, Price = 80 };

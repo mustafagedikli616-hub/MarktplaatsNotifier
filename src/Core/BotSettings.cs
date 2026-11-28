@@ -12,7 +12,7 @@ public class BotSettings
     public bool SkipLikelyBusinesses { get; set; } = false;
     public bool SkipHighDescriptionPrice { get; set; } = true;
     public bool FastCategoryMode { get; set; } = true;
-    public bool EnableTweakers { get; set; } = true;
+    public bool EnableTweakers { get; set; } = false;
     public bool EnableTweedehands { get; set; } = true;
     public bool EnableCoolblue { get; set; } = true;
     public bool EnableVinted { get; set; } = false;

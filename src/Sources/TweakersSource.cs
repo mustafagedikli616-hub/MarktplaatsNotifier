@@ -29,6 +29,14 @@ public class TweakersSource
     private bool firstRunDone = false;
     private readonly HashSet<string> seenFeedIds = new HashSet<string>();
 
+    public int Consecutive403s { get; private set; }
+
+    public void ResetBlockCounter()
+    {
+        Consecutive403s = 0;
+        blockedUntil = DateTime.MinValue;
+    }
+
     public async Task<List<Listing>> FetchNewIfDueAsync(HttpClient client, TimeSpan interval)
     {
         List<Listing> result = new List<Listing>();
@@ -49,6 +57,10 @@ public class TweakersSource
                 using HttpResponseMessage resp = await client.SendAsync(req);
                 if (resp.StatusCode == HttpStatusCode.Forbidden || resp.StatusCode == HttpStatusCode.TooManyRequests)
                 {
+                    if (resp.StatusCode == HttpStatusCode.Forbidden)
+                    {
+                        Consecutive403s++;
+                    }
                     blockedUntil = DateTime.Now.AddMinutes(30);
                     BotLog.Write($"Tweakers RSS returned {(int)resp.StatusCode}: pausing Tweakers checks for 30 min.");
                     return result;
@@ -60,6 +72,7 @@ public class TweakersSource
                     if (body.Contains("<rss", StringComparison.OrdinalIgnoreCase) ||
                         body.Contains("<feed", StringComparison.OrdinalIgnoreCase))
                     {
+                        Consecutive403s = 0;
                         xml = body;
                         break;
                     }

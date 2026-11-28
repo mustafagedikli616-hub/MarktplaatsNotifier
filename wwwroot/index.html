@@ -1294,7 +1294,7 @@ let state = {
     skipLikelyBusinesses: false,
     skipHighDescriptionPrice: true,
     fastCategoryMode: true,
-    enableTweakers: true,
+    enableTweakers: false,
     enableTweedehands: true,
     enableCoolblue: true,
     enableVinted: true,
@@ -1713,7 +1713,7 @@ function renderSettings() {
   document.getElementById("setSkipBiz").checked = !!s.skipLikelyBusinesses;
   document.getElementById("setSkipDescPrice").checked = !!s.skipHighDescriptionPrice;
   document.getElementById("setFastCat").checked = s.fastCategoryMode !== false;
-  document.getElementById("setTweakers").checked = s.enableTweakers !== false;
+  document.getElementById("setTweakers").checked = !!s.enableTweakers;
   document.getElementById("setTweedehands").checked = s.enableTweedehands !== false;
   document.getElementById("setCoolblue").checked = s.enableCoolblue !== false;
   document.getElementById("setVinted").checked = !!s.enableVinted;

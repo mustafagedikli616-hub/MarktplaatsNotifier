@@ -239,7 +239,8 @@ Dictionary<int, string> categoryNames = new Dictionary<int, string>();
 Dictionary<string, (DateTime FetchedAt, string Json)> searchCache =
     new Dictionary<string, (DateTime, string)>(StringComparer.OrdinalIgnoreCase);
 Dictionary<string, long> newestIdPerCategory = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
-Dictionary<string, DateTime> lastCategoryCheck = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+Dictionary<string, DateTime> nextCategoryCheck = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+Dictionary<string, double> categoryWaitSeconds = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
 
 UserSession owner = new UserSession(
     ownerChatId,
@@ -974,6 +975,15 @@ async Task<(bool NotFound, bool Reserved)> AddPageDetails(Listing ad, bool alsoP
                 ad.Price = cents / 100.0;
             }
         }
+        else if (ad.Price == 0 && ad.PriceType == "MIN_BID")
+        {
+            string centsStr = FindInText(html, """priceCents":(\d+)""");
+            if (long.TryParse(centsStr, out long cents) && cents > 0)
+            {
+                ad.Price = cents / 100.0;
+                ad.PriceText = $"Bieden vanaf {Listing.FormatEuro(ad.Price)}";
+            }
+        }
 
         string stats = FindInText(html, """stats":\{([^}]*)\}""");
         string views = FindInText(stats, """viewCount":(\d+)""");
@@ -1183,6 +1193,14 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
         return false;
     }
 
+    if (!isMarktplaats && !Filters.MatchesSearch(rule.Query, ad))
+    {
+        user.Digest.RecordFilteredOut();
+        user.Stats.RecordFiltered(rule.Query);
+        user.Feed.RecordSkipped(ad, rule.Query, "Title/snippet doesn't match search", "other");
+        return false;
+    }
+
     string[] globalSkip = user.Blocklist.GetGlobalSkipWordsArray();
     string initialText = ad.Title + ". " + ad.Description;
     string badWord = Filters.FindBadFault(initialText, rule.SkipWords);
@@ -1207,12 +1225,45 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
         return false;
     }
 
+    if (ad.Price == 0 && rule.MaxPrice > 0 && user.Settings.SkipHighDescriptionPrice)
+    {
+        double earlyMentioned = Filters.ExtractMentionedPrice(ad.Description);
+        if (earlyMentioned > rule.MaxPrice * 1.35)
+        {
+            BotLog.Write($"Skipped (snippet mentions {Listing.FormatEuro(earlyMentioned)} > max €{rule.MaxPrice}): {ad.Title}");
+            user.Digest.RecordFilteredOut();
+            user.Stats.RecordFiltered(rule.Query);
+            user.Feed.RecordSkipped(ad, rule.Query, $"Description mentions {Listing.FormatEuro(earlyMentioned)}", "price");
+            return false;
+        }
+    }
+
+    string earlyOldCpu = Filters.FindOldCpu(ad, rule.Query);
+    if (earlyOldCpu != "")
+    {
+        BotLog.Write($"Skipped (old CPU '{earlyOldCpu}'): {ad.Title}");
+        user.Digest.RecordFilteredOut();
+        user.Stats.RecordFiltered(rule.Query);
+        user.Feed.RecordSkipped(ad, rule.Query, $"Old CPU: {earlyOldCpu}", "other");
+        return false;
+    }
+
     bool isNearby = ad.DistanceKm >= 0 && ad.DistanceKm <= user.PickupKm;
     if (!ad.CanShip && !isNearby)
     {
         user.Digest.RecordFilteredOut();
         user.Stats.RecordFiltered(rule.Query);
         user.Feed.RecordSkipped(ad, rule.Query, $"Pickup only ({ad.DistanceKm} km > {user.PickupKm} km)", "other");
+        return false;
+    }
+
+    bool isRetailOutlet = ad.Source.Equals("Coolblue Tweedekans", StringComparison.OrdinalIgnoreCase);
+    if (!isRetailOutlet && user.Settings.SkipLikelyBusinesses && BusinessFilter.Score(ad) >= 2)
+    {
+        BotLog.Write($"Skipped (likely business): {ad.Title}");
+        user.Digest.RecordFilteredOut();
+        user.Stats.RecordFiltered(rule.Query);
+        user.Feed.RecordSkipped(ad, rule.Query, "Likely business (BusinessFilter)", "business");
         return false;
     }
 
@@ -1237,6 +1288,15 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
     if (isMarktplaats)
     {
         await AddPageDetails(ad);
+    }
+
+    if (ad.Price > rule.MaxPrice)
+    {
+        BotLog.Write($"Skipped (page price {Listing.FormatEuro(ad.Price)} > max €{rule.MaxPrice}): {ad.Title}");
+        user.Digest.RecordFilteredOut();
+        user.Stats.RecordFiltered(rule.Query);
+        user.Feed.RecordSkipped(ad, rule.Query, $"Over max price ({Listing.FormatEuro(ad.Price)} > €{rule.MaxPrice})", "price");
+        return false;
     }
 
     if (ad.HighestBid > rule.MaxPrice && rule.MaxPrice > 0)
@@ -1286,7 +1346,6 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
         return false;
     }
 
-    bool isRetailOutlet = ad.Source.Equals("Coolblue Tweedekans", StringComparison.OrdinalIgnoreCase);
     ad.LikelyBusiness = !isRetailOutlet && BusinessFilter.Score(ad) >= 2;
     if (ad.LikelyBusiness && user.Settings.SkipLikelyBusinesses)
     {
@@ -1462,6 +1521,10 @@ int userTurnOffset = 0;
             continue;
         }
 
+        candidate.Scheduler.EnsureFirehoseBackupScheduled(
+            candidate.SearchList.GetRulesSnapshot(),
+            candidate.Settings.FastCategoryMode);
+
         string due = candidate.Scheduler.NextDue(candidate.SearchList.GetKeysSnapshot());
         if (due != "")
         {
@@ -1493,18 +1556,19 @@ async Task CheckCategoryFirehose()
         }
     }
 
+    bool isNight = Filters.IsNight(owner.Settings);
     foreach (string cat in activeCategories)
     {
-        DateTime lastCheck = lastCategoryCheck.GetValueOrDefault(cat, DateTime.MinValue);
-        if (DateTime.Now - lastCheck < TimeSpan.FromSeconds(38))
+        DateTime nextDue = nextCategoryCheck.GetValueOrDefault(cat, DateTime.MinValue);
+        if (DateTime.Now < nextDue)
         {
             continue;
         }
 
-        lastCategoryCheck[cat] = DateTime.Now;
         bool quiet = !newestIdPerCategory.ContainsKey(cat);
         long newest = newestIdPerCategory.GetValueOrDefault(cat, 0);
         long highest = newest;
+        bool foundNewInCat = false;
 
         try
         {
@@ -1525,6 +1589,8 @@ async Task CheckCategoryFirehose()
                 {
                     continue;
                 }
+
+                foundNewInCat = true;
 
                 foreach (UserSession u in userManager.AllUsers)
                 {
@@ -1562,6 +1628,25 @@ async Task CheckCategoryFirehose()
             await HandleError($"category {cat}", ex);
         }
 
+        // Calmer adaptive firehose: ~45s active, backs off up to ~2 min when quiet, ~2-3 min at night (±20% jitter)
+        double waitSec;
+        if (isNight)
+        {
+            waitSec = 150; // ~2 to 3 min with ±20% jitter
+        }
+        else if (foundNewInCat || quiet)
+        {
+            waitSec = 45;
+        }
+        else
+        {
+            double prev = categoryWaitSeconds.GetValueOrDefault(cat, 45);
+            waitSec = Math.Min(120, Math.Max(45, prev * 1.35));
+        }
+
+        categoryWaitSeconds[cat] = waitSec;
+        nextCategoryCheck[cat] = DateTime.Now.AddSeconds(SearchScheduler.ApplyJitter(waitSec));
+
         // At most one category firehose fetch per loop cycle so we never burst Marktplaats
         return;
     }
@@ -1575,7 +1660,21 @@ async Task CheckTweakersFeed()
         return;
     }
 
-    List<Listing> newAds = await tweakersSource.FetchNewIfDueAsync(otherSitesClient, TimeSpan.FromSeconds(60));
+    List<Listing> newAds = await tweakersSource.FetchNewIfDueAsync(otherSitesClient, TimeSpan.FromMinutes(5));
+    if (tweakersSource.Consecutive403s >= 3)
+    {
+        foreach (UserSession u in userManager.AllUsers)
+        {
+            if (u.Settings.EnableTweakers)
+            {
+                u.Settings.EnableTweakers = false;
+                u.Settings.Save();
+            }
+        }
+        tweakersSource.ResetBlockCounter();
+        BotLog.Write("Tweakers returned 403 three times in a row — auto-disabled Tweakers in settings (re-enable in /settings on a home IP).");
+        return;
+    }
     foreach (Listing ad in newAds)
     {
         foreach (UserSession u in userManager.AllUsers)
@@ -1704,22 +1803,17 @@ async Task CheckExtraSources()
         }
     }
 
-    // 2. 2dehands.be: if any search has the explicit '2dehands' flag, poll only those;
-    // otherwise fall back to eligible GPUs/CPUs/RAM with strict 85% cap (at most 1 request every 25s).
-    bool hasExplicit2dehands = CollectActiveRules(s => s.EnableTweedehands, r => r.Tweedehands).Count > 0;
-    Func<SearchRule, bool> beRuleFilter = hasExplicit2dehands
-        ? r => r.Tweedehands
-        : TweedehandsSource.IsEligibleRule;
-    List<SearchRule> beRules = CollectActiveRules(s => s.EnableTweedehands, beRuleFilter);
+    // 2. 2dehands.be: flagged searches only ('2dehands'), 1 search every ~3 min, shipped, strict 85% cap.
+    List<SearchRule> beRules = CollectActiveRules(s => s.EnableTweedehands, r => r.Tweedehands);
     if (beRules.Count > 0)
     {
         var (beQuery, beAds) = await tweedehandsSource.FetchNextDueAsync(
-            otherSitesClient, beRules, TimeSpan.FromSeconds(25), TimeSpan.FromMinutes(4));
+            otherSitesClient, beRules, TimeSpan.FromMinutes(3), TimeSpan.FromMinutes(10));
         await DispatchQueryResults(
             beQuery,
             beAds,
             s => s.EnableTweedehands,
-            (ad, r) => beRuleFilter(r) &&
+            (ad, r) => r.Tweedehands &&
                        ad.CanShip &&
                        ad.Price > 0 &&
                        ad.Price <= TweedehandsSource.StrictMaxPrice(r.MaxPrice),
@@ -1846,7 +1940,8 @@ while (true)
             await HandleError(rule.Query, ex);
         }
 
-        activeUser.Scheduler.Done(search, foundNew, rule.Urgent, Filters.IsNight(activeUser.Settings), quiet);
+        bool coveredByFirehose = activeUser.Settings.FastCategoryMode && rule.Category != "";
+        activeUser.Scheduler.Done(search, foundNew, rule.Urgent, Filters.IsNight(activeUser.Settings), quiet, coveredByFirehose);
         await PollTelegramUpdates();
         await DelayWithCommands(limiter.NextDelayWithJitterMs());
     }

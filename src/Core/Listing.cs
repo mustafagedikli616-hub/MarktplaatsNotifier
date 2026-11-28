@@ -65,6 +65,27 @@ public class Listing
         return "€" + (cents / 100.0).ToString("0.00", CultureInfo.InvariantCulture);
     }
 
+    private static long TryReadCents(JsonElement obj, string propertyName)
+    {
+        if (!obj.TryGetProperty(propertyName, out JsonElement el))
+        {
+            return 0;
+        }
+
+        if (el.ValueKind == JsonValueKind.Number && el.TryGetInt64(out long num))
+        {
+            return Math.Max(0, num);
+        }
+
+        if (el.ValueKind == JsonValueKind.String &&
+            long.TryParse(el.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsed))
+        {
+            return Math.Max(0, parsed);
+        }
+
+        return 0;
+    }
+
     public static Listing FromJson(JsonElement json)
     {
         Listing ad = new Listing();
@@ -110,18 +131,12 @@ public class Listing
 
         if (json.TryGetProperty("priceInfo", out JsonElement priceInfo) && priceInfo.ValueKind == JsonValueKind.Object)
         {
-            long priceCents = 0;
-            if (priceInfo.TryGetProperty("priceCents", out JsonElement priceCentsElement) &&
-                priceCentsElement.ValueKind == JsonValueKind.Number &&
-                priceCentsElement.TryGetInt64(out long parsedCents))
-            {
-                priceCents = parsedCents;
-            }
-
-            ad.Price = priceCents / 100.0;
+            long priceCents = TryReadCents(priceInfo, "priceCents");
             string priceType = priceInfo.TryGetProperty("priceType", out JsonElement priceTypeElement)
                 ? priceTypeElement.GetString() ?? ""
                 : "";
+
+            ad.Price = priceCents / 100.0;
             ad.PriceType = priceType;
             ad.PriceText = FormatEuro(ad.Price);
 

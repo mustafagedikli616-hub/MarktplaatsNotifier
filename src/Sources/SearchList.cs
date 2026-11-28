@@ -292,7 +292,8 @@ public class SearchList
 
             if (parsed.ContainsKey(rule!.Query))
             {
-                return $"Line {lineNumber} in searches.txt: \"{rule.Query}\" is in the file twice. Remove one of them.";
+                BotLog.Write($"Warning: line {lineNumber} in searches.txt duplicates \"{rule.Query}\" — skipping duplicate.");
+                continue;
             }
 
             parsed.Add(rule.Query, rule);
