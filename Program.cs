@@ -434,14 +434,68 @@ userManager = new UserManager(
 
 userManager.LoadInvitedUsers();
 
+string watermarkPath = Path.Combine(AppFiles.DataDirectory, "watermarks.json");
+DateTime lastWatermarkSave = DateTime.MinValue;
+
+void LoadWatermarks()
+{
+    try
+    {
+        if (!File.Exists(watermarkPath)) return;
+        if (DateTime.Now - File.GetLastWriteTime(watermarkPath) > TimeSpan.FromHours(3))
+        {
+            BotLog.Write("watermarks.json is older than 3h, starting with a fresh baseline.");
+            return;
+        }
+        WatermarkData? data = JsonSerializer.Deserialize<WatermarkData>(File.ReadAllText(watermarkPath));
+        if (data == null) return;
+        foreach (var kv in data.Categories) newestIdPerCategory[kv.Key] = kv.Value;
+        foreach (UserSession u in userManager.AllUsers)
+        {
+            if (data.Searches.TryGetValue(u.ChatId.ToString(), out var perSearch))
+            {
+                foreach (var kv in perSearch) u.NewestIdPerSearch[kv.Key] = kv.Value;
+            }
+        }
+        BotLog.Write($"Restored watermarks ({data.Categories.Count} categories): catching up on downtime ads.");
+    }
+    catch (Exception ex)
+    {
+        BotLog.Write($"Couldn't read watermarks.json: {ex.Message}");
+    }
+}
+
+void SaveWatermarks(bool force = false)
+{
+    if (!force && DateTime.Now - lastWatermarkSave < TimeSpan.FromMinutes(1)) return;
+    lastWatermarkSave = DateTime.Now;
+    try
+    {
+        WatermarkData data = new WatermarkData { Categories = new Dictionary<string, long>(newestIdPerCategory) };
+        foreach (UserSession u in userManager.AllUsers)
+        {
+            data.Searches[u.ChatId.ToString()] = new Dictionary<string, long>(u.NewestIdPerSearch);
+        }
+        string tmp = watermarkPath + ".tmp";
+        File.WriteAllText(tmp, JsonSerializer.Serialize(data));
+        File.Move(tmp, watermarkPath, overwrite: true);
+    }
+    catch (Exception ex)
+    {
+        BotLog.Write($"Couldn't save watermarks.json: {ex.Message}");
+    }
+}
+
+LoadWatermarks();
+
 using WebDashboard webDashboard = new WebDashboard(owner, hints, limiter, startedAt, CheckSearchNow, LookupMarketPrice);
 webDashboard.Start();
 BotLog.OnWrite += () => webDashboard.BroadcastUpdate();
 
-using PosixSignalRegistration ctrlC = PosixSignalRegistration.Create(PosixSignal.SIGINT, _ => userManager.SaveAllUsers());
-using PosixSignalRegistration stop = PosixSignalRegistration.Create(PosixSignal.SIGTERM, _ => userManager.SaveAllUsers());
-using PosixSignalRegistration hangup = PosixSignalRegistration.Create(PosixSignal.SIGHUP, _ => userManager.SaveAllUsers());
-AppDomain.CurrentDomain.ProcessExit += (_, _) => userManager.SaveAllUsers();
+using PosixSignalRegistration ctrlC = PosixSignalRegistration.Create(PosixSignal.SIGINT, _ => { userManager.SaveAllUsers(); SaveWatermarks(force: true); });
+using PosixSignalRegistration stop = PosixSignalRegistration.Create(PosixSignal.SIGTERM, _ => { userManager.SaveAllUsers(); SaveWatermarks(force: true); });
+using PosixSignalRegistration hangup = PosixSignalRegistration.Create(PosixSignal.SIGHUP, _ => { userManager.SaveAllUsers(); SaveWatermarks(force: true); });
+AppDomain.CurrentDomain.ProcessExit += (_, _) => { userManager.SaveAllUsers(); SaveWatermarks(force: true); };
 
 try
 {
@@ -1668,6 +1722,7 @@ async Task CheckCategoryFirehose()
             }
 
             newestIdPerCategory[cat] = highest;
+            SaveWatermarks();
         }
         catch (Exception ex)
         {
@@ -1977,6 +2032,7 @@ while (true)
             }
 
             activeUser.NewestIdPerSearch[search] = highestThisCheck;
+            SaveWatermarks();
 
             activeUser.History.SaveIfNeeded();
             activeUser.Stats.SaveIfNeeded();
