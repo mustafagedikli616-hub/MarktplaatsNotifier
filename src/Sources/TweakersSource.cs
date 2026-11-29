@@ -1,5 +1,7 @@
 using System.Globalization;
 using System.Net;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
 
@@ -15,7 +17,7 @@ public class TweakersSource
     };
 
     private static readonly Regex PriceRegex = new Regex(
-        @"€\s*(\d{1,5})(?:[.,](\d{2}|-))?",
+        @"€\s*(\d{1,3}(?:\.\d{3})+|\d{1,5})(?!\d)(?:[.,](\d{2}|-)(?!\d))?",
         RegexOptions.Compiled);
 
     private static readonly Regex IdRegex = new Regex(
@@ -156,7 +158,7 @@ public class TweakersSource
                 Match idMatch = IdRegex.Match(link);
                 string id = idMatch.Success
                     ? "tw" + idMatch.Groups[1].Value
-                    : "tw" + Math.Abs(guid.GetHashCode()).ToString(CultureInfo.InvariantCulture);
+                    : "tw" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(guid)))[..12].ToLowerInvariant();
 
                 double price = ExtractPrice(title + " " + desc);
                 DateTime postedAt = DateTime.MinValue;
@@ -196,13 +198,15 @@ public class TweakersSource
     private static double ExtractPrice(string text)
     {
         Match m = PriceRegex.Match(text);
-        if (!m.Success || !int.TryParse(m.Groups[1].Value, out int euros))
+        string cleanEuros = m.Success ? m.Groups[1].Value.Replace(".", "") : "";
+        if (!m.Success || !int.TryParse(cleanEuros, NumberStyles.Integer, CultureInfo.InvariantCulture, out int euros))
         {
             return 0;
         }
 
         double price = euros;
-        if (m.Groups[2].Success && m.Groups[2].Value != "-" && int.TryParse(m.Groups[2].Value, out int cents))
+        if (m.Groups[2].Success && m.Groups[2].Value != "-" &&
+            int.TryParse(m.Groups[2].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int cents))
         {
             price += cents / 100.0;
         }

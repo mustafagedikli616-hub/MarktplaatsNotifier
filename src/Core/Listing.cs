@@ -53,6 +53,7 @@ public class Listing
     public string AiReason { get; set; } = "";
     public string AiResale { get; set; } = "";
     public string AiMaxBid { get; set; } = "";
+    public bool PageDetailsLoaded { get; set; } = false;
 
     public static string FormatEuro(double amount)
     {
@@ -86,24 +87,23 @@ public class Listing
         return 0;
     }
 
+    private static string ReadStr(JsonElement obj, string propertyName, string fallback = "")
+    {
+        if (!obj.TryGetProperty(propertyName, out JsonElement el) || el.ValueKind != JsonValueKind.String)
+        {
+            return fallback;
+        }
+
+        return el.GetString() ?? fallback;
+    }
+
     public static Listing FromJson(JsonElement json)
     {
         Listing ad = new Listing();
 
-        if (json.TryGetProperty("itemId", out JsonElement idElement))
-        {
-            ad.Id = idElement.GetString() ?? "";
-        }
-
-        if (json.TryGetProperty("title", out JsonElement titleElement))
-        {
-            ad.Title = titleElement.GetString() ?? "";
-        }
-
-        if (json.TryGetProperty("description", out JsonElement descriptionElement))
-        {
-            ad.Description = descriptionElement.GetString() ?? "";
-        }
+        ad.Id = ReadStr(json, "itemId");
+        ad.Title = ReadStr(json, "title");
+        ad.Description = ReadStr(json, "description");
 
         if (json.TryGetProperty("categoryId", out JsonElement categoryElement) &&
             categoryElement.ValueKind == JsonValueKind.Number &&
@@ -112,17 +112,14 @@ public class Listing
             ad.CategoryId = categoryId;
         }
 
-        if (json.TryGetProperty("priorityProduct", out JsonElement priorityElement))
-        {
-            string priority = priorityElement.GetString() ?? "NONE";
-            ad.IsBumped = priority != "NONE";
-        }
+        string priority = ReadStr(json, "priorityProduct", "NONE");
+        ad.IsBumped = priority != "NONE";
 
         if (json.TryGetProperty("traits", out JsonElement traits) && traits.ValueKind == JsonValueKind.Array)
         {
             foreach (JsonElement trait in traits.EnumerateArray())
             {
-                if (trait.GetString() == "URL")
+                if (trait.ValueKind == JsonValueKind.String && trait.GetString() == "URL")
                 {
                     ad.HasWebsiteLink = true;
                 }
@@ -132,9 +129,7 @@ public class Listing
         if (json.TryGetProperty("priceInfo", out JsonElement priceInfo) && priceInfo.ValueKind == JsonValueKind.Object)
         {
             long priceCents = TryReadCents(priceInfo, "priceCents");
-            string priceType = priceInfo.TryGetProperty("priceType", out JsonElement priceTypeElement)
-                ? priceTypeElement.GetString() ?? ""
-                : "";
+            string priceType = ReadStr(priceInfo, "priceType");
 
             ad.Price = priceCents / 100.0;
             ad.PriceType = priceType;
@@ -169,25 +164,19 @@ public class Listing
                 distanceElement.ValueKind == JsonValueKind.Number &&
                 distanceElement.TryGetInt32(out int distanceMeters))
             {
-                ad.DistanceKm = distanceMeters / 1000;
+                ad.DistanceKm = distanceMeters >= 0 ? distanceMeters / 1000 : -1;
             }
 
-            if (location.TryGetProperty("cityName", out JsonElement cityElement))
+            string city = ReadStr(location, "cityName");
+            if (!string.IsNullOrWhiteSpace(city))
             {
-                string? city = cityElement.GetString();
-                if (!string.IsNullOrWhiteSpace(city))
-                {
-                    ad.City = city;
-                }
+                ad.City = city;
             }
         }
 
         if (json.TryGetProperty("sellerInformation", out JsonElement seller) && seller.ValueKind == JsonValueKind.Object)
         {
-            if (seller.TryGetProperty("sellerName", out JsonElement nameElement))
-            {
-                ad.SellerName = nameElement.GetString() ?? "";
-            }
+            ad.SellerName = ReadStr(seller, "sellerName");
 
             if (seller.TryGetProperty("isVerified", out JsonElement verifiedElement) &&
                 (verifiedElement.ValueKind == JsonValueKind.True || verifiedElement.ValueKind == JsonValueKind.False))
@@ -196,22 +185,20 @@ public class Listing
             }
         }
 
-        if (json.TryGetProperty("date", out JsonElement dateElement))
-        {
-            ad.Date = dateElement.GetString() ?? "";
-        }
-
-        if (json.TryGetProperty("vipUrl", out JsonElement vipUrlElement))
-        {
-            ad.Link = vipUrlElement.GetString() ?? "";
-        }
+        ad.Date = ReadStr(json, "date");
+        ad.Link = ReadStr(json, "vipUrl");
 
         if (json.TryGetProperty("attributes", out JsonElement attributes) && attributes.ValueKind == JsonValueKind.Array)
         {
             foreach (JsonElement attribute in attributes.EnumerateArray())
             {
-                string key = attribute.TryGetProperty("key", out JsonElement keyEl) ? keyEl.GetString() ?? "" : "";
-                string value = attribute.TryGetProperty("value", out JsonElement valEl) ? valEl.GetString() ?? "" : "";
+                if (attribute.ValueKind != JsonValueKind.Object)
+                {
+                    continue;
+                }
+
+                string key = ReadStr(attribute, "key");
+                string value = ReadStr(attribute, "value");
                 if (key == "delivery")
                 {
                     ad.Delivery = value;
@@ -235,12 +222,17 @@ public class Listing
             int limit = Math.Min(3, ad.PhotoCount);
             for (int i = 0; i < limit; i++)
             {
+                if (images[i].ValueKind != JsonValueKind.String)
+                {
+                    continue;
+                }
+
                 string rawPhoto = images[i].GetString() ?? "";
                 if (rawPhoto != "")
                 {
                     string normalized = rawPhoto.StartsWith("http", StringComparison.OrdinalIgnoreCase)
                         ? rawPhoto
-                        : "https:" + rawPhoto;
+                        : (rawPhoto.StartsWith("//", StringComparison.Ordinal) ? "https:" + rawPhoto : "https://" + rawPhoto.TrimStart('/'));
                     normalized = normalized.Replace("$_82", "$_85");
                     ad.PhotoUrls.Add(normalized);
                 }

@@ -1009,7 +1009,7 @@
             <input type="checkbox" class="toggle" id="setTweakers">
           </div>
           <div class="form-row">
-            <div><div class="form-label">2dehands.be (Belgium)</div><div class="form-help">Shipped GPUs, CPUs &amp; RAM only (strict 85% price cap)</div></div>
+            <div><div class="form-label">2dehands.be (Belgium)</div><div class="form-help">Opt-in for searches tagged '2dehands' (shipped, strict 85% cap)</div></div>
             <input type="checkbox" class="toggle" id="setTweedehands">
           </div>
           <div class="form-row">
@@ -1297,7 +1297,7 @@ let state = {
     enableTweakers: false,
     enableTweedehands: true,
     enableCoolblue: true,
-    enableVinted: true,
+    enableVinted: false,
     aiEnabled: true,
     aiProvider: "gemini",
     aiModel: "gemini-2.5-flash",
@@ -1362,6 +1362,7 @@ async function init() {
       state = live;
       renderHeader();
       renderOverview();
+      if (!document.activeElement?.closest("#tab-searches")) renderSearches();
       if (!document.activeElement?.closest("#watchList")) renderWatchAndStale();
       renderFlips();
     };
@@ -1447,7 +1448,7 @@ function renderOverview() {
   const totalSkip = sb.price + sb.skipWord + sb.business + sb.outbid;
   const bdEl = document.getElementById("skipBreakdown");
   if (totalSkip > 0) {
-    const pct = n => Math.max(2, Math.round((n / totalSkip) * 100));
+    const pct = n => n > 0 ? Math.max(2, Math.round((n / totalSkip) * 100)) : 0;
     bdEl.style.display = "block";
     bdEl.innerHTML = `
       <div class="breakdown-bar">
@@ -1508,7 +1509,7 @@ function renderOverview() {
             ${item.reason ? `<div class="feed-note ${item.aiVerdict === "BUY" ? "ai-buy" : (item.kind === "skipped" ? "skip-note" : "")}">${esc(item.reason)}</div>` : ""}
             <div class="feed-actions">
               <a class="btn btn-xs" href="${esc(item.link)}" target="_blank" rel="noopener">Open ad</a>
-              <button class="btn btn-xs ${watched ? "btn-green" : ""}" onclick="toggleWatchFromFeed('${esc(item.listingId)}')">${watched ? "Watching ✓" : "Watch"}</button>
+              ${(!item.source || item.source === "Marktplaats") ? `<button class="btn btn-xs ${watched ? "btn-green" : ""}" onclick="toggleWatchFromFeed('${esc(item.listingId)}')">${watched ? "Watching ✓" : "Watch"}</button>` : ""}
               ${item.kind === "sent" ? `<button class="btn btn-xs" onclick="openBoughtModal('${escJs(item.title)}', ${item.price || 0})">Bought</button>` : ""}
               ${item.seller ? `<button class="btn btn-xs btn-ghost" onclick="quickBlockSeller('${escJs(item.seller)}')">Block seller</button>` : ""}
             </div>
@@ -1854,8 +1855,9 @@ function quickBlockSeller(seller) {
   state.blocklist.blockedSellers.push(seller);
   api("/api/blocklist/sellers", { method: "POST", body: JSON.stringify({ seller }) });
   renderSettings();
-  showToast(`Blocked seller "${seller}"`, () => {
+  showToast(`Blocked seller "${seller}"`, async () => {
     state.blocklist.blockedSellers = state.blocklist.blockedSellers.filter(s => s !== seller);
+    await api(`/api/blocklist/sellers/${encodeURIComponent(seller)}`, { method: "DELETE" });
     renderSettings();
   });
 }
@@ -1936,13 +1938,14 @@ async function addSearch() {
 
   if (!rawQuery) { showToast("Enter search words or a Marktplaats URL"); return; }
 
+  const isUrl = rawQuery.includes("marktplaats.nl");
   let query = rawQuery;
   let price = isNaN(maxPrice) || document.getElementById("addPrice").value === "" ? 50 : maxPrice;
-  if (rawQuery.includes("marktplaats.nl")) {
+  if (isUrl) {
     const m = rawQuery.match(/\/q\/([^\/#?]+)/i);
     if (m) query = decodeURIComponent(m[1].replace(/\+/g, " "));
   }
-  if (state.searches.some(s => s.query.toLowerCase() === query.toLowerCase())) {
+  if (!isUrl && state.searches.some(s => s.query.toLowerCase() === query.toLowerCase())) {
     showToast(`"${query}" is already in your list`);
     return;
   }
@@ -1951,12 +1954,26 @@ async function addSearch() {
     id: Math.max(0, ...state.searches.map(s => s.id)) + 1,
     query, maxPrice: Math.max(0, Math.round(price)), category, subCategory: 0,
     skipWords: skipRaw.split(",").map(s => s.trim().toLowerCase()).filter(Boolean),
-    urgent, sent: 0, skipped: 0
+    urgent, defect: false, vinted: false, tweedehands: false, bieden: false, minPrice: 0, maxKm: 0, intent: "",
+    sent: 0, skipped: 0
   };
 
+  if (!isDemo) {
+    // Send rawQuery when pasting a Marktplaats URL so the server extracts price & category too
+    const payload = { ...rule, query: rawQuery };
+    const created = await api("/api/searches", { method: "POST", body: JSON.stringify(payload) });
+    if (!created || !created.ok) {
+      showToast(created?.message || created?.error || "Couldn't add search");
+      return;
+    }
+    if (created.id) rule.id = created.id;
+    if (created.query) rule.query = created.query;
+    if (typeof created.maxPrice === "number") rule.maxPrice = created.maxPrice;
+    if (typeof created.category === "string") rule.category = created.category;
+    if (typeof created.subCategory === "number") rule.subCategory = created.subCategory;
+  }
+
   state.searches.unshift(rule);
-  const created = await api("/api/searches", { method: "POST", body: JSON.stringify(rule) });
-  if (created?.id) rule.id = created.id;
   document.getElementById("addQuery").value = "";
   document.getElementById("addPrice").value = "";
   document.getElementById("addSkip").value = "";
@@ -1966,7 +1983,7 @@ async function addSearch() {
   showToast(`Added "${rule.query}" (max €${rule.maxPrice})`);
 }
 
-function applyStarterPack(packId) {
+async function applyStarterPack(packId) {
   const pack = STARTER_PACKS[packId];
   if (!pack) return;
   let added = 0;
@@ -1975,10 +1992,12 @@ function applyStarterPack(packId) {
     const rule = {
       id: Math.max(0, ...state.searches.map(s => s.id)) + 1,
       query: t.query, maxPrice: t.maxPrice, category: t.category, subCategory: 0,
-      skipWords: [...t.skipWords], urgent: false, sent: 0, skipped: 0
+      skipWords: [...t.skipWords], urgent: false, defect: false, vinted: false, tweedehands: false, bieden: false, minPrice: 0, maxKm: 0, intent: "",
+      sent: 0, skipped: 0
     };
+    const created = await api("/api/searches", { method: "POST", body: JSON.stringify(rule) });
+    if (created?.id) rule.id = created.id;
     state.searches.push(rule);
-    api("/api/searches", { method: "POST", body: JSON.stringify(rule) });
     added++;
   }
   renderHeader();
@@ -1990,7 +2009,16 @@ function exportSearchesTxt() {
   const lines = state.searches.map(s => {
     const cat = s.category ? (s.subCategory ? `${s.category}/${s.subCategory}` : s.category) : "";
     const skip = (s.skipWords || []).join(",");
-    if (s.urgent) return `${s.query};${s.maxPrice};${cat};${skip};urgent`;
+    const flags = [];
+    if (s.urgent) flags.push("urgent");
+    if (s.defect) flags.push("defect");
+    if (s.vinted) flags.push("vinted");
+    if (s.tweedehands) flags.push("2dehands");
+    if (s.bieden) flags.push("bieden");
+    if (s.minPrice > 0) flags.push(`min=${s.minPrice}`);
+    if (s.maxKm > 0) flags.push(`maxkm=${s.maxKm}`);
+    if (s.intent && s.intent.trim()) flags.push(`intent=${s.intent.replace(/;/g, " ").trim()}`);
+    if (flags.length > 0) return `${s.query};${s.maxPrice};${cat};${skip};${flags.join(",")}`;
     if (skip) return `${s.query};${s.maxPrice};${cat};${skip}`;
     if (cat) return `${s.query};${s.maxPrice};${cat}`;
     return `${s.query};${s.maxPrice}`;
@@ -2045,7 +2073,11 @@ function bulkDelete() {
   document.getElementById("selectAllBox").checked = false;
   renderHeader();
   renderSearches();
-  showToast(`Deleted ${removed.length} searches`, () => {
+  showToast(`Deleted ${removed.length} searches`, async () => {
+    for (const r of removed) {
+      const created = await api("/api/searches", { method: "POST", body: JSON.stringify(r) });
+      if (created?.id) r.id = created.id;
+    }
     state.searches.unshift(...removed);
     renderHeader();
     renderSearches();
@@ -2062,10 +2094,21 @@ async function updateSearchField(id, field, val) {
 async function updateSearchCat(id, raw) {
   const s = state.searches.find(x => x.id === id);
   if (!s) return;
+  const prevCat = s.category;
+  const prevSub = s.subCategory;
   const parts = raw.trim().split("/");
-  s.category = parts[0] || "";
-  s.subCategory = parts[1] ? Number(parts[1]) || 0 : 0;
-  await api(`/api/searches/${id}`, { method: "PUT", body: JSON.stringify(s) });
+  s.category = parts[0] ? parts[0].trim() : "";
+  s.subCategory = parts[1] ? Number(parts[1].trim()) || 0 : 0;
+  if (!isDemo) {
+    const res = await api(`/api/searches/${id}`, { method: "PUT", body: JSON.stringify(s) });
+    if (!res?.ok) {
+      s.category = prevCat;
+      s.subCategory = prevSub;
+      renderSearches();
+      showToast("Invalid category (use e.g. 322 or 356/2954)");
+      return;
+    }
+  }
   showToast(`Updated category for "${s.query}"`);
 }
 async function updateSearchSkip(id, raw) {
@@ -2084,8 +2127,9 @@ async function deleteSearch(id) {
   renderHeader();
   renderSearches();
   showToast(`Removed "${removed.query}"`, async () => {
+    const created = await api("/api/searches", { method: "POST", body: JSON.stringify(removed) });
+    if (created?.id) removed.id = created.id;
     state.searches.splice(idx, 0, removed);
-    await api("/api/searches", { method: "POST", body: JSON.stringify(removed) });
     renderHeader();
     renderSearches();
   });
@@ -2127,10 +2171,12 @@ async function removeWatch(id) {
   renderHeader();
   renderWatchAndStale();
   renderOverview();
-  showToast(`Stopped watching "${removed.title}"`, () => {
+  showToast(`Stopped watching "${removed.title}"`, async () => {
+    await api("/api/watchlist", { method: "POST", body: JSON.stringify(removed) });
     state.watchlist.splice(idx, 0, removed);
     renderHeader();
     renderWatchAndStale();
+    renderOverview();
   });
 }
 async function watchStale(id) {
@@ -2235,7 +2281,13 @@ async function deleteFlip(id) {
   await api(`/api/flips/${id}`, { method: "DELETE" });
   renderHeader();
   renderFlips();
-  showToast(`Deleted #${removed.id} ${removed.name}`, () => {
+  showToast(`Deleted #${removed.id} ${removed.name}`, async () => {
+    const created = await api("/api/flips", { method: "POST", body: JSON.stringify(removed) });
+    if (created?.id) {
+      removed.id = created.id;
+      if (removed.partsCost > 0) await api(`/api/flips/${removed.id}/parts`, { method: "POST", body: JSON.stringify({ cost: removed.partsCost }) });
+      if (removed.sellPrice != null) await api(`/api/flips/${removed.id}/sold`, { method: "POST", body: JSON.stringify({ sellPrice: removed.sellPrice }) });
+    }
     state.flips.splice(idx, 0, removed);
     renderHeader();
     renderFlips();
@@ -2262,8 +2314,11 @@ async function saveSettings() {
   state.status.pickupKm = Math.max(0, Number(document.getElementById("setPickupKm").value) || 0);
   state.settings.language = document.getElementById("setLang").value;
   state.settings.quietNightsEnabled = document.getElementById("setQuietNights").checked;
-  state.settings.nightStartHour = Number(document.getElementById("setNightStart").value) || 23;
-  state.settings.nightEndHour = Number(document.getElementById("setNightEnd").value) || 7;
+  const parsedNightStart = parseInt(document.getElementById("setNightStart").value, 10);
+  const parsedNightEnd = parseInt(document.getElementById("setNightEnd").value, 10);
+  state.settings.nightStartHour = Number.isNaN(parsedNightStart) ? 23 : Math.min(23, Math.max(0, parsedNightStart));
+  state.settings.nightEndHour = Number.isNaN(parsedNightEnd) ? 7 : Math.min(23, Math.max(0, parsedNightEnd));
+  state.settings.morningDigestHour = state.settings.nightEndHour;
   state.settings.morningDigestEnabled = document.getElementById("setDigest").checked;
   state.settings.skipLikelyBusinesses = document.getElementById("setSkipBiz").checked;
   state.settings.skipHighDescriptionPrice = document.getElementById("setSkipDescPrice").checked;

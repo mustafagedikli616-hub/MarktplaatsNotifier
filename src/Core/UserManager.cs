@@ -11,13 +11,23 @@ public class UserManager
     private readonly HttpClient marktplaatsClient;
     private readonly Action<UserSession, UserManager> wireSession;
 
+    private readonly object syncLock = new object();
     private readonly Dictionary<string, UserSession> sessions =
         new Dictionary<string, UserSession>(StringComparer.Ordinal);
     private readonly Dictionary<string, DateTime> inviteCodes =
         new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
 
     public UserSession Owner { get; }
-    public IReadOnlyCollection<UserSession> AllUsers => sessions.Values;
+    public IReadOnlyCollection<UserSession> AllUsers
+    {
+        get
+        {
+            lock (syncLock)
+            {
+                return sessions.Values.ToArray();
+            }
+        }
+    }
 
     public UserManager(
         UserSession owner,
@@ -55,7 +65,17 @@ public class UserManager
             try
             {
                 UserProfileData? profile = JsonSerializer.Deserialize<UserProfileData>(File.ReadAllText(profilePath));
-                if (profile == null || string.IsNullOrWhiteSpace(profile.ChatId) || sessions.ContainsKey(profile.ChatId))
+                if (profile == null || string.IsNullOrWhiteSpace(profile.ChatId))
+                {
+                    continue;
+                }
+
+                bool alreadyLoaded;
+                lock (syncLock)
+                {
+                    alreadyLoaded = sessions.ContainsKey(profile.ChatId);
+                }
+                if (alreadyLoaded)
                 {
                     continue;
                 }
@@ -79,9 +99,12 @@ public class UserManager
                     continue;
                 }
 
-                sessions[session.ChatId] = session;
+                lock (syncLock)
+                {
+                    sessions[session.ChatId] = session;
+                }
                 wireSession(session, this);
-                BotLog.Write($"Loaded user '{session.Name}' ({session.SearchList.Rules.Count} searches).");
+                BotLog.Write($"Loaded user '{session.Name}' ({session.SearchList.Count} searches).");
             }
             catch (Exception ex)
             {
@@ -90,11 +113,16 @@ public class UserManager
         }
     }
 
-    public UserSession? GetByChatId(string chatId) => sessions.GetValueOrDefault(chatId);
+    public UserSession? GetByChatId(string chatId)
+    {
+        lock (syncLock)
+        {
+            return sessions.GetValueOrDefault(chatId);
+        }
+    }
 
     public string CreateInviteCode()
     {
-        PruneExpiredInvites();
         const string chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
         char[] buf = new char[6];
         for (int i = 0; i < buf.Length; i++)
@@ -103,26 +131,34 @@ public class UserManager
         }
 
         string code = new string(buf);
-        inviteCodes[code] = DateTime.Now.AddHours(24);
+        lock (syncLock)
+        {
+            PruneExpiredInvitesUnlocked();
+            inviteCodes[code] = DateTime.Now.AddHours(24);
+        }
         return code;
     }
 
     public bool TryRedeemInvite(string code, string chatId, string displayName, out UserSession? created, out string message)
     {
         created = null;
-        PruneExpiredInvites();
-
-        if (sessions.ContainsKey(chatId))
-        {
-            message = "✅ You're already connected to this bot! Send /help to see commands.";
-            return false;
-        }
-
         string cleanCode = code.Trim().ToUpperInvariant();
-        if (!inviteCodes.Remove(cleanCode))
+
+        lock (syncLock)
         {
-            message = "❌ Invalid or expired invite code. Ask the bot owner for a fresh /invite code.";
-            return false;
+            PruneExpiredInvitesUnlocked();
+
+            if (sessions.ContainsKey(chatId))
+            {
+                message = "✅ You're already connected to this bot! Send /help to see commands.";
+                return false;
+            }
+
+            if (!inviteCodes.Remove(cleanCode))
+            {
+                message = "❌ Invalid or expired invite code. Ask the bot owner for a fresh /invite code.";
+                return false;
+            }
         }
 
         string userDir = Path.Combine(usersRootDir, chatId);
@@ -142,7 +178,10 @@ public class UserManager
 
         session.LoadData();
         session.SaveProfile();
-        sessions[chatId] = session;
+        lock (syncLock)
+        {
+            sessions[chatId] = session;
+        }
         wireSession(session, this);
 
         created = session;
@@ -153,13 +192,18 @@ public class UserManager
 
     public bool RemoveUser(string targetChatId)
     {
-        if (targetChatId == Owner.ChatId || !sessions.TryGetValue(targetChatId, out UserSession? session))
+        UserSession? session;
+        lock (syncLock)
         {
-            return false;
+            if (targetChatId == Owner.ChatId || !sessions.TryGetValue(targetChatId, out session))
+            {
+                return false;
+            }
+
+            sessions.Remove(targetChatId);
         }
 
         session.SaveAllState();
-        sessions.Remove(targetChatId);
 
         try
         {
@@ -179,13 +223,13 @@ public class UserManager
 
     public void SaveAllUsers()
     {
-        foreach (UserSession session in sessions.Values)
+        foreach (UserSession session in AllUsers)
         {
             session.SaveAllState();
         }
     }
 
-    private void PruneExpiredInvites()
+    private void PruneExpiredInvitesUnlocked()
     {
         DateTime now = DateTime.Now;
         List<string> expired = inviteCodes.Where(kv => kv.Value < now).Select(kv => kv.Key).ToList();

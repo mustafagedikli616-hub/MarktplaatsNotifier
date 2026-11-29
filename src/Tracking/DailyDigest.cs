@@ -147,6 +147,10 @@ public class DailyDigest
             todaySent.Clear();
             checksToday = 0;
             filteredOutToday = 0;
+
+            // Prune stale overnight silent records older than 24h so disabling Morning Digest never leaks memory
+            DateTime cutoff = DateTime.Now.AddHours(-24);
+            overnightSilent.RemoveAll(r => r.SentAt < cutoff);
         }
     }
 

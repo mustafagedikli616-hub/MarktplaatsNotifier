@@ -38,6 +38,8 @@ public class BotSettings
         WriteIndented = true
     };
 
+    private readonly object fileLock = new object();
+
     public static BotSettings Load(string? dataDir = null)
     {
         string path = Path.Combine(dataDir ?? AppFiles.DataDirectory, "settings.json");
@@ -83,51 +85,57 @@ public class BotSettings
 
     public void ReloadFromDisk()
     {
-        if (!File.Exists(FilePath))
+        lock (fileLock)
         {
-            return;
-        }
-
-        try
-        {
-            BotSettings? loaded = JsonSerializer.Deserialize<BotSettings>(File.ReadAllText(FilePath));
-            if (loaded == null)
+            if (!File.Exists(FilePath))
             {
                 return;
             }
 
-            Language = loaded.Language;
-            QuietNightsEnabled = loaded.QuietNightsEnabled;
-            NightStartHour = loaded.NightStartHour;
-            NightEndHour = loaded.NightEndHour;
-            SkipLikelyBusinesses = loaded.SkipLikelyBusinesses;
-            SkipHighDescriptionPrice = loaded.SkipHighDescriptionPrice;
-            FastCategoryMode = loaded.FastCategoryMode;
-            EnableTweakers = loaded.EnableTweakers;
-            EnableTweedehands = loaded.EnableTweedehands;
-            EnableCoolblue = loaded.EnableCoolblue;
-            EnableVinted = loaded.EnableVinted;
-            MorningDigestEnabled = loaded.MorningDigestEnabled;
-            MorningDigestHour = loaded.MorningDigestHour;
-            AiEnabled = loaded.AiEnabled;
-            AiProvider = loaded.AiProvider;
-            AiModel = loaded.AiModel;
-            AiBaseUrl = loaded.AiBaseUrl;
-            AiDailyLimit = loaded.AiDailyLimit;
-            AiAutoSkip = loaded.AiAutoSkip;
-            Clamp();
-        }
-        catch
-        {
+            try
+            {
+                BotSettings? loaded = JsonSerializer.Deserialize<BotSettings>(File.ReadAllText(FilePath));
+                if (loaded == null)
+                {
+                    return;
+                }
+
+                Language = loaded.Language;
+                QuietNightsEnabled = loaded.QuietNightsEnabled;
+                NightStartHour = loaded.NightStartHour;
+                NightEndHour = loaded.NightEndHour;
+                SkipLikelyBusinesses = loaded.SkipLikelyBusinesses;
+                SkipHighDescriptionPrice = loaded.SkipHighDescriptionPrice;
+                FastCategoryMode = loaded.FastCategoryMode;
+                EnableTweakers = loaded.EnableTweakers;
+                EnableTweedehands = loaded.EnableTweedehands;
+                EnableCoolblue = loaded.EnableCoolblue;
+                EnableVinted = loaded.EnableVinted;
+                MorningDigestEnabled = loaded.MorningDigestEnabled;
+                MorningDigestHour = loaded.MorningDigestHour;
+                AiEnabled = loaded.AiEnabled;
+                AiProvider = loaded.AiProvider;
+                AiModel = loaded.AiModel;
+                AiBaseUrl = loaded.AiBaseUrl;
+                AiDailyLimit = loaded.AiDailyLimit;
+                AiAutoSkip = loaded.AiAutoSkip;
+                Clamp();
+            }
+            catch
+            {
+            }
         }
     }
 
     public void Save()
     {
-        Clamp();
-        string tempPath = FilePath + ".tmp";
-        File.WriteAllText(tempPath, JsonSerializer.Serialize(this, JsonOptions));
-        File.Move(tempPath, FilePath, overwrite: true);
+        lock (fileLock)
+        {
+            Clamp();
+            string tempPath = FilePath + ".tmp";
+            File.WriteAllText(tempPath, JsonSerializer.Serialize(this, JsonOptions));
+            File.Move(tempPath, FilePath, overwrite: true);
+        }
     }
 
     private void Clamp()

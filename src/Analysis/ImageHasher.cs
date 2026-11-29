@@ -232,8 +232,8 @@ public static class ImageHasher
             }
             else if (marker == 0xDA) // SOS
             {
-                if (width == 0 || numComp == 0) return false;
                 int p = segStart;
+                if (width == 0 || numComp == 0 || p >= segEnd) return false;
                 scanCompCount = data[p++];
                 if (scanCompCount < 1 || scanCompCount > numComp || p + scanCompCount * 2 + 3 > segEnd) return false;
                 for (int i = 0; i < scanCompCount; i++)
@@ -241,10 +241,12 @@ public static class ImageHasher
                     int cid = data[p++];
                     byte tdTa = data[p++];
                     int idx = Array.IndexOf(compId, cid, 0, numComp);
-                    if (idx < 0) return false;
+                    int td = tdTa >> 4;
+                    int ta = tdTa & 0x0F;
+                    if (idx < 0 || td > 3 || ta > 3) return false;
                     scanCompIdx[i] = idx;
-                    dcTableSel[idx] = tdTa >> 4;
-                    acTableSel[idx] = tdTa & 0x0F;
+                    dcTableSel[idx] = td;
+                    acTableSel[idx] = ta;
                 }
                 scanStart = segEnd;
                 break;
@@ -486,9 +488,10 @@ public static class ImageHasher
                 int b = br.ReadBit();
                 if (b < 0) return -1;
                 code = (code << 1) | b;
-                if (maxCode[i] >= 0 && code <= maxCode[i])
+                if (maxCode[i] >= 0 && code >= minCode[i] && code <= maxCode[i])
                 {
-                    return syms[valPtr[i] + (code - minCode[i])];
+                    int sIdx = valPtr[i] + (code - minCode[i]);
+                    return (uint)sIdx < (uint)syms.Length ? syms[sIdx] : -1;
                 }
             }
             return -1;

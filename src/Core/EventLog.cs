@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
@@ -10,7 +11,7 @@ namespace MarktplaatsNotifier;
 public static class EventLog
 {
     private static readonly object WriteLock = new object();
-    private static string folder = "events";
+    private static string folder = "";
     private static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions
     {
         WriteIndented = false
@@ -18,13 +19,21 @@ public static class EventLog
 
     public static void Init(string dataDir, int keepDays = 30)
     {
-        folder = Path.Combine(dataDir, "events");
-        Directory.CreateDirectory(folder);
-        Cleanup(keepDays);
+        lock (WriteLock)
+        {
+            folder = Path.Combine(dataDir, "events");
+            Directory.CreateDirectory(folder);
+            Cleanup(keepDays);
+        }
     }
 
     public static void Write(string type, object data)
     {
+        if (string.IsNullOrEmpty(folder))
+        {
+            return;
+        }
+
         try
         {
             string line = JsonSerializer.Serialize(new
@@ -34,9 +43,14 @@ public static class EventLog
                 data
             }, JsonOptions);
 
-            string file = Path.Combine(folder, $"{DateTime.Now:yyyy-MM-dd}.jsonl");
             lock (WriteLock)
             {
+                if (string.IsNullOrEmpty(folder))
+                {
+                    return;
+                }
+
+                string file = Path.Combine(folder, $"{DateTime.Now:yyyy-MM-dd}.jsonl");
                 File.AppendAllText(file, line + "\n");
             }
         }
@@ -56,13 +70,18 @@ public static class EventLog
 
     public static void Cleanup(int keepDays)
     {
+        if (string.IsNullOrEmpty(folder) || !Directory.Exists(folder))
+        {
+            return;
+        }
+
         try
         {
             DateTime cutoff = DateTime.Now.Date.AddDays(-keepDays);
             foreach (string file in Directory.GetFiles(folder, "*.jsonl"))
             {
                 string name = Path.GetFileNameWithoutExtension(file);
-                if (DateTime.TryParse(name, out DateTime day) && day < cutoff)
+                if (DateTime.TryParseExact(name, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime day) && day < cutoff)
                 {
                     File.Delete(file);
                 }
@@ -77,16 +96,21 @@ public static class EventLog
     // Zips the last N days of event files; returns the zip path (caller deletes it after sending)
     public static string ExportZip(int days)
     {
-        string zipPath = Path.Combine(Path.GetTempPath(), $"events_{DateTime.Now:yyyyMMdd_HHmmss}.zip");
+        days = Math.Clamp(days, 1, 365);
+        string suffix = Guid.NewGuid().ToString("N")[..8];
+        string zipPath = Path.Combine(Path.GetTempPath(), $"events_{DateTime.Now:yyyyMMdd_HHmmss}_{suffix}.zip");
         lock (WriteLock)
         {
             using ZipArchive zip = ZipFile.Open(zipPath, ZipArchiveMode.Create);
-            for (int i = 0; i < days; i++)
+            if (!string.IsNullOrEmpty(folder))
             {
-                string file = Path.Combine(folder, $"{DateTime.Now.AddDays(-i):yyyy-MM-dd}.jsonl");
-                if (File.Exists(file))
+                for (int i = 0; i < days; i++)
                 {
-                    zip.CreateEntryFromFile(file, Path.GetFileName(file), CompressionLevel.Optimal);
+                    string file = Path.Combine(folder, $"{DateTime.Now.AddDays(-i):yyyy-MM-dd}.jsonl");
+                    if (File.Exists(file))
+                    {
+                        zip.CreateEntryFromFile(file, Path.GetFileName(file), CompressionLevel.Optimal);
+                    }
                 }
             }
         }

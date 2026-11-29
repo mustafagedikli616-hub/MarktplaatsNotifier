@@ -57,11 +57,17 @@ public partial class CommandHandler
 
         if (lower == "watch" || lower.StartsWith("watch "))
         {
+            if (!listing.Id.StartsWith("m", StringComparison.OrdinalIgnoreCase) || listing.Id.Contains('-'))
+            {
+                await session.Telegram.SendText("ℹ️ Watchlist currently tracks Marktplaats listings only.");
+                return true;
+            }
+
             double targetPrice = 0;
             if (lower.Length > 5)
             {
-                string priceArg = lower.Substring(5).Replace("€", "").Trim();
-                if (!double.TryParse(priceArg, NumberStyles.Float, CultureInfo.InvariantCulture, out targetPrice) || targetPrice < 0)
+                string priceArg = lower.Substring(5).Trim();
+                if (!TryParseEuro(priceArg, out targetPrice) || targetPrice < 0)
                 {
                     await session.Telegram.SendText("❌ Use <code>watch</code> or <code>watch 80</code>.", parseMode: "HTML");
                     return true;

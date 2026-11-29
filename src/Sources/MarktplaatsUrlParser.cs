@@ -172,13 +172,13 @@ public static class MarktplaatsUrlParser
 
         if (TryGetAny(values, out string centsStr, "PriceCentsTo", "priceCentsTo") &&
             long.TryParse(centsStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out long cents) &&
-            cents >= 0)
+            cents >= 0 && cents <= 1_000_000_000L)
         {
             result.MaxPrice = (int)Math.Round(cents / 100.0);
         }
         else if (TryGetAny(values, out string eurosStr, "maxPrice", "priceTo") &&
                  double.TryParse(eurosStr, NumberStyles.Float, CultureInfo.InvariantCulture, out double euros) &&
-                 euros >= 0)
+                 euros >= 0 && euros <= 10_000_000)
         {
             result.MaxPrice = (int)Math.Round(euros);
         }
@@ -215,8 +215,8 @@ public static class MarktplaatsUrlParser
                 continue;
             }
 
-            string key = Uri.UnescapeDataString(pair.Substring(0, idx)).Trim();
-            string val = Uri.UnescapeDataString(pair.Substring(idx + 1)).Trim();
+            string key = SafeUnescape(pair.Substring(0, idx)).Trim();
+            string val = SafeUnescape(pair.Substring(idx + 1)).Trim();
             if (key != "")
             {
                 map[key] = val;
@@ -228,6 +228,18 @@ public static class MarktplaatsUrlParser
 
     private static string DecodeSearchText(string raw)
     {
-        return Uri.UnescapeDataString(raw.Replace('+', ' ')).Trim();
+        return SafeUnescape(raw.Replace('+', ' ')).Trim();
+    }
+
+    private static string SafeUnescape(string raw)
+    {
+        try
+        {
+            return Uri.UnescapeDataString(raw);
+        }
+        catch (UriFormatException)
+        {
+            return raw;
+        }
     }
 }

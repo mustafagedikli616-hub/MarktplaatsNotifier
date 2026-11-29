@@ -12,7 +12,7 @@ public class VintedSource
         RegexOptions.Compiled);
 
     private static readonly Regex EuroPriceRegex = new Regex(
-        @"(\d{1,5}(?:[.,]\d{2})?)\s*€",
+        @"(?<![\d.,])(\d{1,3}(?:[.,]\d{3})+|\d{1,5})(?:[.,](\d{2}))?\s*€",
         RegexOptions.Compiled);
 
     private static readonly Regex BrandRegex = new Regex(
@@ -180,13 +180,14 @@ public class VintedSource
             MatchCollection prices = EuroPriceRegex.Matches(alt);
             double price = 0;
             double totalWithProtection = 0;
-            if (prices.Count >= 1)
-            {
-                double.TryParse(prices[0].Groups[1].Value.Replace(',', '.'), NumberStyles.Any, CultureInfo.InvariantCulture, out price);
-            }
             if (prices.Count >= 2)
             {
-                double.TryParse(prices[1].Groups[1].Value.Replace(',', '.'), NumberStyles.Any, CultureInfo.InvariantCulture, out totalWithProtection);
+                price = ParseEuroMatch(prices[prices.Count - 2]);
+                totalWithProtection = ParseEuroMatch(prices[prices.Count - 1]);
+            }
+            else if (prices.Count == 1)
+            {
+                price = ParseEuroMatch(prices[0]);
             }
 
             List<string> descParts = new List<string>();
@@ -268,5 +269,22 @@ public class VintedSource
         }
 
         return fresh;
+    }
+
+    private static double ParseEuroMatch(Match m)
+    {
+        string cleanEuros = m.Groups[1].Value.Replace(".", "").Replace(",", "");
+        if (!int.TryParse(cleanEuros, NumberStyles.Integer, CultureInfo.InvariantCulture, out int euros))
+        {
+            return 0;
+        }
+
+        double val = euros;
+        if (m.Groups[2].Success && int.TryParse(m.Groups[2].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int cents))
+        {
+            val += cents / 100.0;
+        }
+
+        return val;
     }
 }

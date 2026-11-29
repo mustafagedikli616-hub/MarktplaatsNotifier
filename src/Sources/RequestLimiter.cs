@@ -9,11 +9,15 @@ public class RequestLimiter
     private readonly Queue<DateTime> recentRequests = new Queue<DateTime>();
     private DateOnly statsDate = DateOnly.FromDateTime(DateTime.Now);
     private DateTime calmUntil = DateTime.MinValue;
+    private int delayMs = 2500;
+    private DateTime pausedUntil = DateTime.MinValue;
+    private int blocksToday;
+    private int blocks403Today;
 
-    public int DelayMs { get; private set; } = 2500;
-    public DateTime PausedUntil { get; private set; } = DateTime.MinValue;
-    public int BlocksToday { get; private set; }
-    public int Blocks403Today { get; private set; }
+    public int DelayMs { get { lock (statsLock) { return delayMs; } } }
+    public DateTime PausedUntil { get { lock (statsLock) { return pausedUntil; } } }
+    public int BlocksToday { get { lock (statsLock) { RolloverDayUnlocked(); return blocksToday; } } }
+    public int Blocks403Today { get { lock (statsLock) { RolloverDayUnlocked(); return blocks403Today; } } }
 
     public double RequestsPerMinute
     {
@@ -48,10 +52,10 @@ public class RequestLimiter
         lock (statsLock)
         {
             RolloverDayUnlocked();
-            BlocksToday++;
+            blocksToday++;
             if (statusCode == 403)
             {
-                Blocks403Today++;
+                blocks403Today++;
             }
         }
     }
@@ -59,27 +63,45 @@ public class RequestLimiter
     // Adds ±20% jitter so requests don't fire on an exact robotic cadence
     public int NextDelayWithJitterMs()
     {
-        int jitter = Random.Shared.Next(-DelayMs / 5, (DelayMs / 5) + 1);
-        return Math.Max(MinDelayMs, DelayMs + jitter);
+        int currentDelay = DelayMs;
+        int jitter = Random.Shared.Next(-currentDelay / 5, (currentDelay / 5) + 1);
+        return Math.Max(MinDelayMs, currentDelay + jitter);
     }
 
     public void Success()
     {
-        if (DateTime.Now < calmUntil)
+        lock (statsLock)
         {
-            return;
-        }
+            if (DateTime.Now < calmUntil)
+            {
+                return;
+            }
 
-        DelayMs = Math.Max(MinDelayMs, (int)(DelayMs * 0.97));
+            delayMs = Math.Max(MinDelayMs, (int)(delayMs * 0.97));
+        }
     }
 
     public void Blocked(int statusCode = 403)
     {
-        LogBlock(statusCode);
-        DelayMs = Math.Min(MaxDelayMs, DelayMs * 2);
-        PausedUntil = DateTime.Now.AddMinutes(3);
-        calmUntil = DateTime.Now.AddMinutes(15);
-        BotLog.Write($"Blocked ({statusCode}): pausing 3 min, then {DelayMs} ms between requests ({Blocks403Today}x 403 today)");
+        int newDelay;
+        int count403;
+        lock (statsLock)
+        {
+            RolloverDayUnlocked();
+            blocksToday++;
+            if (statusCode == 403)
+            {
+                blocks403Today++;
+            }
+
+            delayMs = Math.Min(MaxDelayMs, delayMs * 2);
+            pausedUntil = DateTime.Now.AddMinutes(3);
+            calmUntil = DateTime.Now.AddMinutes(15);
+            newDelay = delayMs;
+            count403 = blocks403Today;
+        }
+
+        BotLog.Write($"Blocked ({statusCode}): pausing 3 min, then {newDelay} ms between requests ({count403}x 403 today)");
     }
 
     private void PruneRequestsUnlocked()
@@ -97,8 +119,8 @@ public class RequestLimiter
         if (today != statsDate)
         {
             statsDate = today;
-            BlocksToday = 0;
-            Blocks403Today = 0;
+            blocksToday = 0;
+            blocks403Today = 0;
         }
     }
 }

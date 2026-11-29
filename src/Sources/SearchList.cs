@@ -31,10 +31,31 @@ public class SearchList
 
     public DateTime LastFileWriteUtc { get; private set; } = DateTime.MinValue;
 
+    public int Count
+    {
+        get { lock (rulesLock) { return Rules.Count; } }
+    }
+
     public SearchList(string? dataDir = null)
     {
         string dir = dataDir ?? AppFiles.DataDirectory;
         filePath = Path.Combine(dir, "searches.txt");
+    }
+
+    public bool ContainsQuery(string query)
+    {
+        lock (rulesLock)
+        {
+            return Rules.ContainsKey(query);
+        }
+    }
+
+    public bool TryGetRule(string query, out SearchRule? rule)
+    {
+        lock (rulesLock)
+        {
+            return Rules.TryGetValue(query, out rule);
+        }
     }
 
     public List<string> GetKeysSnapshot()
@@ -81,6 +102,11 @@ public class SearchList
 
     public string AddRule(SearchRule rule)
     {
+        if (!TryNormalizeRule(rule, out string validationError))
+        {
+            return "❌ " + validationError;
+        }
+
         lock (rulesLock)
         {
             if (Rules.ContainsKey(rule.Query))
@@ -111,6 +137,11 @@ public class SearchList
 
     public bool UpdateRule(SearchRule rule)
     {
+        if (!TryNormalizeRule(rule, out _))
+        {
+            return false;
+        }
+
         lock (rulesLock)
         {
             if (!Rules.ContainsKey(rule.Query))
@@ -144,7 +175,7 @@ public class SearchList
                     updatedLines.Add(FormatLine(rule));
                 }
 
-                File.WriteAllLines(filePath, updatedLines);
+                WriteLinesAtomic(updatedLines);
                 UpdateFileTimestamp();
             }
 
@@ -180,7 +211,7 @@ public class SearchList
                     keptLines.Add(fileLine);
                 }
 
-                File.WriteAllLines(filePath, keptLines);
+                WriteLinesAtomic(keptLines);
                 UpdateFileTimestamp();
             }
 
@@ -190,40 +221,46 @@ public class SearchList
 
     public string ListText()
     {
-        StringBuilder sb = new StringBuilder();
-        sb.Append($"📋 Your searches ({Rules.Count}):\n");
-        foreach (SearchRule rule in Rules.Values)
+        lock (rulesLock)
         {
-            string urgentTag = rule.Urgent ? " 🚨" : "";
-            sb.Append($"\n• {rule.Query} (max €{rule.MaxPrice}){urgentTag}");
-        }
+            StringBuilder sb = new StringBuilder();
+            sb.Append($"📋 Your searches ({Rules.Count}):\n");
+            foreach (SearchRule rule in Rules.Values)
+            {
+                string urgentTag = rule.Urgent ? " 🚨" : "";
+                sb.Append($"\n• {rule.Query} (max €{rule.MaxPrice}){urgentTag}");
+            }
 
-        return sb.ToString();
+            return sb.ToString();
+        }
     }
 
     public string Load()
     {
-        if (!File.Exists(filePath))
+        lock (rulesLock)
         {
-            File.WriteAllText(filePath,
-                "# One search per line: search words;max price;category;skip words;urgent\n# Example: defect monitor;60;322;barst,strepen\n");
-        }
+            if (!File.Exists(filePath))
+            {
+                File.WriteAllText(filePath,
+                    "# One search per line: search words;max price;category;skip words;urgent\n# Example: defect monitor;60;322;barst,strepen\n");
+            }
 
-        string error = ParseFile(out Dictionary<string, SearchRule> parsed);
-        if (error != "")
-        {
-            return error;
-        }
+            string error = ParseLines(File.ReadAllLines(filePath), out Dictionary<string, SearchRule> parsed);
+            if (error != "")
+            {
+                return error;
+            }
 
-        Rules.Clear();
-        foreach (SearchRule rule in parsed.Values)
-        {
-            rule.Id = nextRuleId++;
-            Rules.Add(rule.Query, rule);
-        }
+            Rules.Clear();
+            foreach (SearchRule rule in parsed.Values)
+            {
+                rule.Id = nextRuleId++;
+                Rules.Add(rule.Query, rule);
+            }
 
-        UpdateFileTimestamp();
-        return "";
+            UpdateFileTimestamp();
+            return "";
+        }
     }
 
     public bool ReloadIfChanged(out string error, out List<string> removedKeys)
@@ -231,56 +268,75 @@ public class SearchList
         error = "";
         removedKeys = new List<string>();
 
-        if (!File.Exists(filePath))
+        lock (rulesLock)
         {
-            return false;
-        }
+            if (!File.Exists(filePath))
+            {
+                return false;
+            }
 
-        DateTime writeUtc = File.GetLastWriteTimeUtc(filePath);
-        if (writeUtc <= LastFileWriteUtc)
-        {
-            return false;
-        }
+            DateTime writeUtc = File.GetLastWriteTimeUtc(filePath);
+            if (writeUtc <= LastFileWriteUtc)
+            {
+                return false;
+            }
 
-        LastFileWriteUtc = writeUtc;
+            string[] lines;
+            try
+            {
+                lines = File.ReadAllLines(filePath);
+            }
+            catch
+            {
+                return false;
+            }
 
-        string parseError = ParseFile(out Dictionary<string, SearchRule> parsed);
-        if (parseError != "")
-        {
-            error = parseError;
+            LastFileWriteUtc = writeUtc;
+
+            string parseError = ParseLines(lines, out Dictionary<string, SearchRule> parsed);
+            if (parseError != "")
+            {
+                error = parseError;
+                return true;
+            }
+
+            foreach (string existingKey in Rules.Keys)
+            {
+                if (!parsed.ContainsKey(existingKey))
+                {
+                    removedKeys.Add(existingKey);
+                }
+            }
+
+            Dictionary<string, int> existingIds = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (SearchRule existing in Rules.Values)
+            {
+                existingIds[existing.Query] = existing.Id;
+            }
+
+            Rules.Clear();
+            foreach (SearchRule rule in parsed.Values)
+            {
+                rule.Id = existingIds.TryGetValue(rule.Query, out int prevId) ? prevId : nextRuleId++;
+                Rules.Add(rule.Query, rule);
+            }
+
             return true;
         }
-
-        foreach (string existingKey in Rules.Keys)
-        {
-            if (!parsed.ContainsKey(existingKey))
-            {
-                removedKeys.Add(existingKey);
-            }
-        }
-
-        Dictionary<string, int> existingIds = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        foreach (SearchRule existing in Rules.Values)
-        {
-            existingIds[existing.Query] = existing.Id;
-        }
-
-        Rules.Clear();
-        foreach (SearchRule rule in parsed.Values)
-        {
-            rule.Id = existingIds.TryGetValue(rule.Query, out int prevId) ? prevId : nextRuleId++;
-            Rules.Add(rule.Query, rule);
-        }
-
-        return true;
     }
 
-    private string ParseFile(out Dictionary<string, SearchRule> parsed)
+    public static string ValidateContent(string content)
+    {
+        string[] lines = content.Replace("\r\n", "\n").Split('\n');
+        return ParseLines(lines, out _);
+    }
+
+    private static string ParseLines(IEnumerable<string> lines, out Dictionary<string, SearchRule> parsed)
     {
         parsed = new Dictionary<string, SearchRule>(StringComparer.OrdinalIgnoreCase);
         int lineNumber = 0;
 
-        foreach (string line in File.ReadAllLines(filePath))
+        foreach (string line in lines)
         {
             lineNumber++;
             string trimmed = line.Trim();
@@ -304,6 +360,62 @@ public class SearchList
         }
 
         return "";
+    }
+
+    private void WriteLinesAtomic(IEnumerable<string> lines)
+    {
+        string tempPath = filePath + ".tmp";
+        File.WriteAllLines(tempPath, lines);
+        File.Move(tempPath, filePath, overwrite: true);
+    }
+
+    private static bool TryNormalizeRule(SearchRule rule, out string error)
+    {
+        error = "";
+        rule.Query = (rule.Query ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
+        if (rule.Query == "" || rule.Query.Contains(';'))
+        {
+            error = "Search text cannot be empty or contain ';'.";
+            return false;
+        }
+
+        if (rule.MaxPrice < 0)
+        {
+            error = "Max price must be 0 or higher.";
+            return false;
+        }
+
+        string rawCat = (rule.Category ?? "").Trim();
+        if (rawCat != "")
+        {
+            if (!TryParseCategory(rawCat, out string cat, out int sub, out string catErr))
+            {
+                error = catErr;
+                return false;
+            }
+
+            rule.Category = cat;
+            if (sub > 0)
+            {
+                rule.SubCategory = sub;
+            }
+        }
+        else
+        {
+            rule.Category = "";
+            rule.SubCategory = 0;
+        }
+
+        rule.SubCategory = Math.Max(0, rule.SubCategory);
+        rule.MinPrice = Math.Max(0, rule.MinPrice);
+        rule.MaxKm = Math.Max(0, rule.MaxKm);
+        rule.Intent = (rule.Intent ?? "").Replace("\r", " ").Replace("\n", " ").Replace(";", " ").Trim();
+        rule.SkipWords = (rule.SkipWords ?? Array.Empty<string>())
+            .Select(w => w.Replace("\r", "").Replace("\n", "").Replace(";", "").Replace(",", "").Trim().ToLowerInvariant())
+            .Where(w => w != "")
+            .Distinct()
+            .ToArray();
+        return true;
     }
 
     private void UpdateFileTimestamp()
@@ -336,7 +448,7 @@ public class SearchList
 
             category = pieces[0].Trim();
             string subPart = pieces[1].Trim();
-            if (category == "" || !int.TryParse(category, out _))
+            if (category == "" || !int.TryParse(category, out int mainNum) || mainNum <= 0)
             {
                 error = $"Include the main category before '/', like 356/2954 (got \"{raw}\").";
                 return false;
@@ -351,7 +463,7 @@ public class SearchList
             return true;
         }
 
-        if (!int.TryParse(category, out _))
+        if (!int.TryParse(category, out int catNum) || catNum <= 0)
         {
             error = $"\"{category}\" is not a valid category. Use a number like 322, or leave it out.";
             return false;

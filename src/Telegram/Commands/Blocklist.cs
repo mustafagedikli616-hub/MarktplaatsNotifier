@@ -57,21 +57,37 @@ public partial class CommandHandler
             await session.Telegram.AnswerCallbackQuery(callbackId, added > 0 ? $"Added {added} words" : "Already added");
             await SendBlocklistMenu(messageId);
         }
-        else if (sub == "rmseller" && parts.Length >= 3 && int.TryParse(parts[2], out int sIdx) &&
-                 sIdx >= 0 && sIdx < session.Blocklist.BlockedSellers.Count)
+        else if (sub == "rmseller" && parts.Length >= 3 && int.TryParse(parts[2], out int sIdx))
         {
-            string name = session.Blocklist.BlockedSellers[sIdx];
-            session.Blocklist.RemoveSeller(name);
-            await session.Telegram.AnswerCallbackQuery(callbackId, $"Unblocked {name}");
-            await SendBlocklistMenu(messageId);
+            List<string> sellers = session.Blocklist.BlockedSellers;
+            if (sIdx >= 0 && sIdx < sellers.Count)
+            {
+                string name = sellers[sIdx];
+                session.Blocklist.RemoveSeller(name);
+                await session.Telegram.AnswerCallbackQuery(callbackId, $"Unblocked {name}");
+                await SendBlocklistMenu(messageId);
+            }
+            else
+            {
+                await session.Telegram.AnswerCallbackQuery(callbackId, "Already removed");
+                await SendBlocklistMenu(messageId);
+            }
         }
-        else if (sub == "rmword" && parts.Length >= 3 && int.TryParse(parts[2], out int wIdx) &&
-                 wIdx >= 0 && wIdx < session.Blocklist.GlobalSkipWords.Count)
+        else if (sub == "rmword" && parts.Length >= 3 && int.TryParse(parts[2], out int wIdx))
         {
-            string word = session.Blocklist.GlobalSkipWords[wIdx];
-            session.Blocklist.RemoveGlobalSkipWord(word);
-            await session.Telegram.AnswerCallbackQuery(callbackId, $"Removed '{word}'");
-            await SendBlocklistMenu(messageId);
+            List<string> words = session.Blocklist.GlobalSkipWords;
+            if (wIdx >= 0 && wIdx < words.Count)
+            {
+                string word = words[wIdx];
+                session.Blocklist.RemoveGlobalSkipWord(word);
+                await session.Telegram.AnswerCallbackQuery(callbackId, $"Removed '{word}'");
+                await SendBlocklistMenu(messageId);
+            }
+            else
+            {
+                await session.Telegram.AnswerCallbackQuery(callbackId, "Already removed");
+                await SendBlocklistMenu(messageId);
+            }
         }
         else
         {
@@ -80,13 +96,16 @@ public partial class CommandHandler
     }
     private async Task SendBlocklistMenu(long? editMessageId = null)
     {
+        List<string> words = session.Blocklist.GlobalSkipWords;
+        List<string> sellers = session.Blocklist.BlockedSellers;
+
         StringBuilder sb = new StringBuilder();
         sb.AppendLine("🚫 <b>Blocklist & Global Skip Words</b>\n");
-        sb.AppendLine(session.Blocklist.GlobalSkipWords.Count > 0
-            ? $"Global skip words: <code>{Encode(string.Join(", ", session.Blocklist.GlobalSkipWords))}</code>"
+        sb.AppendLine(words.Count > 0
+            ? $"Global skip words: <code>{Encode(string.Join(", ", words))}</code>"
             : "Global skip words: <i>none</i>");
-        sb.AppendLine(session.Blocklist.BlockedSellers.Count > 0
-            ? $"Blocked sellers: <code>{Encode(string.Join(", ", session.Blocklist.BlockedSellers))}</code>"
+        sb.AppendLine(sellers.Count > 0
+            ? $"Blocked sellers: <code>{Encode(string.Join(", ", sellers))}</code>"
             : "Blocked sellers: <i>none</i>");
         sb.Append("\n💡 You can also swipe-reply <code>block</code> on any listing to block its seller.");
 
@@ -100,14 +119,14 @@ public partial class CommandHandler
             new[] { Telegram.CallbackButton("🧹 Add junk preset (waterschade, lege doos...)", "blk:preset") }
         };
 
-        for (int i = 0; i < Math.Min(session.Blocklist.BlockedSellers.Count, 5); i++)
+        for (int i = 0; i < Math.Min(sellers.Count, 5); i++)
         {
-            rows.Add(new[] { Telegram.CallbackButton($"❌ Unblock seller: {session.Blocklist.BlockedSellers[i]}", $"blk:rmseller:{i}") });
+            rows.Add(new[] { Telegram.CallbackButton($"❌ Unblock seller: {sellers[i]}", $"blk:rmseller:{i}") });
         }
 
-        for (int i = 0; i < Math.Min(session.Blocklist.GlobalSkipWords.Count, 5); i++)
+        for (int i = 0; i < Math.Min(words.Count, 5); i++)
         {
-            rows.Add(new[] { Telegram.CallbackButton($"❌ Remove word: {session.Blocklist.GlobalSkipWords[i]}", $"blk:rmword:{i}") });
+            rows.Add(new[] { Telegram.CallbackButton($"❌ Remove word: {words[i]}", $"blk:rmword:{i}") });
         }
 
         rows.Add(new[] { Telegram.CallbackButton("🏠 Menu", "menu:home") });

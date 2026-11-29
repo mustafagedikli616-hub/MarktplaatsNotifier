@@ -75,7 +75,13 @@ public class SearchStats
 
     public void SaveIfNeeded()
     {
-        if (DateTime.Now - lastSave >= TimeSpan.FromMinutes(10))
+        bool shouldSave;
+        lock (syncLock)
+        {
+            shouldSave = DateTime.Now - lastSave >= TimeSpan.FromMinutes(10);
+        }
+
+        if (shouldSave)
         {
             Save();
         }

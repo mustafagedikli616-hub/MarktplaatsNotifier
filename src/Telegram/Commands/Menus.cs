@@ -42,7 +42,7 @@ public partial class CommandHandler
                 await session.Telegram.EditMessage(messageId, session.Digest.BuildTodaySummaryHtml(), HomeButtonMarkup(), parseMode: "HTML");
                 break;
             case "stats":
-                await session.Telegram.EditMessage(messageId, session.Stats.BuildReport(session.SearchList.Rules.Keys), HomeButtonMarkup());
+                await session.Telegram.EditMessage(messageId, session.Stats.BuildReport(session.SearchList.GetKeysSnapshot()), HomeButtonMarkup());
                 break;
             case "packs":
                 await SendStarterPacksMenu(messageId);
@@ -120,7 +120,7 @@ public partial class CommandHandler
             int added = 0;
             foreach (SearchRule template in pack.Rules)
             {
-                if (!session.SearchList.Rules.ContainsKey(template.Query))
+                if (!session.SearchList.ContainsQuery(template.Query))
                 {
                     session.SearchList.AddRule(new SearchRule
                     {
@@ -138,7 +138,7 @@ public partial class CommandHandler
             await session.Telegram.AnswerCallbackQuery(callbackId, $"Added {added} searches!");
             await session.Telegram.EditMessage(
                 messageId,
-                $"🎁 Added <b>{added}</b> searches from <b>{Encode(pack.Title)}</b>! ({session.SearchList.Rules.Count} total)\nYou can tweak any price in /list.",
+                $"🎁 Added <b>{added}</b> searches from <b>{Encode(pack.Title)}</b>! ({session.SearchList.Count} total)\nYou can tweak any price in /list.",
                 Telegram.InlineKeyboard(new[]
                 {
                     new[]
@@ -184,9 +184,10 @@ public partial class CommandHandler
             statusLine = L("▶️ Running", "▶️ Actief");
         }
 
+        int searchCount = session.SearchList.Count;
         string text =
             $"🏠 <b>Marktplaats Notifier</b> ({statusLine})\n" +
-            $"🔎 {session.SearchList.Rules.Count} {L("searches", "zoekopdrachten")} · 👀 {session.Watchlist.Count} {L("watched", "gevolgd")} · 📨 {session.ListingsSent} {L("sent", "verstuurd")}\n\n" +
+            $"🔎 {searchCount} {L("searches", "zoekopdrachten")} · 👀 {session.Watchlist.Count} {L("watched", "gevolgd")} · 📨 {session.ListingsSent} {L("sent", "verstuurd")}\n\n" +
             L("Pick an option, paste a Marktplaats link, or type e.g. <code>rtx 3070 under 140</code>.",
               "Kies een optie, plak een Marktplaats link, of typ bijv. <code>rtx 3070 onder 140</code>.");
 
@@ -195,7 +196,7 @@ public partial class CommandHandler
             new[]
             {
                 Telegram.CallbackButton(L("➕ Add Search", "➕ Zoekopdracht"), "menu:add"),
-                Telegram.CallbackButton(L($"📋 Searches ({session.SearchList.Rules.Count})", $"📋 Lijst ({session.SearchList.Rules.Count})"), "list:0")
+                Telegram.CallbackButton(L($"📋 Searches ({searchCount})", $"📋 Lijst ({searchCount})"), "list:0")
             },
             new[]
             {
@@ -285,7 +286,7 @@ public partial class CommandHandler
     private string BuildHelpText()
     {
         string ownerExtra = session.IsOwner
-            ? "\n<b>Admin</b>\n/invite · /users · /logs\n"
+            ? "\n<b>Admin</b>\n/invite · /users · /logs · /export\n"
             : "";
 
         return

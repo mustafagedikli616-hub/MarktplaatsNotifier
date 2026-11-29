@@ -42,8 +42,11 @@ public class AiGrader
     {
         get
         {
-            RolloverDay();
-            return callsToday;
+            lock (cacheLock)
+            {
+                RolloverDayUnlocked();
+                return callsToday;
+            }
         }
     }
 
@@ -120,26 +123,23 @@ public class AiGrader
 
     public async Task<AiGradeResult?> GradeAsync(Listing ad, SearchRule rule, BotSettings settings)
     {
-        RolloverDay();
         if (!IsReady(settings))
         {
             return null;
         }
 
-        if (callsToday >= settings.AiDailyLimit)
-        {
-            return null;
-        }
-
         string cacheKey = $"{ad.Id}|{rule.Query.ToLowerInvariant()}|{rule.Intent.ToLowerInvariant()}";
-        if (!string.IsNullOrEmpty(ad.Id))
+        lock (cacheLock)
         {
-            lock (cacheLock)
+            RolloverDayUnlocked();
+            if (callsToday >= settings.AiDailyLimit)
             {
-                if (cache.TryGetValue(cacheKey, out AiGradeResult? cached))
-                {
-                    return cached;
-                }
+                return null;
+            }
+
+            if (!string.IsNullOrEmpty(ad.Id) && cache.TryGetValue(cacheKey, out AiGradeResult? cached))
+            {
+                return cached;
             }
         }
 
@@ -168,11 +168,12 @@ public class AiGrader
                 _ => ""
             };
 
-            callsToday++;
             AiGradeResult? parsed = ParseGradeJson(rawResponse);
-            if (parsed != null && !string.IsNullOrEmpty(ad.Id))
+            lock (cacheLock)
             {
-                lock (cacheLock)
+                RolloverDayUnlocked();
+                callsToday++;
+                if (parsed != null && !string.IsNullOrEmpty(ad.Id))
                 {
                     if (cache.Count >= 5000)
                     {
@@ -273,20 +274,51 @@ public class AiGrader
         };
 
         string url =
-            $"https://generativelanguage.googleapis.com/v1beta/models/{Uri.EscapeDataString(model)}:generateContent?key={Uri.EscapeDataString(apiKey)}";
+            $"https://generativelanguage.googleapis.com/v1beta/models/{Uri.EscapeDataString(model)}:generateContent";
 
-        using StringContent body = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
-        using HttpResponseMessage response = await aiClient.PostAsync(url, body);
+        using HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Post, url);
+        req.Headers.Add("x-goog-api-key", apiKey);
+        req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+        using HttpResponseMessage response = await aiClient.SendAsync(req);
         response.EnsureSuccessStatusCode();
 
         string json = await response.Content.ReadAsStringAsync();
         using JsonDocument doc = JsonDocument.Parse(json);
-        return doc.RootElement
-            .GetProperty("candidates")[0]
-            .GetProperty("content")
-            .GetProperty("parts")[0]
-            .GetProperty("text")
-            .GetString() ?? "";
+        if (!doc.RootElement.TryGetProperty("candidates", out JsonElement candidates) ||
+            candidates.ValueKind != JsonValueKind.Array || candidates.GetArrayLength() == 0)
+        {
+            return "";
+        }
+
+        if (!candidates[0].TryGetProperty("content", out JsonElement contentEl) ||
+            !contentEl.TryGetProperty("parts", out JsonElement partsEl) ||
+            partsEl.ValueKind != JsonValueKind.Array)
+        {
+            return "";
+        }
+
+        // Skip thinking parts (thought: true) so Gemini 2.5 Flash returns the actual JSON output part
+        string fallback = "";
+        foreach (JsonElement part in partsEl.EnumerateArray())
+        {
+            if (!part.TryGetProperty("text", out JsonElement textEl) || textEl.ValueKind != JsonValueKind.String)
+            {
+                continue;
+            }
+
+            string text = textEl.GetString() ?? "";
+            bool isThought = part.TryGetProperty("thought", out JsonElement thEl) && thEl.ValueKind == JsonValueKind.True;
+            if (!isThought && !string.IsNullOrWhiteSpace(text))
+            {
+                return text;
+            }
+            if (fallback == "")
+            {
+                fallback = text;
+            }
+        }
+
+        return fallback;
     }
 
     private async Task<string> CallClaudeAsync(
@@ -401,41 +433,61 @@ public class AiGrader
         }
 
         string json = raw.Substring(start, end - start + 1);
-        using JsonDocument doc = JsonDocument.Parse(json);
-        JsonElement root = doc.RootElement;
-
-        bool match = true;
-        bool hasMatch = false;
-        if (root.TryGetProperty("match", out JsonElement mEl))
+        try
         {
-            if (mEl.ValueKind == JsonValueKind.True) { match = true; hasMatch = true; }
-            else if (mEl.ValueKind == JsonValueKind.False) { match = false; hasMatch = true; }
-        }
+            using JsonDocument doc = JsonDocument.Parse(json);
+            JsonElement root = doc.RootElement;
 
-        string verdict = root.TryGetProperty("verdict", out JsonElement v)
-            ? (v.GetString() ?? "").Trim().ToUpperInvariant()
-            : "";
-        if (verdict != "BUY" && verdict != "MAYBE" && verdict != "SKIP")
-        {
-            if (!hasMatch)
+            bool match = true;
+            bool hasMatch = false;
+            if (root.TryGetProperty("match", out JsonElement mEl))
             {
-                return null;
+                if (mEl.ValueKind == JsonValueKind.True) { match = true; hasMatch = true; }
+                else if (mEl.ValueKind == JsonValueKind.False) { match = false; hasMatch = true; }
             }
-            verdict = match ? "MAYBE" : "SKIP";
+
+            string verdict = ReadJsonString(root, "verdict").ToUpperInvariant();
+            if (verdict != "BUY" && verdict != "MAYBE" && verdict != "SKIP")
+            {
+                if (!hasMatch)
+                {
+                    return null;
+                }
+                verdict = match ? "MAYBE" : "SKIP";
+            }
+
+            return new AiGradeResult
+            {
+                Match = match,
+                ItemType = ReadJsonString(root, "type"),
+                Verdict = verdict,
+                Reason = ReadJsonString(root, "reason"),
+                Resale = ReadJsonString(root, "resale"),
+                MaxBid = ReadJsonString(root, "max_bid")
+            };
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static string ReadJsonString(JsonElement root, string name)
+    {
+        if (!root.TryGetProperty(name, out JsonElement el))
+        {
+            return "";
         }
 
-        return new AiGradeResult
+        return el.ValueKind switch
         {
-            Match = match,
-            ItemType = root.TryGetProperty("type", out JsonElement t) ? (t.GetString() ?? "").Trim() : "",
-            Verdict = verdict,
-            Reason = root.TryGetProperty("reason", out JsonElement r) ? (r.GetString() ?? "").Trim() : "",
-            Resale = root.TryGetProperty("resale", out JsonElement rs) ? (rs.GetString() ?? "").Trim() : "",
-            MaxBid = root.TryGetProperty("max_bid", out JsonElement mb) ? (mb.GetString() ?? "").Trim() : ""
+            JsonValueKind.String => (el.GetString() ?? "").Trim(),
+            JsonValueKind.Number => el.GetRawText().Trim(),
+            _ => ""
         };
     }
 
-    private void RolloverDay()
+    private void RolloverDayUnlocked()
     {
         DateOnly today = DateOnly.FromDateTime(DateTime.Now);
         if (today != usageDate)

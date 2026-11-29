@@ -59,7 +59,7 @@ public partial class CommandHandler
     }
     private async Task OfferNaturalSearchAdd(string query, int maxPrice)
     {
-        if (session.SearchList.Rules.ContainsKey(query))
+        if (session.SearchList.ContainsQuery(query))
         {
             await session.Telegram.SendText($"⚠️ \"{query}\" is already in your list.");
             return;
@@ -99,7 +99,7 @@ public partial class CommandHandler
             return;
         }
 
-        if (session.SearchList.Rules.ContainsKey(searchText))
+        if (session.SearchList.ContainsQuery(searchText))
         {
             step = "";
             await session.Telegram.SendText($"⚠️ \"{searchText}\" is already in your list.");
@@ -119,7 +119,7 @@ public partial class CommandHandler
             return;
         }
 
-        if (session.SearchList.Rules.ContainsKey(parsed!.Query))
+        if (session.SearchList.ContainsQuery(parsed!.Query))
         {
             step = "";
             await session.Telegram.SendText($"⚠️ \"{parsed.Query}\" is already in your list.");
@@ -394,8 +394,16 @@ public partial class CommandHandler
         }
         else if (step == "ai_url")
         {
+            string url = text.Trim();
+            if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? parsedUri) ||
+                (parsedUri.Scheme != Uri.UriSchemeHttp && parsedUri.Scheme != Uri.UriSchemeHttps))
+            {
+                await session.Telegram.SendText("❌ Send a valid http:// or https:// URL, like <code>http://localhost:11434</code>. (or /cancel)", parseMode: "HTML");
+                return;
+            }
+
             step = "";
-            session.Settings.AiBaseUrl = text.Trim();
+            session.Settings.AiBaseUrl = url;
             session.Settings.Save();
             await session.Telegram.SendText($"✅ Ollama URL set to <code>{Encode(session.Settings.AiBaseUrl)}</code>.", parseMode: "HTML");
             await SendAiMenu();
@@ -535,7 +543,7 @@ public partial class CommandHandler
     }
     private async Task SendFilteredList(string keyword)
     {
-        List<SearchRule> matches = session.SearchList.Rules.Values
+        List<SearchRule> matches = session.SearchList.GetRulesSnapshot()
             .Where(r => r.Query.Contains(keyword, StringComparison.OrdinalIgnoreCase))
             .Take(15)
             .ToList();
@@ -576,7 +584,7 @@ public partial class CommandHandler
     }
     private async Task SendListPage(int page, long? editMessageId = null)
     {
-        List<SearchRule> all = session.SearchList.Rules.Values.ToList();
+        List<SearchRule> all = session.SearchList.GetRulesSnapshot();
         if (all.Count == 0)
         {
             string emptyText = "📋 You have no searches yet. Send /add, pick a Starter Pack, or paste a Marktplaats URL!";
@@ -621,12 +629,7 @@ public partial class CommandHandler
         {
             SearchRule rule = all[i];
             string prefix = rule.Urgent ? "🚨 " : "";
-            string label = $"{prefix}{rule.Query} (€{rule.MaxPrice})";
-            if (label.Length > 48)
-            {
-                label = label.Substring(0, 45) + "...";
-            }
-
+            string label = Telegram.SafeTruncate($"{prefix}{rule.Query} (€{rule.MaxPrice})", 45);
             rows.Add(new[] { Telegram.CallbackButton(label, $"item:{rule.Id}:{page}") });
         }
 
@@ -668,10 +671,25 @@ public partial class CommandHandler
 
         StringBuilder sb = new StringBuilder();
         sb.AppendLine($"🔎 <b>{Encode(rule.Query)}</b>\n");
-        sb.AppendLine($"💶 Max price: <b>€{rule.MaxPrice}</b>");
+        sb.AppendLine($"💶 Max price: <b>€{rule.MaxPrice}</b>" + (rule.MinPrice > 0 ? $" (min €{rule.MinPrice})" : ""));
         sb.AppendLine($"📂 Category: <b>{Encode(categoryText)}</b>");
         sb.AppendLine($"🚫 Skip words: <code>{Encode(skipText)}</code>");
         sb.Append($"🚨 Urgent: <b>{urgentText}</b>");
+
+        List<string> extraFlags = new List<string>();
+        if (rule.Defect) extraFlags.Add("defect");
+        if (rule.Bieden) extraFlags.Add("bieden");
+        if (rule.Vinted) extraFlags.Add("vinted");
+        if (rule.Tweedehands) extraFlags.Add("2dehands");
+        if (rule.MaxKm > 0) extraFlags.Add($"maxkm={rule.MaxKm}");
+        if (extraFlags.Count > 0)
+        {
+            sb.Append($"\n🏷️ Flags: <code>{Encode(string.Join(", ", extraFlags))}</code>");
+        }
+        if (!string.IsNullOrWhiteSpace(rule.Intent))
+        {
+            sb.Append($"\n🎯 Intent: <i>{Encode(rule.Intent)}</i>");
+        }
 
         string markup = Telegram.InlineKeyboard(new[]
         {
@@ -721,7 +739,7 @@ public partial class CommandHandler
         string baseText = knownName != null ? $"{knownName} ({category})" : category;
         if (subCategory != 0)
         {
-            string subName = categoryNames.GetValueOrDefault(subCategory, "");
+            string subName = categoryNames.TryGetValue(subCategory, out string? foundSub) ? foundSub : "";
             baseText += subName != "" ? $" / {subName} ({subCategory})" : $" / {subCategory}";
         }
 

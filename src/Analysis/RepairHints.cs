@@ -14,7 +14,7 @@ public class RepairHint
 public class RepairHints
 {
     private static readonly Regex NegationBeforeWord = new Regex(
-        @"\b(?:geen|zonder)\s+(?:(?:enkele|enige|zichtbare)\s+)?$",
+        @"\b(?:geen|zonder)\s+(?:(?:enkele|enige|zichtbare)\s+|[\p{L}\d]+\s+of\s+)?$",
         RegexOptions.Compiled);
 
     private readonly List<RepairHint> rules = new List<RepairHint>();
@@ -101,9 +101,12 @@ public class RepairHints
         }
 
         DateTime writeUtc = File.GetLastWriteTimeUtc(filePath);
-        if (writeUtc <= lastFileWriteUtc)
+        lock (syncLock)
         {
-            return false;
+            if (writeUtc <= lastFileWriteUtc)
+            {
+                return false;
+            }
         }
 
         Load();

@@ -48,6 +48,17 @@ try
         File.ReadAllText(Path.Combine(simDir, "searches.txt")).Contains("bieden,min=25,maxkm=15,intent=the drill itself, not batteries"));
     Check("Rejects unknown 5th-column flag", sl.Add("badflag;50;322;;banana").StartsWith("❌"));
     Check("Rejects /2954 without main category", sl.Add("bad;50;/2954").StartsWith("❌"));
+    Check("Rejects zero or negative category", sl.Add("badcat;50;0").StartsWith("❌") && sl.Add("badcat2;50;-5").StartsWith("❌"));
+    Check("Rejects empty or semicolon query in AddRule (guards stale Telegram buttons)",
+        sl.AddRule(new SearchRule { Query = "", MaxPrice = 50 }).StartsWith("❌") &&
+        sl.AddRule(new SearchRule { Query = "a;b", MaxPrice = 50 }).StartsWith("❌"));
+    Check("AddRule normalizes '356/2954' category string",
+        sl.AddRule(new SearchRule { Query = "norm cat test", MaxPrice = 80, Category = "356/2954" }).StartsWith("✅") &&
+        sl.TryGetRule("norm cat test", out var normRule) && normRule!.Category == "356" && normRule.SubCategory == 2954);
+    sl.Remove("norm cat test", out _);
+    Check("ValidateContent catches invalid searches.txt without modifying disk",
+        SearchList.ValidateContent("valid item;50;322\n") == "" &&
+        SearchList.ValidateContent("broken line without price\n") != "");
     Check("Rejects negative price", sl.Add("neg;-10;322").StartsWith("❌"));
     Check("Case-insensitive duplicate check", sl.Add("TEST ITEM;50").StartsWith("⚠️"));
     Check("Case-insensitive Remove", sl.Remove("TEST ITEM", out string remKey).StartsWith("🗑️") && remKey == "test item");
@@ -75,6 +86,10 @@ try
         Filters.MatchesSearch("rtx 3070", new Listing { Title = "MSI RTX3070 Gaming X" }));
     Check("ExtractMentionedPrice reads Vraagprijs €220", Filters.ExtractMentionedPrice("Goede monitor. Vraagprijs €220.") == 220);
     Check("ExtractMentionedPrice ignores nieuwprijs €500", Filters.ExtractMentionedPrice("Nieuwprijs €500, bieden graag") == 0);
+    Check("ExtractMentionedPrice parses Dutch thousands separators (1.250 euro / € 1.299,-) & separate-clause vraagprijs",
+        Filters.ExtractMentionedPrice("Vraagprijs 1.250 euro") == 1250 &&
+        Filters.ExtractMentionedPrice("Mag weg voor € 1.299,-") == 1299 &&
+        Filters.ExtractMentionedPrice("Nieuwprijs €1.200, vraagprijs €450") == 450);
     Check("FindFaultWord catches broken condition & fault words, ignores negated",
         Filters.FindFaultWord(new Listing { Condition = "Niet werkend", Title = "Monitor" }) == "niet werkend" &&
         Filters.FindFaultWord(new Listing { Title = "PS5 geeft geen beeld meer" }) == "geen beeld" &&
@@ -112,6 +127,10 @@ try
     AiGradeResult? aiMismatch = AiGrader.ParseGradeJson("""{"match":false,"type":"accessory","reason":"Just a plastic stand"}""");
     Check("AiGrader parses match/type/reason JSON cleanly",
         aiMismatch != null && !aiMismatch.Match && aiMismatch.ItemType == "accessory");
+    AiGradeResult? aiNumeric = AiGrader.ParseGradeJson("""{"match":true,"verdict":"BUY","reason":"Good","resale":150,"max_bid":65}""");
+    Check("AiGrader handles numeric resale/max_bid & malformed JSON safely",
+        aiNumeric != null && aiNumeric.Resale == "150" && aiNumeric.MaxBid == "65" &&
+        AiGrader.ParseGradeJson("{not valid json}") == null);
 
     Console.WriteLine("\n=== 3. BusinessFilter, RepairHints & PriceLookup ===");
     Check("BVermeer is NOT flagged as BV", BusinessFilter.Score(new Listing { SellerName = "BVermeer", Title = "Monitor", Price = 50 }) == 0);
@@ -144,6 +163,11 @@ try
     """;
     List<Listing> twAds = TweakersSource.ParseRss(sampleRss);
     Check("TweakersSource parses RSS and skips Gevraagd", twAds.Count == 1 && twAds[0].Id == "tw3612345" && twAds[0].Price == 135 && twAds[0].Source == "Tweakers");
+    string twThousandsRss = """<?xml version="1.0"?><rss version="2.0"><channel><item><title>RTX 5080 - € 1.299,-</title><link>https://tweakers.net/other/abc</link><guid>guid-stable-1</guid><description>Nieuw</description></item></channel></rss>""";
+    List<Listing> twTh = TweakersSource.ParseRss(twThousandsRss);
+    List<Listing> twTh2 = TweakersSource.ParseRss(twThousandsRss);
+    Check("TweakersSource parses € 1.299,- as 1299 (not 1) and produces deterministic fallback IDs",
+        twTh.Count == 1 && twTh[0].Price == 1299 && twTh[0].Id == twTh2[0].Id && twTh[0].Id.StartsWith("tw"));
 
     string sample2dh = """{"listings":[{"itemId":"m2470060087","title":"Gaming Monitor 144Hz","description":"Prima staat","priceInfo":{"priceCents":6500,"priceType":"FIXED"},"location":{"cityName":"Antwerpen"},"vipUrl":"/v/computers/m2470060087","attributes":[{"key":"delivery","value":"Verzenden"}]}]}""";
     List<Listing> beAds = TweedehandsSource.ParseJson(sample2dh);
@@ -174,12 +198,18 @@ try
     string sampleVinted = """<div data-testid="product-item-id-10982054445"><img src="https://images1.vinted.net/t/1.webp" alt="Vendo nintendo switch, Merk: Nintendo, Staat: Heel goed, 100.00 €, 105.70 €" data-testid="product-item-id-10982054445--image--img"/><a href="/items/10982054445-vendo-nintendo-switch?referrer=catalog" data-testid="product-item-id-10982054445--overlay-link"></a></div>""";
     List<Listing> vAds = VintedSource.ParseHtml(sampleVinted);
     Check("VintedSource parses SSR card title, price, condition, and link", vAds.Count == 1 && vAds[0].Id == "vinted-10982054445" && vAds[0].Title == "Vendo nintendo switch" && vAds[0].Price == 100 && vAds[0].Condition == "Heel goed" && vAds[0].Source == "Vinted");
+    string vintedThousands = """<div data-testid="product-item-id-20001"><img src="https://images1.vinted.net/t/2.webp" alt="Gaming PC (nieuw 2000 €), Merk: Custom, Staat: Zeer goed, 1.200,00 €, 1.260,70 €" data-testid="product-item-id-20001--image--img"/><a href="/items/20001-gaming-pc" data-testid="product-item-id-20001--overlay-link"></a></div>""";
+    List<Listing> vTh = VintedSource.ParseHtml(vintedThousands);
+    Check("VintedSource parses 1.200,00 € (not 200) and ignores earlier price in title",
+        vTh.Count == 1 && Math.Abs(vTh[0].Price - 1200.0) < 0.01);
 
     Check("ImageHasher AreSimilar matches close dHash (<= 6 bits)", ImageHasher.AreSimilar("d:000000000000000f", "d:0000000000000000", 6));
     Check("ImageHasher AreSimilar rejects distant dHash", !ImageHasher.AreSimilar("d:ffffffffffffffff", "d:0000000000000000", 6));
     byte[] fakeJpeg1 = new byte[] { 0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x01, 0x02, 0xFF, 0xDA, 0x00, 0x04, 0x00, 0x00, 0x11, 0x22, 0x33, 0x44, 0xFF, 0xD9 };
     byte[] fakeJpeg2 = new byte[] { 0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x04, 0x99, 0x88, 0xFF, 0xDA, 0x00, 0x04, 0x00, 0x00, 0x11, 0x22, 0x33, 0x44, 0xFF, 0xD9 };
     Check("ImageHasher strips EXIF metadata on fallback JPEG scan hash", ImageHasher.ComputeHash(fakeJpeg1) == ImageHasher.ComputeHash(fakeJpeg2));
+    byte[] badSosJpeg = new byte[] { 0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x20, 0x00, 0x20, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xDA, 0x00, 0x02, 0xFF, 0xD9 };
+    Check("ImageHasher handles malformed 2-byte SOS JPEG without throwing", ImageHasher.ComputeHash(badSosJpeg) != "");
 
     Console.WriteLine("\n=== 5. Listing.FromJson & ListingHistory (Price drops + Photo Repost + Concurrency) ===");
     string oddJson = """
@@ -201,6 +231,14 @@ try
         Listing ad = Listing.FromJson(doc.RootElement);
         Check("Handles >int.MaxValue priceCents without overflow", Math.Abs(ad.Price - 99999999.0) < 0.01);
         Check("Handles null cityName & attribute safely", ad.City == "Onbekend" && ad.Condition == "" && ad.PhotoUrls.Count == 2);
+    }
+
+    string negDistJson = """{"itemId":"m2189999990","title":"Monitor","location":{"distanceMeters":-500},"attributes":[{"key":"years","value":5}]}""";
+    using (JsonDocument doc = JsonDocument.Parse(negDistJson))
+    {
+        Listing ad = Listing.FromJson(doc.RootElement);
+        Check("Listing.FromJson maps negative distanceMeters to -1 and tolerates non-string attributes",
+            ad.DistanceKm == -1 && ad.Title == "Monitor");
     }
 
     string minBidZeroJson = """{"itemId":"m2499999998","title":"DDR5 32GB 6000MHz","priceInfo":{"priceCents":0,"priceType":"MIN_BID"},"location":{"distanceMeters":2000,"cityName":"Utrecht"}}""";
@@ -255,11 +293,35 @@ try
     HistoryEntry? photoRepost = hist.FindRepost(renamedRepost, out bool byPhoto);
     Check("FindRepost detects reposted photo even when title & seller changed", photoRepost?.Id == "m1001" && byPhoto);
 
+    // FindStaleListings excludes non-Marktplaats IDs (cb-*, tw*, vinted-*, 2dh-*)
+    sl.Add("stale test;100;322");
+    Blocklist bl = new Blocklist(simDir);
+    hist.Remember(new Listing { Id = "cb-999", Title = "Coolblue stale", CategoryId = 322, Price = 120 }, "stale test");
+    hist.Remember(new Listing { Id = "tw999", Title = "Tweakers stale", CategoryId = 322, Price = 120 }, "stale test");
+    hist.Remember(new Listing { Id = "m9990001", Title = "Marktplaats stale", CategoryId = 322, Price = 120 }, "stale test");
+    hist.GetById("cb-999")!.FirstSeen = DateTime.Now.AddDays(-10);
+    hist.GetById("tw999")!.FirstSeen = DateTime.Now.AddDays(-10);
+    hist.GetById("m9990001")!.FirstSeen = DateTime.Now.AddDays(-10);
+    var staleList = hist.FindStaleListings(sl, bl, 7);
+    Check("FindStaleListings returns only Marktplaats IDs (excludes cb-/tw)",
+        staleList.Count == 1 && staleList[0].Entry.Id == "m9990001");
+    sl.Remove("stale test", out _);
+
     Console.WriteLine("\n=== 6. URL Parser, Scheduler, Limiter, Telegram Mock & Live WebDashboard + SSE ===");
-    Check("MarktplaatsUrlParser extracts search & shared listing URLs",
+    Check("MarktplaatsUrlParser extracts search & shared listing URLs and handles malformed % escapes",
         MarktplaatsUrlParser.TryParse("https://www.marktplaats.nl/l/computers-en-software/q/rtx+3070/#PriceCentsTo:14000", out var pUrl, out _) &&
         pUrl!.Query == "rtx 3070" && pUrl.MaxPrice == 140 &&
+        MarktplaatsUrlParser.TryParse("https://www.marktplaats.nl/q/rtx+%ZZ/", out var badPctUrl, out _) &&
+        badPctUrl!.Query.Contains("rtx") &&
         MarktplaatsUrlParser.TryExtractListingUrl("Monitor https://link.marktplaats.nl/m2189123456", out _, out var lId) && lId == "m2189123456");
+
+    // SafeTruncate must never split UTF-16 surrogate pairs (emojis)
+    string emojiText = "1234" + "🔥" + "6789"; // index 4-5 is surrogate pair
+    string truncated = Telegram.SafeTruncate(emojiText, 5);
+    Check("Telegram.SafeTruncate avoids splitting UTF-16 emoji surrogates",
+        !char.IsHighSurrogate(truncated[truncated.Length - 4]) && truncated == "1234...");
+    Check("Telegram.ListingButtons omits callback buttons when itemId exceeds 50 bytes",
+        !Telegram.ListingButtons("https://example.com", new string('a', 60), false).Contains("callback_data"));
 
     int tgMessagesSent = 0;
     HttpClient mockClient = new HttpClient(new MockHandler(req =>
@@ -295,15 +357,28 @@ try
     await owner.Commands!.HandleMessage("/menu", null);
     Check("Opening /menu as owner succeeds without null userManager", tgMessagesSent > beforeMenu);
 
-    // EventLog init, feedback callback, and ExportZip
+    // Stale url:save button with empty pendingRule must not corrupt searches.txt
+    int countBeforeStale = owner.SearchList.Count;
+    await owner.Commands!.HandleCallback("cb-stale-save", 1, "url:save");
+    Check("Stale url:save button with empty pendingRule doesn't add invalid rule",
+        owner.SearchList.Count == countBeforeStale);
+
+    // Watermark <= 0 must be ignored so empty initial fetches don't disable quiet baseline
+    owner.SetWatermark("empty-search", 0);
+    Check("UserSession.SetWatermark ignores 0 to prevent flood on next fetch",
+        !owner.HasWatermark("empty-search") && owner.GetWatermark("empty-search") == 0);
+
+    // EventLog init, feedback callback, and back-to-back ExportZip without collision
     EventLog.Init(simDir);
     EventLog.Write("sent", new { id = "m1001", price = 55 });
     await owner.Commands!.HandleCallback("cb-fb", 1, "fb:good:m1001");
     string expZipPath = EventLog.ExportZip(7);
+    string expZipPath2 = EventLog.ExportZip(7);
     byte[] expBytes = File.ReadAllBytes(expZipPath);
     File.Delete(expZipPath);
-    Check("EventLog writes JSONL, logs feedback callback, and exports valid .zip",
-        expBytes.Length > 50 && expBytes[0] == (byte)'P' && expBytes[1] == (byte)'K' && EventLog.HashUser("100").Length == 10);
+    File.Delete(expZipPath2);
+    Check("EventLog writes JSONL, logs feedback callback, and exports collision-free .zip",
+        expZipPath != expZipPath2 && expBytes.Length > 50 && expBytes[0] == (byte)'P' && expBytes[1] == (byte)'K' && EventLog.HashUser("100").Length == 10);
 
     // Test 11a: Telegram 429 retry_after waits and retries cleanly
     int attempts429 = 0;
@@ -367,6 +442,11 @@ try
 
     var pcResp = await webClient.PostAsync("/api/price-check", new StringContent("""{"query":"rtx 3070"}""", Encoding.UTF8, "application/json"));
     Check("POST /api/price-check returns computed median", pcResp.IsSuccessStatusCode && (await pcResp.Content.ReadAsStringAsync()).Contains("120"));
+
+    var badCatResp = await webClient.PostAsync("/api/searches", new StringContent("""{"query":"webcattest","maxPrice":50,"category":"abc"}""", Encoding.UTF8, "application/json"));
+    var badWatchResp = await webClient.PostAsync("/api/watchlist", new StringContent("""{"id":"cb-12345","title":"Coolblue"}""", Encoding.UTF8, "application/json"));
+    Check("WebDashboard rejects invalid category and non-Marktplaats watchlist ID with 400",
+        badCatResp.StatusCode == HttpStatusCode.BadRequest && badWatchResp.StatusCode == HttpStatusCode.BadRequest);
 
     // SSE /api/events live push verification (client is registered before ": connected" is written)
     using CancellationTokenSource sseCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));

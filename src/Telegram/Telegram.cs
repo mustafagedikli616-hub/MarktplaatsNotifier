@@ -50,7 +50,7 @@ public class Telegram
         };
 
         bool isMarktplaats = source.Equals("Marktplaats", StringComparison.OrdinalIgnoreCase);
-        if (string.IsNullOrWhiteSpace(itemId))
+        if (string.IsNullOrWhiteSpace(itemId) || Encoding.UTF8.GetByteCount(itemId) > 50)
         {
             return InlineKeyboard(new[]
             {
@@ -377,7 +377,11 @@ public class Telegram
         {
             sb.Append(" · business");
         }
-        sb.Append($" · 📸 {ad.PhotoCount}\n");
+        if (ad.PhotoCount > 0)
+        {
+            sb.Append($" · 📸 {ad.PhotoCount}");
+        }
+        sb.Append('\n');
 
         if (ad.ScamWarning != "")
         {
@@ -396,11 +400,7 @@ public class Telegram
 
         if (ad.Description != "")
         {
-            string snippet = ad.Description;
-            if (snippet.Length > 150)
-            {
-                snippet = snippet.Substring(0, 150) + "...";
-            }
+            string snippet = SafeTruncate(ad.Description, 150);
             sb.Append($"📝 <i>{Encode(snippet)}</i>\n");
         }
 
@@ -571,6 +571,22 @@ public class Telegram
     }
 
     private static string Encode(string value) => WebUtility.HtmlEncode(value);
+
+    public static string SafeTruncate(string text, int maxLength)
+    {
+        if (string.IsNullOrEmpty(text) || text.Length <= maxLength)
+        {
+            return text;
+        }
+
+        int cut = Math.Max(0, maxLength);
+        if (cut > 0 && cut < text.Length && char.IsHighSurrogate(text[cut - 1]))
+        {
+            cut--;
+        }
+
+        return text.Substring(0, cut) + "...";
+    }
 
     private static List<string> SplitIntoChunks(string text, int maxLength)
     {

@@ -45,7 +45,7 @@ public partial class CommandHandler
     }
     private async Task HandleInlineWatchToggle(string callbackId, long messageId, string itemId)
     {
-        SentListingRef? recent = session.RecentById.GetValueOrDefault(itemId);
+        SentListingRef? recent = session.GetRecentById(itemId);
         HistoryEntry? hist = session.History.GetById(itemId);
         string fallbackUrl = recent?.Link ?? $"https://link.marktplaats.nl/{itemId}";
 
@@ -109,7 +109,7 @@ public partial class CommandHandler
             string statusStr = item.Status == "RESERVED" ? " 🔒" : "";
             sb.AppendLine($"• <a href=\"{Encode(item.Link)}\">{Encode(item.Title)}</a> — {priceStr}{bidStr}{targetStr}{statusStr}");
 
-            string shortTitle = item.Title.Length > 22 ? item.Title.Substring(0, 19) + "..." : item.Title;
+            string shortTitle = Telegram.SafeTruncate(item.Title, 19);
             rows.Add(new[]
             {
                 Telegram.CallbackButton($"🎯 {shortTitle}", $"wtgt:{item.Id}"),
@@ -151,7 +151,7 @@ public partial class CommandHandler
                 $"• <a href=\"{Encode(url)}\">{Encode(entry.Title)}</a>\n" +
                 $"   💶 {Listing.FormatEuro(entry.Price)} (your max €{maxPrice}) · 🕒 {daysOld}d unsold · {Encode(entry.Search)}");
 
-            string shortTitle = entry.Title.Length > 28 ? entry.Title.Substring(0, 25) + "..." : entry.Title;
+            string shortTitle = Telegram.SafeTruncate(entry.Title, 25);
             rows.Add(new[] { Telegram.CallbackButton($"👀 Watch: {shortTitle}", $"ws:{entry.Id}") });
         }
 

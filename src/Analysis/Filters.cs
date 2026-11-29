@@ -15,9 +15,9 @@ public static class Filters
 
     private static readonly Regex[] AskingPricePatterns =
     {
-        new Regex(@"\b(?:vraagprijs|richtprijs|minimaal|mag weg voor|vaste prijs)\s*:?\s*€?\s*(\d{2,5})(?:[.,](\d{2}))?\b", RegexOptions.Compiled | RegexOptions.IgnoreCase),
-        new Regex(@"€\s*(\d{2,5})(?:[.,](\d{2}))?\b", RegexOptions.Compiled),
-        new Regex(@"\b(\d{2,5})(?:[.,](\d{2}))?\s*(?:euro|eur)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)
+        new Regex(@"\b(?:vraagprijs|richtprijs|minimaal|mag weg voor|vaste prijs)\s*:?\s*€?\s*(\d{1,3}(?:\.\d{3})+|\d{2,5})(?!\d)(?:[.,](\d{2}|-)(?!\d))?", RegexOptions.Compiled | RegexOptions.IgnoreCase),
+        new Regex(@"€\s*(\d{1,3}(?:\.\d{3})+|\d{2,5})(?!\d)(?:[.,](\d{2}|-)(?!\d))?", RegexOptions.Compiled),
+        new Regex(@"(?<![\d.,])(\d{1,3}(?:\.\d{3})+|\d{2,5})(?!\d)(?:[.,](\d{2}|-)(?!\d))?\s*(?:euro|eur)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)
     };
 
     private static readonly string[] RetailPriceMarkers =
@@ -77,6 +77,11 @@ public static class Filters
             {
                 int contextStart = Math.Max(0, match.Index - 28);
                 string before = lower.Substring(contextStart, match.Index - contextStart);
+                int lastSep = before.LastIndexOfAny(ClauseSeparators);
+                if (lastSep >= 0)
+                {
+                    before = before.Substring(lastSep + 1);
+                }
                 bool isRetailContext = false;
                 foreach (string marker in RetailPriceMarkers)
                 {
@@ -92,7 +97,8 @@ public static class Filters
                     continue;
                 }
 
-                if (!int.TryParse(match.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int euros))
+                string cleanEuros = match.Groups[1].Value.Replace(".", "");
+                if (!int.TryParse(cleanEuros, NumberStyles.Integer, CultureInfo.InvariantCulture, out int euros))
                 {
                     continue;
                 }
@@ -103,7 +109,7 @@ public static class Filters
                 }
 
                 double amount = euros;
-                if (match.Groups.Count > 2 && match.Groups[2].Success &&
+                if (match.Groups.Count > 2 && match.Groups[2].Success && match.Groups[2].Value != "-" &&
                     int.TryParse(match.Groups[2].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int cents))
                 {
                     amount += cents / 100.0;

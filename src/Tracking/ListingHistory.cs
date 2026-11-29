@@ -174,13 +174,17 @@ public class ListingHistory
         }
     }
 
-    public void MarkPriceAlerted(string itemId)
+    public void MarkPriceAlerted(string itemId, double alertedPrice = 0)
     {
         lock (listLock)
         {
             if (entries.TryGetValue(itemId, out HistoryEntry? entry))
             {
-                entry.LastAlertedPrice = entry.Price;
+                if (alertedPrice > 0 && entry.Price <= 0)
+                {
+                    entry.Price = alertedPrice;
+                }
+                entry.LastAlertedPrice = alertedPrice > 0 ? alertedPrice : entry.Price;
                 entry.PendingDropFrom = 0;
                 entry.CheckedDropSearches.Clear();
             }
@@ -204,7 +208,7 @@ public class ListingHistory
                 if (entry.Category == category &&
                     entry.Search.Equals(search, StringComparison.OrdinalIgnoreCase) &&
                     entry.Price >= 15 &&
-                    Filters.FindAccessoryWord(entry.Title, "") == "")
+                    Filters.FindAccessoryWord(entry.Title, search) == "")
                 {
                     prices.Add(entry.Price);
                 }
@@ -332,6 +336,12 @@ public class ListingHistory
                     continue;
                 }
 
+                // Only Marktplaats listing IDs (e.g. "m2189123456") can be linked/watched via link.marktplaats.nl
+                if (!entry.Id.StartsWith("m", StringComparison.OrdinalIgnoreCase) || entry.Id.Contains('-'))
+                {
+                    continue;
+                }
+
                 if ((now - entry.LastSeen).TotalDays > 3)
                 {
                     continue;
@@ -343,7 +353,7 @@ public class ListingHistory
                     continue;
                 }
 
-                if (!searchList.Rules.TryGetValue(entry.Search, out SearchRule? rule))
+                if (!searchList.TryGetRule(entry.Search, out SearchRule? rule) || rule == null)
                 {
                     continue;
                 }

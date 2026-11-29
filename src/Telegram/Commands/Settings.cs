@@ -35,34 +35,22 @@ public partial class CommandHandler
 
             if (lowerName == "searches.txt")
             {
-                string target = Path.Combine(session.DataDir, "searches.txt");
-                string backup = target + ".before_upload";
-                if (File.Exists(target))
-                {
-                    File.Copy(target, backup, overwrite: true);
-                }
-
-                await File.WriteAllBytesAsync(target, bytes);
-                string err = session.SearchList.Load();
+                string content = Encoding.UTF8.GetString(bytes);
+                string err = SearchList.ValidateContent(content);
                 if (err != "")
                 {
-                    if (File.Exists(backup))
-                    {
-                        File.Move(backup, target, overwrite: true);
-                        session.SearchList.Load();
-                    }
-
                     await session.Telegram.SendText($"❌ Invalid searches.txt:\n{err}\n\nKept your previous searches.");
                     return;
                 }
 
-                if (File.Exists(backup))
-                {
-                    File.Delete(backup);
-                }
+                string target = Path.Combine(session.DataDir, "searches.txt");
+                string tempPath = target + ".upload.tmp";
+                await File.WriteAllBytesAsync(tempPath, bytes);
+                File.Move(tempPath, target, overwrite: true);
+                session.SearchList.Load();
 
                 await session.Telegram.SendText(
-                    $"✅ Restored <b>searches.txt</b> ({session.SearchList.Rules.Count} searches loaded)!",
+                    $"✅ Restored <b>searches.txt</b> ({session.SearchList.Count} searches loaded)!",
                     Telegram.InlineKeyboard(new[] { new[] { Telegram.CallbackButton("🏠 Menu", "menu:home") } }),
                     parseMode: "HTML");
                 return;
@@ -76,7 +64,7 @@ public partial class CommandHandler
                 }
 
                 await session.Telegram.SendText(
-                    $"✅ <b>Backup restored!</b>\nRestored files: <code>{Encode(string.Join(", ", restored))}</code>\n🔎 {session.SearchList.Rules.Count} searches active.",
+                    $"✅ <b>Backup restored!</b>\nRestored files: <code>{Encode(string.Join(", ", restored))}</code>\n🔎 {session.SearchList.Count} searches active.",
                     Telegram.InlineKeyboard(new[] { new[] { Telegram.CallbackButton("🏠 Menu", "menu:home") } }),
                     parseMode: "HTML");
             }
@@ -286,7 +274,7 @@ public partial class CommandHandler
         foreach (UserSession u in userManager.AllUsers)
         {
             string role = u.IsOwner ? "👑 Owner" : "👤 Member";
-            sb.AppendLine($"• {role}: <b>{Encode(u.Name)}</b> — {u.SearchList.Rules.Count} searches, {Encode(u.Postcode)} ({u.PickupKm} km)");
+            sb.AppendLine($"• {role}: <b>{Encode(u.Name)}</b> — {u.SearchList.Count} searches, {Encode(u.Postcode)} ({u.PickupKm} km)");
             if (!u.IsOwner)
             {
                 rows.Add(new[] { Telegram.CallbackButton($"🗑️ Remove {u.Name}", $"usr:del:{u.ChatId}") });

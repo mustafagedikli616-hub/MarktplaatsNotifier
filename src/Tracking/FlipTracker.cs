@@ -23,11 +23,18 @@ public class FlipTracker
     private static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions { WriteIndented = true };
 
     private readonly string filePath;
+    private readonly object syncLock = new object();
     private readonly List<FlipItem> items = new List<FlipItem>();
     private int nextId = 1;
 
-    public IReadOnlyList<FlipItem> OpenItems => items.Where(i => !i.SellPrice.HasValue).ToList();
-    public IReadOnlyList<FlipItem> AllItems => items.ToList();
+    public IReadOnlyList<FlipItem> OpenItems
+    {
+        get { lock (syncLock) { return items.Where(i => !i.SellPrice.HasValue).ToList(); } }
+    }
+    public IReadOnlyList<FlipItem> AllItems
+    {
+        get { lock (syncLock) { return items.ToList(); } }
+    }
 
     public FlipTracker(string? dataDir = null)
     {
@@ -37,86 +44,120 @@ public class FlipTracker
 
     public void Load()
     {
-        items.Clear();
-        nextId = 1;
-        if (!File.Exists(filePath))
+        lock (syncLock)
         {
-            return;
-        }
-
-        try
-        {
-            List<FlipItem>? loaded = JsonSerializer.Deserialize<List<FlipItem>>(File.ReadAllText(filePath));
-            if (loaded != null)
+            items.Clear();
+            nextId = 1;
+            if (!File.Exists(filePath))
             {
-                items.AddRange(loaded);
-                foreach (FlipItem item in items)
+                return;
+            }
+
+            try
+            {
+                List<FlipItem>? loaded = JsonSerializer.Deserialize<List<FlipItem>>(File.ReadAllText(filePath));
+                if (loaded != null)
                 {
-                    if (item.Id >= nextId)
+                    items.AddRange(loaded);
+                    foreach (FlipItem item in items)
                     {
-                        nextId = item.Id + 1;
+                        if (item.Id >= nextId)
+                        {
+                            nextId = item.Id + 1;
+                        }
                     }
                 }
             }
-        }
-        catch (Exception ex)
-        {
-            BotLog.Write($"Couldn't read flips.json ({ex.Message}), starting empty.");
+            catch (Exception ex)
+            {
+                BotLog.Write($"Couldn't read flips.json ({ex.Message}), starting empty.");
+            }
         }
     }
 
     public void Save()
+    {
+        lock (syncLock)
+        {
+            SaveUnlocked();
+        }
+    }
+
+    private void SaveUnlocked()
     {
         string tempPath = filePath + ".tmp";
         File.WriteAllText(tempPath, JsonSerializer.Serialize(items, JsonOptions));
         File.Move(tempPath, filePath, overwrite: true);
     }
 
-    public FlipItem? GetById(int id) => items.FirstOrDefault(i => i.Id == id);
+    public FlipItem? GetById(int id)
+    {
+        lock (syncLock)
+        {
+            return items.FirstOrDefault(i => i.Id == id);
+        }
+    }
 
     public FlipItem AddPurchase(string name, double buyPrice)
     {
-        FlipItem item = new FlipItem
+        lock (syncLock)
         {
-            Id = nextId++,
-            Name = name.Trim(),
-            BuyPrice = buyPrice,
-            BoughtAt = DateTime.Now
-        };
-        items.Add(item);
-        Save();
-        return item;
+            FlipItem item = new FlipItem
+            {
+                Id = nextId++,
+                Name = name.Trim(),
+                BuyPrice = buyPrice,
+                BoughtAt = DateTime.Now
+            };
+            items.Add(item);
+            SaveUnlocked();
+            return item;
+        }
     }
 
     public void Restore(FlipItem item)
     {
-        if (items.Any(i => i.Id == item.Id))
+        lock (syncLock)
         {
-            item.Id = nextId++;
-        }
-        else if (item.Id >= nextId)
-        {
-            nextId = item.Id + 1;
-        }
+            if (items.Any(i => i.Id == item.Id))
+            {
+                item.Id = nextId++;
+            }
+            else if (item.Id >= nextId)
+            {
+                nextId = item.Id + 1;
+            }
 
-        items.Add(item);
-        Save();
+            items.Add(item);
+            SaveUnlocked();
+        }
     }
 
     public FlipItem? Delete(int id)
     {
-        FlipItem? existing = GetById(id);
-        if (existing == null)
+        lock (syncLock)
         {
-            return null;
-        }
+            FlipItem? existing = items.FirstOrDefault(i => i.Id == id);
+            if (existing == null)
+            {
+                return null;
+            }
 
-        items.Remove(existing);
-        Save();
-        return existing;
+            items.Remove(existing);
+            SaveUnlocked();
+            return existing;
+        }
     }
 
     public FlipItem? Find(string query, bool preferUnsold = true)
+    {
+        lock (syncLock)
+        {
+            return FindUnlocked(query, preferUnsold);
+        }
+    }
+
+    private FlipItem? FindUnlocked(string query, bool preferUnsold = true)
     {
         string clean = query.Trim().TrimStart('#');
         if (int.TryParse(clean, out int id))
@@ -139,39 +180,51 @@ public class FlipTracker
 
     public FlipItem? AddParts(string query, double partsCost)
     {
-        FlipItem? item = Find(query, preferUnsold: true);
-        if (item == null)
+        lock (syncLock)
         {
-            return null;
-        }
+            FlipItem? item = FindUnlocked(query, preferUnsold: true);
+            if (item == null)
+            {
+                return null;
+            }
 
-        item.PartsCost += partsCost;
-        Save();
-        return item;
+            item.PartsCost += partsCost;
+            SaveUnlocked();
+            return item;
+        }
     }
 
     public FlipItem? MarkSold(string query, double sellPrice)
     {
-        FlipItem? item = Find(query, preferUnsold: true);
-        if (item == null)
+        lock (syncLock)
         {
-            return null;
-        }
+            FlipItem? item = FindUnlocked(query, preferUnsold: true);
+            if (item == null)
+            {
+                return null;
+            }
 
-        item.SellPrice = sellPrice;
-        item.SoldAt = DateTime.Now;
-        Save();
-        return item;
+            item.SellPrice = sellPrice;
+            item.SoldAt = DateTime.Now;
+            SaveUnlocked();
+            return item;
+        }
     }
 
     public string BuildProfitSummary(bool dutch = false)
     {
         DateTime now = DateTime.Now;
-        List<FlipItem> soldAll = items.Where(i => i.SellPrice.HasValue).ToList();
+        List<FlipItem> snapshot;
+        lock (syncLock)
+        {
+            snapshot = items.ToList();
+        }
+
+        List<FlipItem> soldAll = snapshot.Where(i => i.SellPrice.HasValue).ToList();
         List<FlipItem> soldMonth = soldAll
             .Where(i => i.SoldAt.HasValue && i.SoldAt.Value.Year == now.Year && i.SoldAt.Value.Month == now.Month)
             .ToList();
-        List<FlipItem> open = items.Where(i => !i.SellPrice.HasValue).ToList();
+        List<FlipItem> open = snapshot.Where(i => !i.SellPrice.HasValue).ToList();
 
         double monthProfit = soldMonth.Sum(i => i.Profit ?? 0);
         double allProfit = soldAll.Sum(i => i.Profit ?? 0);

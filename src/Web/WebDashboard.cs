@@ -1,5 +1,6 @@
 using System.Net;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
@@ -240,10 +241,17 @@ public class WebDashboard : IDisposable
                     }
                 }
 
-                if (string.IsNullOrWhiteSpace(rawQuery))
+                if (string.IsNullOrWhiteSpace(rawQuery) || rawQuery.Contains(';'))
                 {
                     res.StatusCode = 400;
-                    await WriteJsonAsync(res, new { ok = false, error = "Query is required" });
+                    await WriteJsonAsync(res, new { ok = false, error = "Query is required and cannot contain ';'" });
+                    return;
+                }
+
+                if (!SearchList.TryParseCategory(category, out string parsedCat, out int parsedSub, out string catErr))
+                {
+                    res.StatusCode = 400;
+                    await WriteJsonAsync(res, new { ok = false, error = catErr });
                     return;
                 }
 
@@ -251,8 +259,8 @@ public class WebDashboard : IDisposable
                 {
                     Query = rawQuery.Trim(),
                     MaxPrice = Math.Max(0, maxPrice),
-                    Category = category.Trim(),
-                    SubCategory = Math.Max(0, subCategory),
+                    Category = parsedCat,
+                    SubCategory = parsedSub > 0 ? parsedSub : Math.Max(0, subCategory),
                     SkipWords = skipWords,
                     Urgent = urgent,
                     Defect = defect,
@@ -265,7 +273,21 @@ public class WebDashboard : IDisposable
                 };
 
                 string msg = owner.SearchList.AddRule(rule);
-                await WriteJsonAsync(res, new { ok = msg.StartsWith("✅"), message = msg, id = rule.Id });
+                bool ok = msg.StartsWith("✅");
+                if (!ok)
+                {
+                    res.StatusCode = 400;
+                }
+                await WriteJsonAsync(res, new
+                {
+                    ok,
+                    message = msg,
+                    id = rule.Id,
+                    query = rule.Query,
+                    maxPrice = rule.MaxPrice,
+                    category = rule.Category,
+                    subCategory = rule.SubCategory
+                });
                 return;
             }
 
@@ -293,23 +315,39 @@ public class WebDashboard : IDisposable
                     {
                         using JsonDocument body = await ReadJsonAsync(req);
                         JsonElement root = body.RootElement;
-                        existing.MaxPrice = Math.Max(0, GetInt(root, "maxPrice", existing.MaxPrice));
-                        existing.Category = GetStr(root, "category", existing.Category);
-                        existing.SubCategory = Math.Max(0, GetInt(root, "subCategory", existing.SubCategory));
-                        existing.Urgent = GetBool(root, "urgent", existing.Urgent);
-                        existing.Defect = GetBool(root, "defect", existing.Defect);
-                        existing.Vinted = GetBool(root, "vinted", existing.Vinted);
-                        existing.Tweedehands = GetBool(root, "tweedehands", existing.Tweedehands);
-                        existing.Bieden = GetBool(root, "bieden", existing.Bieden);
-                        existing.MinPrice = Math.Max(0, GetInt(root, "minPrice", existing.MinPrice));
-                        existing.MaxKm = Math.Max(0, GetInt(root, "maxKm", existing.MaxKm));
-                        existing.Intent = GetStr(root, "intent", existing.Intent).Trim();
-                        if (root.TryGetProperty("skipWords", out _))
+                        string rawCat = GetStr(root, "category", existing.Category);
+                        if (!SearchList.TryParseCategory(rawCat, out string parsedCat, out int parsedSub, out string catErr))
                         {
-                            existing.SkipWords = GetStringArray(root, "skipWords");
+                            res.StatusCode = 400;
+                            await WriteJsonAsync(res, new { ok = false, error = catErr });
+                            return;
                         }
 
-                        owner.SearchList.UpdateRule(existing);
+                        int resolvedSub = parsedCat == ""
+                            ? 0
+                            : (parsedSub > 0 ? parsedSub : Math.Max(0, GetInt(root, "subCategory", existing.SubCategory)));
+
+                        SearchRule updated = new SearchRule
+                        {
+                            Id = existing.Id,
+                            Query = existing.Query,
+                            MaxPrice = Math.Max(0, GetInt(root, "maxPrice", existing.MaxPrice)),
+                            Category = parsedCat,
+                            SubCategory = resolvedSub,
+                            Urgent = GetBool(root, "urgent", existing.Urgent),
+                            Defect = GetBool(root, "defect", existing.Defect),
+                            Vinted = GetBool(root, "vinted", existing.Vinted),
+                            Tweedehands = GetBool(root, "tweedehands", existing.Tweedehands),
+                            Bieden = GetBool(root, "bieden", existing.Bieden),
+                            MinPrice = Math.Max(0, GetInt(root, "minPrice", existing.MinPrice)),
+                            MaxKm = Math.Max(0, GetInt(root, "maxKm", existing.MaxKm)),
+                            Intent = GetStr(root, "intent", existing.Intent).Trim(),
+                            SkipWords = root.TryGetProperty("skipWords", out _)
+                                ? GetStringArray(root, "skipWords")
+                                : existing.SkipWords.ToArray()
+                        };
+
+                        owner.SearchList.UpdateRule(updated);
                         await WriteJsonAsync(res, new { ok = true });
                         return;
                     }
@@ -319,7 +357,7 @@ public class WebDashboard : IDisposable
                         owner.SearchList.Remove(existing.Query, out string removedKey);
                         if (removedKey != "")
                         {
-                            owner.NewestIdPerSearch.Remove(removedKey);
+                            owner.RemoveWatermark(removedKey);
                             owner.Scheduler.Remove(removedKey);
                             owner.Stats.Remove(removedKey);
                         }
@@ -342,6 +380,13 @@ public class WebDashboard : IDisposable
 
                 if (id != "")
                 {
+                    if (!id.StartsWith("m", StringComparison.OrdinalIgnoreCase) || id.Contains('-'))
+                    {
+                        res.StatusCode = 400;
+                        await WriteJsonAsync(res, new { ok = false, error = "Watchlist supports Marktplaats listings only" });
+                        return;
+                    }
+
                     owner.Watchlist.AddOrUpdate(new WatchItem
                     {
                         Id = id,
@@ -386,7 +431,13 @@ public class WebDashboard : IDisposable
             if (method == "POST" && path == "/api/flips")
             {
                 using JsonDocument body = await ReadJsonAsync(req);
-                string name = GetStr(body.RootElement, "name");
+                string name = GetStr(body.RootElement, "name").Trim();
+                if (name == "")
+                {
+                    res.StatusCode = 400;
+                    await WriteJsonAsync(res, new { ok = false, error = "Item name is required" });
+                    return;
+                }
                 double buyPrice = Math.Max(0, GetDouble(body.RootElement, "buyPrice", 0));
                 FlipItem created = owner.FlipTracker.AddPurchase(name, buyPrice);
                 await WriteJsonAsync(res, new { ok = true, id = created.Id });
@@ -430,7 +481,9 @@ public class WebDashboard : IDisposable
                 using JsonDocument body = await ReadJsonAsync(req);
                 JsonElement root = body.RootElement;
                 string newPostcode = GetStr(root, "postcode").ToUpperInvariant().Replace(" ", "");
-                if (newPostcode.Length == 6)
+                if (newPostcode.Length == 6 &&
+                    int.TryParse(newPostcode.Substring(0, 4), out _) &&
+                    char.IsLetter(newPostcode[4]) && char.IsLetter(newPostcode[5]))
                 {
                     owner.Postcode = newPostcode;
                 }
@@ -448,7 +501,9 @@ public class WebDashboard : IDisposable
                     owner.Settings.QuietNightsEnabled = GetBool(sEl, "quietNightsEnabled", owner.Settings.QuietNightsEnabled);
                     owner.Settings.NightStartHour = GetInt(sEl, "nightStartHour", owner.Settings.NightStartHour);
                     owner.Settings.NightEndHour = GetInt(sEl, "nightEndHour", owner.Settings.NightEndHour);
-                    owner.Settings.MorningDigestHour = owner.Settings.NightEndHour;
+                    owner.Settings.MorningDigestHour = sEl.TryGetProperty("morningDigestHour", out _)
+                        ? GetInt(sEl, "morningDigestHour", owner.Settings.NightEndHour)
+                        : owner.Settings.NightEndHour;
                     owner.Settings.MorningDigestEnabled = GetBool(sEl, "morningDigestEnabled", owner.Settings.MorningDigestEnabled);
                     owner.Settings.SkipLikelyBusinesses = GetBool(sEl, "skipLikelyBusinesses", owner.Settings.SkipLikelyBusinesses);
                     owner.Settings.SkipHighDescriptionPrice = GetBool(sEl, "skipHighDescriptionPrice", owner.Settings.SkipHighDescriptionPrice);
@@ -460,6 +515,12 @@ public class WebDashboard : IDisposable
                     owner.Settings.AiEnabled = GetBool(sEl, "aiEnabled", owner.Settings.AiEnabled);
                     owner.Settings.AiProvider = GetStr(sEl, "aiProvider", owner.Settings.AiProvider);
                     owner.Settings.AiModel = GetStr(sEl, "aiModel", owner.Settings.AiModel);
+                    string baseUrl = GetStr(sEl, "aiBaseUrl", "").Trim();
+                    if (baseUrl != "" && Uri.TryCreate(baseUrl, UriKind.Absolute, out Uri? parsedBase) &&
+                        (parsedBase.Scheme == Uri.UriSchemeHttp || parsedBase.Scheme == Uri.UriSchemeHttps))
+                    {
+                        owner.Settings.AiBaseUrl = baseUrl;
+                    }
                     owner.Settings.AiDailyLimit = GetInt(sEl, "aiDailyLimit", owner.Settings.AiDailyLimit);
                     owner.Settings.AiAutoSkip = GetBool(sEl, "aiAutoSkip", owner.Settings.AiAutoSkip);
                     owner.Settings.Save();
@@ -511,7 +572,10 @@ public class WebDashboard : IDisposable
             {
                 using JsonDocument body = await ReadJsonAsync(req);
                 string text = GetStr(body.RootElement, "text");
-                File.WriteAllText(AppFiles.PathFor("hints.txt"), text);
+                string hintsFile = AppFiles.PathFor("hints.txt");
+                string tempHints = hintsFile + ".tmp";
+                File.WriteAllText(tempHints, text);
+                File.Move(tempHints, hintsFile, overwrite: true);
                 hints.Load();
                 await WriteJsonAsync(res, new { ok = true });
                 return;
@@ -530,39 +594,40 @@ public class WebDashboard : IDisposable
 
             if (method == "POST" && path == "/api/restore")
             {
+                const long maxUploadBytes = 25L * 1024 * 1024;
                 string fileName = (req.Headers["X-Filename"] ?? "").Trim().ToLowerInvariant();
                 using MemoryStream ms = new MemoryStream();
-                await req.InputStream.CopyToAsync(ms);
+                byte[] buf = new byte[8192];
+                long totalRead = 0;
+                int n;
+                while ((n = await req.InputStream.ReadAsync(buf)) > 0)
+                {
+                    totalRead += n;
+                    if (totalRead > maxUploadBytes)
+                    {
+                        res.StatusCode = 413;
+                        await WriteTextAsync(res, "Upload exceeds 25 MB limit.", "text/plain");
+                        return;
+                    }
+                    ms.Write(buf, 0, n);
+                }
                 byte[] bytes = ms.ToArray();
 
                 if (fileName == "searches.txt")
                 {
-                    string target = Path.Combine(owner.DataDir, "searches.txt");
-                    string backup = target + ".before_upload";
-                    if (File.Exists(target))
-                    {
-                        File.Copy(target, backup, overwrite: true);
-                    }
-
-                    await File.WriteAllBytesAsync(target, bytes);
-                    string err = owner.SearchList.Load();
+                    string err = SearchList.ValidateContent(Encoding.UTF8.GetString(bytes));
                     if (err != "")
                     {
-                        if (File.Exists(backup))
-                        {
-                            File.Move(backup, target, overwrite: true);
-                            owner.SearchList.Load();
-                        }
-
                         res.StatusCode = 400;
                         await WriteTextAsync(res, err, "text/plain");
                         return;
                     }
 
-                    if (File.Exists(backup))
-                    {
-                        File.Delete(backup);
-                    }
+                    string target = Path.Combine(owner.DataDir, "searches.txt");
+                    string tempPath = target + ".upload.tmp";
+                    await File.WriteAllBytesAsync(tempPath, bytes);
+                    File.Move(tempPath, target, overwrite: true);
+                    owner.SearchList.Load();
 
                     await WriteJsonAsync(res, new { ok = true });
                     return;
@@ -728,7 +793,9 @@ public class WebDashboard : IDisposable
             string decoded = Encoding.UTF8.GetString(Convert.FromBase64String(header.Substring(6).Trim()));
             int sep = decoded.IndexOf(':');
             string providedPass = sep >= 0 ? decoded.Substring(sep + 1) : decoded;
-            return providedPass == password;
+            byte[] providedBytes = Encoding.UTF8.GetBytes(providedPass);
+            byte[] expectedBytes = Encoding.UTF8.GetBytes(password);
+            return CryptographicOperations.FixedTimeEquals(providedBytes, expectedBytes);
         }
         catch
         {

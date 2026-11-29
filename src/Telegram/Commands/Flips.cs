@@ -163,7 +163,7 @@ public partial class CommandHandler
 
         foreach (FlipItem item in session.FlipTracker.OpenItems.TakeLast(8))
         {
-            string shortName = item.Name.Length > 28 ? item.Name.Substring(0, 25) + "..." : item.Name;
+            string shortName = Telegram.SafeTruncate(item.Name, 25);
             rows.Add(new[] { Telegram.CallbackButton($"🔧 #{item.Id} {shortName} ({Listing.FormatEuro(item.TotalCost)})", $"flip:item:{item.Id}") });
         }
 

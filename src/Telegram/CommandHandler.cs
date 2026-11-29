@@ -74,7 +74,7 @@ public partial class CommandHandler
 
     private readonly UserSession session;
     private readonly UserManager userManager;
-    private readonly Dictionary<int, string> categoryNames;
+    private readonly IDictionary<int, string> categoryNames;
     private readonly Func<UserSession, string> buildStatusText;
     private readonly Func<string, string, Task<Listing?>> fetchSingleListing;
     private readonly Func<UserSession, SearchRule, Task<string>> checkSearchNow;
@@ -98,7 +98,7 @@ public partial class CommandHandler
     public CommandHandler(
         UserSession session,
         UserManager userManager,
-        Dictionary<int, string> categoryNames,
+        IDictionary<int, string> categoryNames,
         Func<UserSession, string> buildStatusText,
         Func<string, string, Task<Listing?>> fetchSingleListing,
         Func<UserSession, SearchRule, Task<string>> checkSearchNow,
@@ -132,7 +132,8 @@ public partial class CommandHandler
         }
 
         if (replyToMessageId.HasValue &&
-            session.RecentByMessageId.TryGetValue(replyToMessageId.Value, out SentListingRef? replied) &&
+            session.TryGetRecentByMessageId(replyToMessageId.Value, out SentListingRef? replied) &&
+            replied != null &&
             await TryHandleReplyShortcut(text, replied))
         {
             return;
@@ -284,7 +285,7 @@ public partial class CommandHandler
         else if (text == "/stats")
         {
             await session.Telegram.SendText(
-                session.Stats.BuildReport(session.SearchList.Rules.Keys),
+                session.Stats.BuildReport(session.SearchList.GetKeysSnapshot()),
                 HomeButtonMarkup());
         }
         else if (text == "/backup")
@@ -375,12 +376,12 @@ public partial class CommandHandler
         else if (text.StartsWith("/remove "))
         {
             string target = text.Substring(8).Trim();
-            SearchRule? snapshot = session.SearchList.Rules.GetValueOrDefault(target);
+            session.SearchList.TryGetRule(target, out SearchRule? snapshot);
             string reply = session.SearchList.Remove(target, out string removedKey);
             if (removedKey != "")
             {
                 lastDeletedRule = snapshot;
-                session.NewestIdPerSearch.Remove(removedKey);
+                session.RemoveWatermark(removedKey);
                 session.Scheduler.Remove(removedKey);
                 session.Stats.Remove(removedKey);
                 await session.Telegram.SendText(reply, UndoMarkup("undo:search", "list:0", L("📋 Searches", "📋 Zoekopdrachten")));
@@ -482,15 +483,16 @@ public partial class CommandHandler
             string vote = parts[1];
             string fbItemId = string.Join(":", parts.Skip(2));
             HistoryEntry? hist = session.History.GetById(fbItemId);
+            SentListingRef? recent = session.GetRecentById(fbItemId);
             EventLog.Write("feedback", new
             {
                 user = EventLog.HashUser(session.ChatId),
                 id = fbItemId,
                 vote,
-                title = hist?.Title ?? "",
-                search = hist?.Search ?? "",
-                price = hist?.Price ?? 0,
-                category = hist?.Category ?? 0
+                title = hist?.Title ?? recent?.Title ?? "",
+                search = hist?.Search ?? recent?.MatchedSearch ?? "",
+                price = hist != null && hist.Price > 0 ? hist.Price : (recent?.Price ?? 0),
+                category = hist != null && hist.Category > 0 ? hist.Category : (recent?.CategoryId ?? 0)
             });
             string reply = vote == "good"
                 ? L("👍 Logged as good deal", "👍 Opgeslagen als goede deal")
@@ -630,7 +632,7 @@ public partial class CommandHandler
             session.SearchList.Remove(rule.Query, out string removedKey);
             if (removedKey != "")
             {
-                session.NewestIdPerSearch.Remove(removedKey);
+                session.RemoveWatermark(removedKey);
                 session.Scheduler.Remove(removedKey);
                 session.Stats.Remove(removedKey);
             }
@@ -720,14 +722,32 @@ public partial class CommandHandler
             if (parts[1] == "save")
             {
                 step = "";
-                await session.Telegram.EditMessage(messageId, session.SearchList.AddRule(pendingRule), HomeButtonMarkup());
+                if (string.IsNullOrWhiteSpace(pendingRule.Query))
+                {
+                    await session.Telegram.EditMessage(messageId, "⚠️ That prompt expired. Send /add to add a search.", HomeButtonMarkup());
+                    return;
+                }
+
+                SearchRule toSave = pendingRule;
+                pendingRule = new SearchRule();
+                await session.Telegram.EditMessage(messageId, session.SearchList.AddRule(toSave), HomeButtonMarkup());
             }
             else if (parts[1] == "skip")
             {
+                if (string.IsNullOrWhiteSpace(pendingRule.Query))
+                {
+                    await session.Telegram.EditMessage(messageId, "⚠️ That prompt expired. Send /add to add a search.", HomeButtonMarkup());
+                    return;
+                }
                 await AskSkipWordsForAdd(messageId);
             }
             else if (parts[1] == "price")
             {
+                if (string.IsNullOrWhiteSpace(pendingRule.Query))
+                {
+                    await session.Telegram.EditMessage(messageId, "⚠️ That prompt expired. Send /add to add a search.", HomeButtonMarkup());
+                    return;
+                }
                 step = "add_price";
                 await session.Telegram.EditMessage(
                     messageId,
@@ -737,11 +757,18 @@ public partial class CommandHandler
             else
             {
                 step = "";
+                pendingRule = new SearchRule();
                 await session.Telegram.EditMessage(messageId, L("👍 Cancelled.", "👍 Geannuleerd."));
             }
         }
         else if (action == "addcat" && parts.Length >= 2)
         {
+            if (string.IsNullOrWhiteSpace(pendingRule.Query))
+            {
+                await session.Telegram.AnswerCallbackQuery(callbackId, "Prompt expired");
+                await session.Telegram.EditMessage(messageId, "⚠️ That prompt expired. Send /add to add a search.", HomeButtonMarkup());
+                return;
+            }
             pendingRule.Category = parts[1];
             pendingRule.SubCategory = 0;
             await session.Telegram.AnswerCallbackQuery(callbackId);
@@ -749,6 +776,12 @@ public partial class CommandHandler
         }
         else if (action == "addskip" && parts.Length >= 2)
         {
+            if (string.IsNullOrWhiteSpace(pendingRule.Query))
+            {
+                await session.Telegram.AnswerCallbackQuery(callbackId, "Prompt expired");
+                await session.Telegram.EditMessage(messageId, "⚠️ That prompt expired. Send /add to add a search.", HomeButtonMarkup());
+                return;
+            }
             pendingRule.SkipWords = parts[1] switch
             {
                 "monitor" => MonitorSkipPreset.ToArray(),
@@ -760,9 +793,17 @@ public partial class CommandHandler
         }
         else if (action == "addurg" && parts.Length >= 2)
         {
-            pendingRule.Urgent = parts[1] == "yes";
             step = "";
-            string result = session.SearchList.AddRule(pendingRule);
+            if (string.IsNullOrWhiteSpace(pendingRule.Query))
+            {
+                await session.Telegram.AnswerCallbackQuery(callbackId, "Prompt expired");
+                await session.Telegram.EditMessage(messageId, "⚠️ That prompt expired. Send /add to add a search.", HomeButtonMarkup());
+                return;
+            }
+            pendingRule.Urgent = parts[1] == "yes";
+            SearchRule toSave = pendingRule;
+            pendingRule = new SearchRule();
+            string result = session.SearchList.AddRule(toSave);
             await session.Telegram.AnswerCallbackQuery(callbackId, "Saved!");
             await session.Telegram.EditMessage(messageId, result, HomeButtonMarkup());
         }

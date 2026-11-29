@@ -23,6 +23,8 @@ public class SentListingRef
     public double HighestBid { get; set; }
     public int BidCount { get; set; }
     public string SellerName { get; set; } = "";
+    public string MatchedSearch { get; set; } = "";
+    public int CategoryId { get; set; }
 }
 
 public class UserSession
@@ -38,6 +40,10 @@ public class UserSession
     private readonly string token;
     private readonly string seenPath;
     private readonly string profilePath;
+    private readonly object seenLock = new object();
+    private readonly object watermarkLock = new object();
+    private readonly object recentLock = new object();
+    private readonly object profileLock = new object();
     private readonly Queue<string> recentIdOrder = new Queue<string>();
     private readonly Queue<long> recentMessageOrder = new Queue<long>();
 
@@ -129,20 +135,25 @@ public class UserSession
         FlipTracker.Load();
         Stats.Load();
 
-        if (File.Exists(seenPath))
+        lock (seenLock)
         {
-            string[] savedIds = File.ReadAllLines(seenPath);
-            if (savedIds.Length > 50000)
+            if (File.Exists(seenPath))
             {
-                savedIds = savedIds[^50000..];
-                File.WriteAllLines(seenPath, savedIds);
-            }
-
-            foreach (string id in savedIds)
-            {
-                if (id != "")
+                string[] savedIds = File.ReadAllLines(seenPath);
+                if (savedIds.Length > 50000)
                 {
-                    SeenIds.Add(id);
+                    savedIds = savedIds[^50000..];
+                    string tempSeen = seenPath + ".tmp";
+                    File.WriteAllLines(tempSeen, savedIds);
+                    File.Move(tempSeen, seenPath, overwrite: true);
+                }
+
+                foreach (string id in savedIds)
+                {
+                    if (id != "")
+                    {
+                        SeenIds.Add(id);
+                    }
                 }
             }
         }
@@ -152,36 +163,113 @@ public class UserSession
 
     public void SaveProfile()
     {
-        if (IsOwner)
+        lock (profileLock)
         {
-            string secretsPath = Path.Combine(DataDir, "secrets.txt");
-            File.WriteAllLines(secretsPath, new[] { token, ChatId, Postcode, PickupKm.ToString(CultureInfo.InvariantCulture) });
-            return;
-        }
+            if (IsOwner)
+            {
+                string secretsPath = Path.Combine(DataDir, "secrets.txt");
+                string tempSecrets = secretsPath + ".tmp";
+                File.WriteAllLines(tempSecrets, new[] { token, ChatId, Postcode, PickupKm.ToString(CultureInfo.InvariantCulture) });
+                File.Move(tempSecrets, secretsPath, overwrite: true);
+                return;
+            }
 
-        UserProfileData profile = new UserProfileData
+            UserProfileData profile = new UserProfileData
+            {
+                ChatId = ChatId,
+                Name = Name,
+                Postcode = Postcode,
+                PickupKm = PickupKm,
+                OnboardingComplete = OnboardingComplete
+            };
+            string tempPath = profilePath + ".tmp";
+            File.WriteAllText(tempPath, JsonSerializer.Serialize(profile, JsonOptions));
+            File.Move(tempPath, profilePath, overwrite: true);
+        }
+    }
+
+    public bool HasSeen(string itemId)
+    {
+        lock (seenLock)
         {
-            ChatId = ChatId,
-            Name = Name,
-            Postcode = Postcode,
-            PickupKm = PickupKm,
-            OnboardingComplete = OnboardingComplete
-        };
-        string tempPath = profilePath + ".tmp";
-        File.WriteAllText(tempPath, JsonSerializer.Serialize(profile, JsonOptions));
-        File.Move(tempPath, profilePath, overwrite: true);
+            return SeenIds.Contains(itemId);
+        }
     }
 
     public bool MarkSeen(string itemId)
     {
-        if (SeenIds.Contains(itemId))
+        lock (seenLock)
         {
-            return false;
+            if (SeenIds.Contains(itemId))
+            {
+                return false;
+            }
+
+            SeenIds.Add(itemId);
+            File.AppendAllText(seenPath, itemId + "\n");
+            return true;
+        }
+    }
+
+    public bool HasWatermark(string search)
+    {
+        lock (watermarkLock)
+        {
+            return NewestIdPerSearch.ContainsKey(search);
+        }
+    }
+
+    public long GetWatermark(string search)
+    {
+        lock (watermarkLock)
+        {
+            return NewestIdPerSearch.GetValueOrDefault(search, 0);
+        }
+    }
+
+    public void SetWatermark(string search, long id)
+    {
+        if (id <= 0)
+        {
+            return;
         }
 
-        SeenIds.Add(itemId);
-        File.AppendAllText(seenPath, itemId + "\n");
-        return true;
+        lock (watermarkLock)
+        {
+            NewestIdPerSearch[search] = id;
+        }
+    }
+
+    public void RemoveWatermark(string search)
+    {
+        lock (watermarkLock)
+        {
+            NewestIdPerSearch.Remove(search);
+        }
+    }
+
+    public Dictionary<string, long> SnapshotWatermarks()
+    {
+        lock (watermarkLock)
+        {
+            return new Dictionary<string, long>(NewestIdPerSearch, StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    public SentListingRef? GetRecentById(string itemId)
+    {
+        lock (recentLock)
+        {
+            return RecentById.GetValueOrDefault(itemId);
+        }
+    }
+
+    public bool TryGetRecentByMessageId(long messageId, out SentListingRef? info)
+    {
+        lock (recentLock)
+        {
+            return RecentByMessageId.TryGetValue(messageId, out info);
+        }
     }
 
     public void RememberSentMessage(Listing ad, long messageId)
@@ -201,25 +289,36 @@ public class UserSession
             Price = ad.Price,
             HighestBid = ad.HighestBid,
             BidCount = ad.BidCount,
-            SellerName = ad.SellerName
+            SellerName = ad.SellerName,
+            MatchedSearch = ad.MatchedSearch,
+            CategoryId = ad.CategoryId
         };
 
-        RecentById[ad.Id] = info;
-        recentIdOrder.Enqueue(ad.Id);
-        while (recentIdOrder.Count > 500)
+        lock (recentLock)
         {
-            string oldest = recentIdOrder.Dequeue();
-            RecentById.Remove(oldest);
-        }
-
-        if (messageId > 0)
-        {
-            RecentByMessageId[messageId] = info;
-            recentMessageOrder.Enqueue(messageId);
-            while (recentMessageOrder.Count > 500)
+            if (!RecentById.ContainsKey(ad.Id))
             {
-                long oldestMsg = recentMessageOrder.Dequeue();
-                RecentByMessageId.Remove(oldestMsg);
+                recentIdOrder.Enqueue(ad.Id);
+            }
+            RecentById[ad.Id] = info;
+            while (recentIdOrder.Count > 500)
+            {
+                string oldest = recentIdOrder.Dequeue();
+                RecentById.Remove(oldest);
+            }
+
+            if (messageId > 0)
+            {
+                if (!RecentByMessageId.ContainsKey(messageId))
+                {
+                    recentMessageOrder.Enqueue(messageId);
+                }
+                RecentByMessageId[messageId] = info;
+                while (recentMessageOrder.Count > 500)
+                {
+                    long oldestMsg = recentMessageOrder.Dequeue();
+                    RecentByMessageId.Remove(oldestMsg);
+                }
             }
         }
     }
@@ -263,6 +362,9 @@ public class UserSession
             using MemoryStream ms = new MemoryStream(zipBytes);
             using ZipArchive zip = new ZipArchive(ms, ZipArchiveMode.Read);
 
+            const long maxEntryBytes = 25L * 1024 * 1024;
+            Dictionary<string, byte[]> extracted = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+
             foreach (ZipArchiveEntry entry in zip.Entries)
             {
                 string fileName = Path.GetFileName(entry.FullName);
@@ -278,22 +380,54 @@ public class UserSession
                     continue;
                 }
 
-                string targetPath = Path.Combine(DataDir, fileName);
-                string tempPath = targetPath + ".restore.tmp";
-                using (Stream src = entry.Open())
-                using (FileStream dst = File.Create(tempPath))
+                if (entry.Length > maxEntryBytes)
                 {
-                    src.CopyTo(dst);
+                    error = $"File '{fileName}' in backup exceeds 25 MB limit.";
+                    return false;
                 }
 
-                File.Move(tempPath, targetPath, overwrite: true);
-                restoredFiles.Add(fileName);
+                using Stream src = entry.Open();
+                using MemoryStream entryBuf = new MemoryStream();
+                byte[] chunk = new byte[8192];
+                long total = 0;
+                int read;
+                while ((read = src.Read(chunk, 0, chunk.Length)) > 0)
+                {
+                    total += read;
+                    if (total > maxEntryBytes)
+                    {
+                        error = $"File '{fileName}' in backup exceeds 25 MB limit.";
+                        return false;
+                    }
+                    entryBuf.Write(chunk, 0, read);
+                }
+
+                extracted[fileName] = entryBuf.ToArray();
             }
 
-            if (restoredFiles.Count == 0)
+            if (extracted.Count == 0)
             {
                 error = "No recognized Marktplaats Notifier files were found inside that .zip.";
                 return false;
+            }
+
+            if (extracted.TryGetValue("searches.txt", out byte[]? searchesBytes))
+            {
+                string validationErr = SearchList.ValidateContent(System.Text.Encoding.UTF8.GetString(searchesBytes));
+                if (validationErr != "")
+                {
+                    error = "Backup searches.txt has an error (nothing was overwritten): " + validationErr;
+                    return false;
+                }
+            }
+
+            foreach (var kv in extracted)
+            {
+                string targetPath = Path.Combine(DataDir, kv.Key);
+                string tempPath = targetPath + ".restore.tmp";
+                File.WriteAllBytes(tempPath, kv.Value);
+                File.Move(tempPath, targetPath, overwrite: true);
+                restoredFiles.Add(kv.Key);
             }
 
             string searchErr = SearchList.Load();
