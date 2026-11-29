@@ -38,10 +38,7 @@ public class Blocklist
         {
             if (!File.Exists(filePath))
             {
-                data = new BlocklistData
-                {
-                    GlobalSkipWords = Filters.DefaultAccessorySkipWords.ToList()
-                };
+                data = new BlocklistData();
                 return;
             }
 
@@ -51,6 +48,18 @@ public class Blocklist
                 if (loaded != null)
                 {
                     data = loaded;
+                    data.GlobalSkipWords ??= new List<string>();
+                    data.BlockedSellers ??= new List<string>();
+                    // Clean up blocklist.json files that were auto-seeded with the full accessory list earlier,
+                    // without wiping a single word the user intentionally adds manually later.
+                    int seededMatches = Filters.DefaultAccessorySkipWords.Count(
+                        w => data.GlobalSkipWords.Contains(w, StringComparer.OrdinalIgnoreCase));
+                    if (seededMatches >= Filters.DefaultAccessorySkipWords.Length - 2)
+                    {
+                        data.GlobalSkipWords.RemoveAll(
+                            w => Filters.DefaultAccessorySkipWords.Contains(w, StringComparer.OrdinalIgnoreCase));
+                        SaveUnlocked();
+                    }
                 }
             }
             catch (Exception ex)
