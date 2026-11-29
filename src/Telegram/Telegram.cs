@@ -50,11 +50,26 @@ public class Telegram
         };
 
         bool isMarktplaats = source.Equals("Marktplaats", StringComparison.OrdinalIgnoreCase);
-        if (string.IsNullOrWhiteSpace(itemId) || !isMarktplaats)
+        if (string.IsNullOrWhiteSpace(itemId))
         {
             return InlineKeyboard(new[]
             {
                 new[] { UrlButton(openLabel, fullUrl) }
+            });
+        }
+
+        object[] feedbackRow = new[]
+        {
+            CallbackButton(dutch ? "👍 Goede deal" : "👍 Good", $"fb:good:{itemId}"),
+            CallbackButton(dutch ? "👎 Rommel" : "👎 Junk", $"fb:bad:{itemId}")
+        };
+
+        if (!isMarktplaats)
+        {
+            return InlineKeyboard(new[]
+            {
+                new[] { UrlButton(openLabel, fullUrl) },
+                feedbackRow
             });
         }
 
@@ -67,7 +82,8 @@ public class Telegram
             {
                 UrlButton(openLabel, fullUrl),
                 CallbackButton(watchLabel, $"w:{itemId}")
-            }
+            },
+            feedbackRow
         });
     }
 

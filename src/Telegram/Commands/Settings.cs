@@ -195,6 +195,24 @@ public partial class CommandHandler
             L("📦 Backup (no secrets). Send this .zip back here anytime to restore.",
               "📦 Back-up (zonder sleutels). Stuur dit .zip bestand terug om te herstellen."));
     }
+
+    private async Task SendEventExportZip(int days)
+    {
+        string zipPath = EventLog.ExportZip(days);
+        try
+        {
+            byte[] zipBytes = File.ReadAllBytes(zipPath);
+            string fileName = $"events-last-{days}d-{DateTime.Now:yyyy-MM-dd}.zip";
+            await session.Telegram.SendDocument(
+                zipBytes,
+                fileName,
+                $"📊 Event logs for the last {days} day(s) (JSONL, user IDs hashed).");
+        }
+        finally
+        {
+            try { File.Delete(zipPath); } catch { }
+        }
+    }
     private async Task SendSettingsMenu(long? editMessageId = null)
     {
         BotSettings s = session.Settings;

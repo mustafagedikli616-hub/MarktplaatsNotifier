@@ -6,6 +6,8 @@ namespace MarktplaatsNotifier;
 
 public class AiGradeResult
 {
+    public bool Match { get; set; } = true;
+    public string ItemType { get; set; } = "";
     public string Verdict { get; set; } = "";
     public string Reason { get; set; } = "";
     public string Resale { get; set; } = "";
@@ -30,6 +32,8 @@ public class AiGrader
     private readonly HttpClient aiClient;
     private readonly HttpClient imageClient;
     private readonly string keyFilePath;
+    private readonly object cacheLock = new object();
+    private readonly Dictionary<string, AiGradeResult> cache = new Dictionary<string, AiGradeResult>(StringComparer.OrdinalIgnoreCase);
 
     private DateOnly usageDate = DateOnly.FromDateTime(DateTime.Now);
     private int callsToday = 0;
@@ -127,6 +131,18 @@ public class AiGrader
             return null;
         }
 
+        string cacheKey = $"{ad.Id}|{rule.Query.ToLowerInvariant()}|{rule.Intent.ToLowerInvariant()}";
+        if (!string.IsNullOrEmpty(ad.Id))
+        {
+            lock (cacheLock)
+            {
+                if (cache.TryGetValue(cacheKey, out AiGradeResult? cached))
+                {
+                    return cached;
+                }
+            }
+        }
+
         string provider = settings.AiProvider.ToLowerInvariant();
         string model = string.IsNullOrWhiteSpace(settings.AiModel)
             ? DefaultModelFor(provider)
@@ -153,7 +169,19 @@ public class AiGrader
             };
 
             callsToday++;
-            return ParseGradeJson(rawResponse);
+            AiGradeResult? parsed = ParseGradeJson(rawResponse);
+            if (parsed != null && !string.IsNullOrEmpty(ad.Id))
+            {
+                lock (cacheLock)
+                {
+                    if (cache.Count >= 5000)
+                    {
+                        cache.Clear();
+                    }
+                    cache[cacheKey] = parsed;
+                }
+            }
+            return parsed;
         }
         catch (Exception ex)
         {
@@ -208,16 +236,22 @@ public class AiGrader
             : "unknown";
         string desc = ad.Description.Length > 1200 ? ad.Description.Substring(0, 1200) : ad.Description;
 
+        string intentLine = string.IsNullOrWhiteSpace(rule.Intent)
+            ? $"Buyer wants: the actual \"{rule.Query}\" hardware/item itself, NOT accessories, cables, boxes, manuals, games, or unrelated parts.\n"
+            : $"Buyer intent: {rule.Intent}\n";
+
         return
-            "You are grading a Dutch Marktplaats.nl electronics listing for a repair-and-resell buyer.\n" +
-            "Inspect the text AND the attached photos carefully (especially for cracked LCD panels, vertical lines, ink bleed, water damage, bent pins, or missing parts).\n" +
+            "You are grading a Dutch second-hand electronics listing for a repair-and-resell buyer.\n" +
+            "First decide if this listing actually matches what the buyer wants (match: true/false). Set match=false for accessories, brackets, cables, empty boxes, games, manuals, or wrong products.\n" +
+            "Also inspect the text AND attached photos for damage (cracked LCD panels, vertical lines, ink bleed, water damage, bent pins, missing parts).\n" +
             $"Search: {rule.Query} (buyer max budget: €{rule.MaxPrice})\n" +
+            intentLine +
             $"Title: {ad.Title}\n" +
             $"Price: {ad.PriceText} (Highest bid: {(ad.HighestBid > 0 ? Listing.FormatEuro(ad.HighestBid) : "none")}, Typical: {typical})\n" +
             $"Condition: {ad.Condition}\n" +
             $"Description:\n{desc}\n\n" +
             "Respond with ONLY valid JSON (no markdown fences) with these exact keys:\n" +
-            "{\"verdict\":\"BUY|MAYBE|SKIP\",\"reason\":\"max 18 words in English explaining why and mentioning any damage seen in photos\",\"resale\":\"estimated Dutch working resale like €120-150\",\"max_bid\":\"suggested max buy price like €55\"}";
+            "{\"match\":true,\"type\":\"short item type like monitor|gpu|console|pc|accessory|game|part\",\"verdict\":\"BUY|MAYBE|SKIP\",\"reason\":\"max 18 words in English explaining match/damage/value\",\"resale\":\"estimated Dutch working resale like €120-150\",\"max_bid\":\"suggested max buy price like €55\"}";
     }
 
     private async Task<string> CallGeminiAsync(
@@ -352,7 +386,7 @@ public class AiGrader
         return doc.RootElement.GetProperty("message").GetProperty("content").GetString() ?? "";
     }
 
-    private static AiGradeResult? ParseGradeJson(string raw)
+    public static AiGradeResult? ParseGradeJson(string raw)
     {
         if (string.IsNullOrWhiteSpace(raw))
         {
@@ -370,16 +404,30 @@ public class AiGrader
         using JsonDocument doc = JsonDocument.Parse(json);
         JsonElement root = doc.RootElement;
 
+        bool match = true;
+        bool hasMatch = false;
+        if (root.TryGetProperty("match", out JsonElement mEl))
+        {
+            if (mEl.ValueKind == JsonValueKind.True) { match = true; hasMatch = true; }
+            else if (mEl.ValueKind == JsonValueKind.False) { match = false; hasMatch = true; }
+        }
+
         string verdict = root.TryGetProperty("verdict", out JsonElement v)
             ? (v.GetString() ?? "").Trim().ToUpperInvariant()
             : "";
         if (verdict != "BUY" && verdict != "MAYBE" && verdict != "SKIP")
         {
-            return null;
+            if (!hasMatch)
+            {
+                return null;
+            }
+            verdict = match ? "MAYBE" : "SKIP";
         }
 
         return new AiGradeResult
         {
+            Match = match,
+            ItemType = root.TryGetProperty("type", out JsonElement t) ? (t.GetString() ?? "").Trim() : "",
             Verdict = verdict,
             Reason = root.TryGetProperty("reason", out JsonElement r) ? (r.GetString() ?? "").Trim() : "",
             Resale = root.TryGetProperty("resale", out JsonElement rs) ? (rs.GetString() ?? "").Trim() : "",

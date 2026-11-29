@@ -18,6 +18,7 @@ public partial class CommandHandler
         new { command = "profit", description = "Flips and profit tracker" },
         new { command = "settings", description = "Settings, language, filters" },
         new { command = "pause", description = "Pause or snooze notifications" },
+        new { command = "export", description = "Export recent event logs as .zip (owner)" },
         new { command = "help", description = "Show all commands" }
     };
     private async Task HandleMenuCallback(string callbackId, long messageId, string target)

@@ -38,7 +38,10 @@ public class Blocklist
         {
             if (!File.Exists(filePath))
             {
-                data = new BlocklistData();
+                data = new BlocklistData
+                {
+                    GlobalSkipWords = Filters.DefaultAccessorySkipWords.ToList()
+                };
                 return;
             }
 

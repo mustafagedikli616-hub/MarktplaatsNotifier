@@ -26,6 +26,7 @@ stats.json
 ai_key.txt
 users/
 data/
+events/
 
 # Backups
 *.bak

@@ -18,6 +18,7 @@ public class HistoryEntry
     // In-memory tracking for pending price drops so a drop rejected by one search
     // (e.g. still above its max price) isn't lost for another overlapping search.
     public double PendingDropFrom { get; set; } = 0;
+    public double LastAlertedPrice { get; set; } = 0;
     public HashSet<string> CheckedDropSearches { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 }
 
@@ -122,7 +123,7 @@ public class ListingHistory
                 {
                     if (entry.PendingDropFrom <= 0)
                     {
-                        entry.PendingDropFrom = entry.Price;
+                        entry.PendingDropFrom = entry.LastAlertedPrice > 0 ? entry.LastAlertedPrice : entry.Price;
                     }
 
                     entry.Price = ad.Price;
@@ -136,7 +137,9 @@ public class ListingHistory
                 }
             }
 
-            if (entry.PendingDropFrom > 0 && ad.Price > 0 && ad.Price < entry.PendingDropFrom &&
+            // Only surface genuine price drops of at least 10%
+            if (entry.PendingDropFrom > 0 && ad.Price > 0 &&
+                ad.Price <= entry.PendingDropFrom * 0.90 &&
                 !entry.CheckedDropSearches.Contains(search))
             {
                 return entry.PendingDropFrom;
@@ -177,22 +180,31 @@ public class ListingHistory
         {
             if (entries.TryGetValue(itemId, out HistoryEntry? entry))
             {
+                entry.LastAlertedPrice = entry.Price;
                 entry.PendingDropFrom = 0;
                 entry.CheckedDropSearches.Clear();
             }
         }
     }
 
+    // Computes median typical price per search + category ID (no fallback to broad category only; excludes accessories)
     public double TypicalPrice(string search, int category, out int count)
     {
+        if (category <= 0)
+        {
+            count = 0;
+            return 0;
+        }
+
         List<double> prices = new List<double>();
         lock (listLock)
         {
             foreach (HistoryEntry entry in entries.Values)
             {
-                if (string.Equals(entry.Search, search, StringComparison.OrdinalIgnoreCase) &&
-                    entry.Category == category &&
-                    entry.Price > 0)
+                if (entry.Category == category &&
+                    entry.Search.Equals(search, StringComparison.OrdinalIgnoreCase) &&
+                    entry.Price >= 15 &&
+                    Filters.FindAccessoryWord(entry.Title, "") == "")
                 {
                     prices.Add(entry.Price);
                 }

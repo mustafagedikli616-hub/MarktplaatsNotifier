@@ -291,6 +291,23 @@ public partial class CommandHandler
         {
             await SendBackupZip();
         }
+        else if (text == "/export" || text.StartsWith("/export "))
+        {
+            if (!session.IsOwner)
+            {
+                await session.Telegram.SendText("🔒 Only the bot owner can export event logs.");
+            }
+            else
+            {
+                int days = 7;
+                string arg = text.Length > 7 ? text.Substring(7).Trim() : "";
+                if (arg != "" && int.TryParse(arg, out int parsedDays))
+                {
+                    days = Math.Clamp(parsedDays, 1, 30);
+                }
+                await SendEventExportZip(days);
+            }
+        }
         else if (text == "/bought" || text.StartsWith("/bought "))
         {
             await HandleBoughtCommand(text);
@@ -456,6 +473,29 @@ public partial class CommandHandler
                 new[] { Telegram.CallbackButton("⬅️ Back to search", $"item:{rule.Id}:{chkPage}") }
             });
             await session.Telegram.SendText(report, backMarkup, parseMode: "HTML");
+            return;
+        }
+
+        // Inline 👍 / 👎 deal feedback buttons
+        if (action == "fb" && parts.Length >= 3)
+        {
+            string vote = parts[1];
+            string fbItemId = string.Join(":", parts.Skip(2));
+            HistoryEntry? hist = session.History.GetById(fbItemId);
+            EventLog.Write("feedback", new
+            {
+                user = EventLog.HashUser(session.ChatId),
+                id = fbItemId,
+                vote,
+                title = hist?.Title ?? "",
+                search = hist?.Search ?? "",
+                price = hist?.Price ?? 0,
+                category = hist?.Category ?? 0
+            });
+            string reply = vote == "good"
+                ? L("👍 Logged as good deal", "👍 Opgeslagen als goede deal")
+                : L("👎 Logged as junk", "👎 Opgeslagen als rommel");
+            await session.Telegram.AnswerCallbackQuery(callbackId, reply);
             return;
         }
 

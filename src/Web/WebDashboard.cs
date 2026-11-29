@@ -219,6 +219,10 @@ public class WebDashboard : IDisposable
                 bool defect = GetBool(root, "defect", false);
                 bool vinted = GetBool(root, "vinted", false);
                 bool tweedehands = GetBool(root, "tweedehands", false);
+                bool bieden = GetBool(root, "bieden", false);
+                int minPrice = GetInt(root, "minPrice", 0);
+                int maxKm = GetInt(root, "maxKm", 0);
+                string intent = GetStr(root, "intent");
                 string[] skipWords = GetStringArray(root, "skipWords");
 
                 if (MarktplaatsUrlParser.IsMarktplaatsSearchUrl(rawQuery) &&
@@ -253,7 +257,11 @@ public class WebDashboard : IDisposable
                     Urgent = urgent,
                     Defect = defect,
                     Vinted = vinted,
-                    Tweedehands = tweedehands
+                    Tweedehands = tweedehands,
+                    Bieden = bieden,
+                    MinPrice = Math.Max(0, minPrice),
+                    MaxKm = Math.Max(0, maxKm),
+                    Intent = intent.Trim()
                 };
 
                 string msg = owner.SearchList.AddRule(rule);
@@ -292,6 +300,10 @@ public class WebDashboard : IDisposable
                         existing.Defect = GetBool(root, "defect", existing.Defect);
                         existing.Vinted = GetBool(root, "vinted", existing.Vinted);
                         existing.Tweedehands = GetBool(root, "tweedehands", existing.Tweedehands);
+                        existing.Bieden = GetBool(root, "bieden", existing.Bieden);
+                        existing.MinPrice = Math.Max(0, GetInt(root, "minPrice", existing.MinPrice));
+                        existing.MaxKm = Math.Max(0, GetInt(root, "maxKm", existing.MaxKm));
+                        existing.Intent = GetStr(root, "intent", existing.Intent).Trim();
                         if (root.TryGetProperty("skipWords", out _))
                         {
                             existing.SkipWords = GetStringArray(root, "skipWords");
@@ -611,6 +623,10 @@ public class WebDashboard : IDisposable
                 r.Defect,
                 r.Vinted,
                 r.Tweedehands,
+                r.Bieden,
+                r.MinPrice,
+                r.MaxKm,
+                r.Intent,
                 sent = st?.Sent ?? 0,
                 skipped = st?.FilteredOut ?? 0
             };

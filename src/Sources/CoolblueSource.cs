@@ -28,8 +28,9 @@ public class CoolblueSource
         @"https://www\.coolblue\.nl/product-tweedekans/(\d+)/(\d+)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
+    // Dutch prices: matches "1.299,-", "1299,-", and "219,- 198,-" without splitting 4-digit no-dot prices into 129 + 9
     private static readonly Regex NieuwprijsRegex = new Regex(
-        @"Nieuwprijs\s*(\d{1,5})\s*(?:,\s*-|[.,](\d{2}))?\s*(\d{1,5})\s*(?:,\s*-|[.,](\d{2}))?",
+        @"Nieuwprijs\s*(\d{1,3}(?:\.\d{3})+|\d{1,5})(?![\d.])\s*(?:,\s*-|,(\d{2}))?\s*(\d{1,3}(?:\.\d{3})+|\d{1,5})(?![\d.])\s*(?:,\s*-|,(\d{2}))?",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly Regex ConditionRegex = new Regex(
@@ -283,13 +284,26 @@ public class CoolblueSource
         return ads;
     }
 
-    // Strict price-error filter: only alert when Coolblue Tweedekans is way below max price (<=65%, max €200)
-    // AND at least 40% below Nieuwprijs when retail price is known.
+    // Strict price-error filter: only alert when Coolblue Tweedekans is way below max price (<=65%, max €200),
+    // at least 40% below Nieuwprijs, and not an obvious parse glitch (<10% of retail, or <€20 on >€200 items).
     public static bool IsPriceErrorDeal(Listing ad, int ruleMaxPrice)
     {
         if (ad.Price <= 0 || ruleMaxPrice <= 0)
         {
             return false;
+        }
+
+        if (ad.OldPrice > 0)
+        {
+            if (ad.Price < ad.OldPrice * 0.10)
+            {
+                return false;
+            }
+
+            if (ad.OldPrice > 200 && ad.Price < 20)
+            {
+                return false;
+            }
         }
 
         double strictCap = Math.Min(ruleMaxPrice * 0.65, 200.0);
@@ -312,7 +326,8 @@ public class CoolblueSource
 
     private static double ParseEuroParts(string eurosStr, string centsStr)
     {
-        if (!int.TryParse(eurosStr, out int euros))
+        string cleanEuros = eurosStr.Replace(".", "");
+        if (!int.TryParse(cleanEuros, out int euros))
         {
             return 0;
         }

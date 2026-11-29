@@ -223,6 +223,7 @@ else
 
 RepairHints hints = new RepairHints();
 hints.Load();
+EventLog.Init(AppFiles.DataDirectory);
 
 RequestLimiter limiter = new RequestLimiter();
 TweakersSource tweakersSource = new TweakersSource();
@@ -707,7 +708,15 @@ async Task<List<Listing>> FetchListings(string url, string cacheKey, bool bypass
         searchReq.Headers.TryAddWithoutValidation("Sec-Fetch-Site", "same-origin");
 
         limiter.LogRequest();
+        long reqStart = Environment.TickCount64;
         using HttpResponseMessage searchResp = await marktplaatsClient.SendAsync(searchReq);
+        EventLog.Write("request", new
+        {
+            source = "Marktplaats",
+            kind = "search",
+            status = (int)searchResp.StatusCode,
+            ms = Environment.TickCount64 - reqStart
+        });
         searchResp.EnsureSuccessStatusCode();
         json = await searchResp.Content.ReadAsStringAsync();
 
@@ -932,7 +941,15 @@ async Task<(bool NotFound, bool Reserved)> AddPageDetails(Listing ad, bool alsoP
         pageReq.Headers.TryAddWithoutValidation("Upgrade-Insecure-Requests", "1");
 
         limiter.LogRequest();
+        long reqStart = Environment.TickCount64;
         using HttpResponseMessage response = await marktplaatsClient.SendAsync(pageReq);
+        EventLog.Write("request", new
+        {
+            source = "Marktplaats",
+            kind = "detail",
+            status = (int)response.StatusCode,
+            ms = Environment.TickCount64 - reqStart
+        });
         if (response.StatusCode == HttpStatusCode.NotFound || response.StatusCode == HttpStatusCode.Gone)
         {
             return (true, false);
@@ -1161,44 +1178,73 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
         return false;
     }
 
-    bool isMarktplaats = ad.Source.Equals("Marktplaats", StringComparison.OrdinalIgnoreCase);
-
-    if (isMarktplaats && rule.SubCategory != 0 && ad.CategoryId != rule.SubCategory)
+    bool Skip(string reason, string category = "other", string? logLine = null)
     {
+        if (!string.IsNullOrEmpty(logLine))
+        {
+            BotLog.Write(logLine);
+        }
         user.Digest.RecordFilteredOut();
         user.Stats.RecordFiltered(rule.Query);
-        user.Feed.RecordSkipped(ad, rule.Query, $"Wrong subcategory ({ad.CategoryId})", "other");
+        user.Feed.RecordSkipped(ad, rule.Query, reason, category);
+        EventLog.Write("skipped", new
+        {
+            user = EventLog.HashUser(user.ChatId),
+            id = ad.Id,
+            source = ad.Source,
+            search = rule.Query,
+            title = ad.Title,
+            price = ad.Price,
+            priceType = ad.PriceType,
+            category = ad.CategoryId,
+            reason
+        });
         return false;
     }
 
+    bool isMarktplaats = ad.Source.Equals("Marktplaats", StringComparison.OrdinalIgnoreCase);
+
+    // Cross-search dedupe by ad ID: never send the same ad twice unless it's a >=10% price drop
     if (forcedAlert == "" && user.SeenIds.Contains(ad.Id))
     {
         return false;
     }
+    if (forcedAlert == "PRICE DROP" && (ad.OldPrice <= 0 || ad.Price <= 0 || ad.Price > ad.OldPrice * 0.90))
+    {
+        return false;
+    }
+
+    if (isMarktplaats && rule.SubCategory != 0 && ad.CategoryId != rule.SubCategory)
+    {
+        return Skip($"Wrong subcategory ({ad.CategoryId})");
+    }
 
     if (user.Blocklist.IsSellerBlocked(ad.SellerName))
     {
-        BotLog.Write($"Skipped (blocked seller '{ad.SellerName}'): {ad.Title}");
-        user.Digest.RecordFilteredOut();
-        user.Stats.RecordFiltered(rule.Query);
-        user.Feed.RecordSkipped(ad, rule.Query, $"Blocked seller: {ad.SellerName}", "business");
-        return false;
+        return Skip($"Blocked seller: {ad.SellerName}", "business", $"Skipped (blocked seller '{ad.SellerName}'): {ad.Title}");
     }
 
     if (Filters.IsNotForSale(ad.Title))
     {
-        user.Digest.RecordFilteredOut();
-        user.Stats.RecordFiltered(rule.Query);
-        user.Feed.RecordSkipped(ad, rule.Query, "Not for sale (gezocht/reparatie/inkoop)", "other");
-        return false;
+        return Skip("Not for sale (gezocht/reparatie/inkoop)");
     }
 
-    if (!isMarktplaats && !Filters.MatchesSearch(rule.Query, ad))
+    if (isMarktplaats)
     {
-        user.Digest.RecordFilteredOut();
-        user.Stats.RecordFiltered(rule.Query);
-        user.Feed.RecordSkipped(ad, rule.Query, "Title/snippet doesn't match search", "other");
-        return false;
+        if (!Filters.MatchesTitle(rule.Query, ad.Title))
+        {
+            return Skip("Title missing core search words");
+        }
+    }
+    else if (!Filters.MatchesSearch(rule.Query, ad))
+    {
+        return Skip("Title/snippet doesn't match search");
+    }
+
+    string accessoryWord = Filters.FindAccessoryWord(ad.Title, rule.Query);
+    if (accessoryWord != "")
+    {
+        return Skip($"Accessory skip: {accessoryWord}", "skipWord", $"Skipped (accessory '{accessoryWord}'): {ad.Title}");
     }
 
     string[] globalSkip = user.Blocklist.GetGlobalSkipWordsArray();
@@ -1210,78 +1256,49 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
     }
     if (badWord != "")
     {
-        BotLog.Write($"Skipped ({badWord}): {ad.Title}");
-        user.Digest.RecordFilteredOut();
-        user.Stats.RecordFiltered(rule.Query);
-        user.Feed.RecordSkipped(ad, rule.Query, $"Skip word: {badWord}", "skipWord");
-        return false;
+        return Skip($"Skip word: {badWord}", "skipWord", $"Skipped ({badWord}): {ad.Title}");
     }
 
     if (ad.Price > rule.MaxPrice)
     {
-        user.Digest.RecordFilteredOut();
-        user.Stats.RecordFiltered(rule.Query);
-        user.Feed.RecordSkipped(ad, rule.Query, $"Over max price ({Listing.FormatEuro(ad.Price)} > €{rule.MaxPrice})", "price");
-        return false;
+        return Skip($"Over max price ({Listing.FormatEuro(ad.Price)} > €{rule.MaxPrice})", "price");
+    }
+
+    if (rule.MinPrice > 0 && ad.Price > 0 && ad.Price < rule.MinPrice)
+    {
+        return Skip($"Under min price ({Listing.FormatEuro(ad.Price)} < €{rule.MinPrice})", "price");
     }
 
     if (ad.Price == 0 && rule.MaxPrice > 0 && user.Settings.SkipHighDescriptionPrice)
     {
-        double earlyMentioned = Filters.ExtractMentionedPrice(ad.Description);
+        double earlyMentioned = Filters.ExtractMentionedPrice(ad.Title + "\n" + ad.Description);
         if (earlyMentioned > rule.MaxPrice * 1.35)
         {
-            BotLog.Write($"Skipped (snippet mentions {Listing.FormatEuro(earlyMentioned)} > max €{rule.MaxPrice}): {ad.Title}");
-            user.Digest.RecordFilteredOut();
-            user.Stats.RecordFiltered(rule.Query);
-            user.Feed.RecordSkipped(ad, rule.Query, $"Description mentions {Listing.FormatEuro(earlyMentioned)}", "price");
-            return false;
+            return Skip($"Description mentions {Listing.FormatEuro(earlyMentioned)}", "price",
+                $"Skipped (snippet mentions {Listing.FormatEuro(earlyMentioned)} > max €{rule.MaxPrice}): {ad.Title}");
         }
     }
 
     string earlyOldCpu = Filters.FindOldCpu(ad, rule.Query);
     if (earlyOldCpu != "")
     {
-        BotLog.Write($"Skipped (old CPU '{earlyOldCpu}'): {ad.Title}");
-        user.Digest.RecordFilteredOut();
-        user.Stats.RecordFiltered(rule.Query);
-        user.Feed.RecordSkipped(ad, rule.Query, $"Old CPU: {earlyOldCpu}", "other");
-        return false;
+        return Skip($"Old CPU: {earlyOldCpu}", "other", $"Skipped (old CPU '{earlyOldCpu}'): {ad.Title}");
     }
 
-    bool isNearby = ad.DistanceKm >= 0 && ad.DistanceKm <= user.PickupKm;
+    int effectiveMaxKm = rule.MaxKm > 0 ? rule.MaxKm : user.PickupKm;
+    bool isNearby = ad.DistanceKm >= 0 && ad.DistanceKm <= effectiveMaxKm;
     if (!ad.CanShip && !isNearby)
     {
-        user.Digest.RecordFilteredOut();
-        user.Stats.RecordFiltered(rule.Query);
-        user.Feed.RecordSkipped(ad, rule.Query, $"Pickup only ({ad.DistanceKm} km > {user.PickupKm} km)", "other");
-        return false;
+        return Skip($"Pickup only ({ad.DistanceKm} km > {effectiveMaxKm} km)");
     }
 
     bool isRetailOutlet = ad.Source.Equals("Coolblue Tweedekans", StringComparison.OrdinalIgnoreCase);
     if (!isRetailOutlet && user.Settings.SkipLikelyBusinesses && BusinessFilter.Score(ad) >= 2)
     {
-        BotLog.Write($"Skipped (likely business): {ad.Title}");
-        user.Digest.RecordFilteredOut();
-        user.Stats.RecordFiltered(rule.Query);
-        user.Feed.RecordSkipped(ad, rule.Query, "Likely business (BusinessFilter)", "business");
-        return false;
+        return Skip("Likely business (BusinessFilter)", "business", $"Skipped (likely business): {ad.Title}");
     }
 
     bool isVinted = ad.Source.Equals("Vinted", StringComparison.OrdinalIgnoreCase);
-
-    string alert = "";
-    if (forcedAlert != "")
-    {
-        alert = forcedAlert;
-    }
-    else if ((!isVinted || ad.Price >= 20) && Filters.IsSuperDeal(ad, rule.MaxPrice))
-    {
-        alert = "SUPER DEAL";
-    }
-    else if (rule.Urgent)
-    {
-        alert = "URGENT";
-    }
 
     ad.MatchedSearch = rule.Query;
     ad.CategoryName = categoryNames.GetValueOrDefault(ad.CategoryId, "");
@@ -1292,34 +1309,48 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
 
     if (ad.Price > rule.MaxPrice)
     {
-        BotLog.Write($"Skipped (page price {Listing.FormatEuro(ad.Price)} > max €{rule.MaxPrice}): {ad.Title}");
-        user.Digest.RecordFilteredOut();
-        user.Stats.RecordFiltered(rule.Query);
-        user.Feed.RecordSkipped(ad, rule.Query, $"Over max price ({Listing.FormatEuro(ad.Price)} > €{rule.MaxPrice})", "price");
-        return false;
+        return Skip($"Over max price ({Listing.FormatEuro(ad.Price)} > €{rule.MaxPrice})", "price",
+            $"Skipped (page price {Listing.FormatEuro(ad.Price)} > max €{rule.MaxPrice}): {ad.Title}");
+    }
+
+    if (rule.MinPrice > 0 && ad.Price > 0 && ad.Price < rule.MinPrice)
+    {
+        return Skip($"Under min price ({Listing.FormatEuro(ad.Price)} < €{rule.MinPrice})", "price");
     }
 
     if (ad.HighestBid > rule.MaxPrice && rule.MaxPrice > 0)
     {
-        BotLog.Write($"Skipped (highest bid {Listing.FormatEuro(ad.HighestBid)} > max €{rule.MaxPrice}): {ad.Title}");
-        user.Digest.RecordFilteredOut();
-        user.Stats.RecordFiltered(rule.Query);
-        user.Feed.RecordSkipped(ad, rule.Query, $"Highest bid {Listing.FormatEuro(ad.HighestBid)} > max €{rule.MaxPrice}", "other");
-        return false;
+        return Skip($"Highest bid {Listing.FormatEuro(ad.HighestBid)} > max €{rule.MaxPrice}", "other",
+            $"Skipped (highest bid {Listing.FormatEuro(ad.HighestBid)} > max €{rule.MaxPrice}): {ad.Title}");
     }
 
-    if (ad.Price == 0)
+    // "Bieden" with no price (including MIN_BID with priceCents 0; excludes FREE): only allow when
+    // title/description mentions a price <= max, or when the search explicitly has the 'bieden' flag.
+    if (ad.Price == 0 && ad.PriceType != "FREE")
     {
-        ad.MentionedPrice = Filters.ExtractMentionedPrice(ad.Description);
-        if (ad.MentionedPrice > 0 && rule.MaxPrice > 0 &&
-            user.Settings.SkipHighDescriptionPrice &&
-            ad.MentionedPrice > rule.MaxPrice * 1.35)
+        ad.MentionedPrice = Filters.ExtractMentionedPrice(ad.Title + "\n" + ad.Description);
+        if (!rule.Bieden)
         {
-            BotLog.Write($"Skipped (description mentions {Listing.FormatEuro(ad.MentionedPrice)} > max €{rule.MaxPrice}): {ad.Title}");
-            user.Digest.RecordFilteredOut();
-            user.Stats.RecordFiltered(rule.Query);
-            user.Feed.RecordSkipped(ad, rule.Query, $"Description mentions {Listing.FormatEuro(ad.MentionedPrice)}", "price");
-            return false;
+            if (ad.MentionedPrice <= 0)
+            {
+                return Skip("Bieden with no price (add 'bieden' flag to allow)", "price");
+            }
+            if (rule.MaxPrice > 0 && ad.MentionedPrice > rule.MaxPrice)
+            {
+                return Skip($"Bieden mentions {Listing.FormatEuro(ad.MentionedPrice)} > max €{rule.MaxPrice}", "price",
+                    $"Skipped (mentions {Listing.FormatEuro(ad.MentionedPrice)} > max €{rule.MaxPrice}): {ad.Title}");
+            }
+            if (rule.MinPrice > 0 && ad.MentionedPrice < rule.MinPrice)
+            {
+                return Skip($"Bieden mentions {Listing.FormatEuro(ad.MentionedPrice)} < min €{rule.MinPrice}", "price");
+            }
+        }
+        else if (ad.MentionedPrice > 0 && rule.MaxPrice > 0 &&
+                 user.Settings.SkipHighDescriptionPrice &&
+                 ad.MentionedPrice > rule.MaxPrice * 1.35)
+        {
+            return Skip($"Description mentions {Listing.FormatEuro(ad.MentionedPrice)}", "price",
+                $"Skipped (description mentions {Listing.FormatEuro(ad.MentionedPrice)} > max €{rule.MaxPrice}): {ad.Title}");
         }
     }
 
@@ -1330,30 +1361,19 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
     }
     if (lateBadWord != "")
     {
-        BotLog.Write($"Skipped ({lateBadWord}, in full description): {ad.Title}");
-        user.Digest.RecordFilteredOut();
-        user.Stats.RecordFiltered(rule.Query);
-        user.Feed.RecordSkipped(ad, rule.Query, $"Skip word (description): {lateBadWord}", "skipWord");
-        return false;
+        return Skip($"Skip word (description): {lateBadWord}", "skipWord",
+            $"Skipped ({lateBadWord}, in full description): {ad.Title}");
     }
 
     if (ad.SellerType == "TRADER")
     {
-        BotLog.Write($"Skipped (business): {ad.Title}");
-        user.Digest.RecordFilteredOut();
-        user.Stats.RecordFiltered(rule.Query);
-        user.Feed.RecordSkipped(ad, rule.Query, "Business account (TRADER)", "business");
-        return false;
+        return Skip("Business account (TRADER)", "business", $"Skipped (business): {ad.Title}");
     }
 
     ad.LikelyBusiness = !isRetailOutlet && BusinessFilter.Score(ad) >= 2;
     if (ad.LikelyBusiness && user.Settings.SkipLikelyBusinesses)
     {
-        BotLog.Write($"Skipped (likely business): {ad.Title}");
-        user.Digest.RecordFilteredOut();
-        user.Stats.RecordFiltered(rule.Query);
-        user.Feed.RecordSkipped(ad, rule.Query, "Likely business (BusinessFilter)", "business");
-        return false;
+        return Skip("Likely business (BusinessFilter)", "business", $"Skipped (likely business): {ad.Title}");
     }
 
     RepairHint? hint = hints.Find(ad.Title + ". " + ad.Description);
@@ -1363,11 +1383,26 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
         ad.HintQuestion = hint.Question;
     }
 
-    // TypicalPrice comes from Marktplaats history; skip for Vinted so €4-€20 Vinted clutter never skews it
-    if (isMarktplaats && ad.Price > 0)
+    // TypicalPrice is computed per search + Marktplaats category ID (8+ listings, accessories excluded)
+    if (isMarktplaats && ad.Price > 0 && ad.CategoryId > 0)
     {
         ad.TypicalPrice = user.History.TypicalPrice(rule.Query, ad.CategoryId, out int count);
         ad.TypicalCount = count;
+    }
+
+    // Compute alert badge AFTER TypicalPrice so SUPER DEAL requires 8+ similar listings, >=40% under, and >=€15
+    string alert = "";
+    if (forcedAlert != "")
+    {
+        alert = forcedAlert;
+    }
+    else if (!isVinted && Filters.IsSuperDeal(ad))
+    {
+        alert = "SUPER DEAL";
+    }
+    else if (rule.Urgent)
+    {
+        alert = "URGENT";
     }
 
     if (rule.Defect)
@@ -1377,28 +1412,20 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
         {
             ad.FaultReason = $"🛠️ Fault: {faultWord}";
         }
-        else if ((!isVinted || ad.Price >= 20) && ad.Price > 0 && ad.TypicalPrice > 0 && ad.Price <= ad.TypicalPrice * 0.4)
+        else if ((!isVinted || ad.Price >= 20) && ad.Price >= 15 && ad.TypicalPrice > 0 && ad.TypicalCount >= 8 && ad.Price <= ad.TypicalPrice * 0.4)
         {
             ad.FaultReason = "🤔 No fault mentioned, but very cheap: ask what's wrong";
         }
         else
         {
-            BotLog.Write($"Skipped (doesn't look broken): {ad.Title}");
-            user.Digest.RecordFilteredOut();
-            user.Stats.RecordFiltered(rule.Query);
-            user.Feed.RecordSkipped(ad, rule.Query, "Doesn't look broken (defect flag)", "other");
-            return false;
+            return Skip("Doesn't look broken (defect flag)", "other", $"Skipped (doesn't look broken): {ad.Title}");
         }
     }
 
     string oldCpu = Filters.FindOldCpu(ad, rule.Query);
     if (oldCpu != "")
     {
-        BotLog.Write($"Skipped (old CPU '{oldCpu}'): {ad.Title}");
-        user.Digest.RecordFilteredOut();
-        user.Stats.RecordFiltered(rule.Query);
-        user.Feed.RecordSkipped(ad, rule.Query, $"Old CPU: {oldCpu}", "other");
-        return false;
+        return Skip($"Old CPU: {oldCpu}", "other", $"Skipped (old CPU '{oldCpu}'): {ad.Title}");
     }
 
     ad.ScamWarning = Filters.FindScamSigns(ad);
@@ -1439,6 +1466,13 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
     AiGradeResult? aiGrade = await user.AiGrader.GradeAsync(ad, rule, user.Settings);
     if (aiGrade != null)
     {
+        if (!aiGrade.Match)
+        {
+            string typeTag = aiGrade.ItemType != "" ? $"[{aiGrade.ItemType}] " : "";
+            return Skip($"AI mismatch {typeTag}{aiGrade.Reason}", "other",
+                $"Skipped (AI mismatch {typeTag}{aiGrade.Reason}): {ad.Title}");
+        }
+
         ad.AiVerdict = aiGrade.Verdict;
         ad.AiReason = aiGrade.Reason;
         ad.AiResale = aiGrade.Resale;
@@ -1446,11 +1480,7 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
 
         if (user.Settings.AiAutoSkip && aiGrade.Verdict == "SKIP")
         {
-            BotLog.Write($"Skipped (AI: {aiGrade.Reason}): {ad.Title}");
-            user.Digest.RecordFilteredOut();
-            user.Stats.RecordFiltered(rule.Query);
-            user.Feed.RecordSkipped(ad, rule.Query, $"AI SKIP: {aiGrade.Reason}", "other");
-            return false;
+            return Skip($"AI SKIP: {aiGrade.Reason}", "other", $"Skipped (AI: {aiGrade.Reason}): {ad.Title}");
         }
     }
 
@@ -1471,6 +1501,22 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
     user.History.MarkPriceAlerted(ad.Id);
     user.Digest.RecordSent(ad, alert, wasSilent: night && alert == "");
     user.Feed.RecordSent(ad, alert);
+    EventLog.Write("sent", new
+    {
+        user = EventLog.HashUser(user.ChatId),
+        id = ad.Id,
+        source = ad.Source,
+        search = rule.Query,
+        title = ad.Title,
+        price = ad.Price,
+        priceType = ad.PriceType,
+        typical = ad.TypicalPrice,
+        typicalCount = ad.TypicalCount,
+        category = ad.CategoryId,
+        alert,
+        aiVerdict = ad.AiVerdict,
+        aiType = aiGrade?.ItemType ?? ""
+    });
     webDashboard.BroadcastUpdate();
     user.Stats.RecordSent(rule.Query, ad.Price);
     await Task.Delay(1000);
@@ -1902,7 +1948,7 @@ while (true)
                 }
 
                 double oldPrice = activeUser.History.Remember(ad, rule.Query);
-                if (oldPrice > 0 && ad.Price > 0 && ad.Price < oldPrice)
+                if (oldPrice > 0 && ad.Price > 0 && ad.Price <= oldPrice * 0.90)
                 {
                     ad.OldPrice = oldPrice;
                     bool sentDrop = await TrySend(activeUser, ad, rule.Query, "PRICE DROP");

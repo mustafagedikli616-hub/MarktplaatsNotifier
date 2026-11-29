@@ -14,6 +14,10 @@ public class SearchRule
     public bool Defect { get; set; }
     public bool Vinted { get; set; }
     public bool Tweedehands { get; set; }
+    public bool Bieden { get; set; }
+    public int MinPrice { get; set; }
+    public int MaxKm { get; set; }
+    public string Intent { get; set; } = "";
 }
 
 public class SearchList
@@ -393,14 +397,51 @@ public class SearchList
                 .Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
         }
 
-        string[] flags = parts.Length > 4
-            ? parts[4].ToLowerInvariant().Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
-            : Array.Empty<string>();
-        foreach (string f in flags)
+        string flagsPart = parts.Length > 4 ? string.Join(";", parts.Skip(4)) : "";
+        string intent = "";
+        int intentAt = flagsPart.IndexOf("intent=", StringComparison.OrdinalIgnoreCase);
+        if (intentAt >= 0)
         {
-            if (f != "urgent" && f != "defect" && f != "vinted" && f != "2dehands")
+            intent = flagsPart.Substring(intentAt + 7).Trim();
+            flagsPart = flagsPart.Substring(0, intentAt);
+        }
+
+        string[] rawFlags = flagsPart.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        bool urgent = false;
+        bool defect = false;
+        bool vinted = false;
+        bool tweedehands = false;
+        bool bieden = false;
+        int minPrice = 0;
+        int maxKm = 0;
+
+        foreach (string rawFlag in rawFlags)
+        {
+            string f = rawFlag.ToLowerInvariant();
+            if (f == "urgent") { urgent = true; }
+            else if (f == "defect") { defect = true; }
+            else if (f == "vinted") { vinted = true; }
+            else if (f == "2dehands") { tweedehands = true; }
+            else if (f == "bieden") { bieden = true; }
+            else if (f.StartsWith("min=", StringComparison.Ordinal))
             {
-                error = $"{prefix}\"{f}\" is not valid. Use urgent, defect, vinted, 2dehands (comma-separated), or leave it out.";
+                if (!int.TryParse(f.Substring(4).Trim(), out minPrice) || minPrice < 0)
+                {
+                    error = $"{prefix}\"{rawFlag}\" is not a valid min price. Use e.g. min=25.";
+                    return false;
+                }
+            }
+            else if (f.StartsWith("maxkm=", StringComparison.Ordinal))
+            {
+                if (!int.TryParse(f.Substring(6).Trim(), out maxKm) || maxKm <= 0)
+                {
+                    error = $"{prefix}\"{rawFlag}\" is not a valid maxkm. Use e.g. maxkm=15.";
+                    return false;
+                }
+            }
+            else
+            {
+                error = $"{prefix}\"{rawFlag}\" is not valid. Use urgent, defect, vinted, 2dehands, bieden, min=N, maxkm=N, intent=..., or leave it out.";
                 return false;
             }
         }
@@ -412,10 +453,14 @@ public class SearchList
             Category = category,
             SubCategory = subCategory,
             SkipWords = skipWords,
-            Urgent = flags.Contains("urgent"),
-            Defect = flags.Contains("defect"),
-            Vinted = flags.Contains("vinted"),
-            Tweedehands = flags.Contains("2dehands")
+            Urgent = urgent,
+            Defect = defect,
+            Vinted = vinted,
+            Tweedehands = tweedehands,
+            Bieden = bieden,
+            MinPrice = minPrice,
+            MaxKm = maxKm,
+            Intent = intent
         };
         return true;
     }
@@ -434,6 +479,10 @@ public class SearchList
         if (rule.Defect) flagList.Add("defect");
         if (rule.Vinted) flagList.Add("vinted");
         if (rule.Tweedehands) flagList.Add("2dehands");
+        if (rule.Bieden) flagList.Add("bieden");
+        if (rule.MinPrice > 0) flagList.Add($"min={rule.MinPrice}");
+        if (rule.MaxKm > 0) flagList.Add($"maxkm={rule.MaxKm}");
+        if (!string.IsNullOrWhiteSpace(rule.Intent)) flagList.Add($"intent={rule.Intent.Replace(";", " ").Trim()}");
         if (flagList.Count > 0)
         {
             return $"{rule.Query};{rule.MaxPrice};{categoryPart};{skipPart};{string.Join(",", flagList)}";

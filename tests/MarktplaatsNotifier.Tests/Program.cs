@@ -42,6 +42,10 @@ try
         sl.Add("defect gpu;120;322;water;urgent,defect,vinted,2dehands").StartsWith("✅") &&
         sl.Rules.TryGetValue("defect gpu", out var dr) && dr.Urgent && dr.Defect && dr.Vinted && dr.Tweedehands &&
         File.ReadAllText(Path.Combine(simDir, "searches.txt")).Contains("defect gpu;120;322;water;urgent,defect,vinted,2dehands"));
+    Check("Add bieden,min=25,maxkm=15,intent=... (with comma) round-trip on disk",
+        sl.Add("makita boor;90;504;;bieden,min=25,maxkm=15,intent=the drill itself, not batteries").StartsWith("✅") &&
+        sl.Rules.TryGetValue("makita boor", out var mr) && mr.Bieden && mr.MinPrice == 25 && mr.MaxKm == 15 && mr.Intent == "the drill itself, not batteries" &&
+        File.ReadAllText(Path.Combine(simDir, "searches.txt")).Contains("bieden,min=25,maxkm=15,intent=the drill itself, not batteries"));
     Check("Rejects unknown 5th-column flag", sl.Add("badflag;50;322;;banana").StartsWith("❌"));
     Check("Rejects /2954 without main category", sl.Add("bad;50;/2954").StartsWith("❌"));
     Check("Rejects negative price", sl.Add("neg;-10;322").StartsWith("❌"));
@@ -84,6 +88,30 @@ try
         Filters.FindScamSigns(new Listing { Price = 200, SellerYears = 0, SellerReviewCount = 0, SellerVerified = false, CanShip = true }).Contains("0 yr") &&
         Filters.FindScamSigns(new Listing { Price = 100, Description = "Alleen Tikkie vooruit, geen kopersbescherming" }).Contains("tikkie vooruit") &&
         Filters.FindScamSigns(new Listing { Price = 100, SellerYears = 5, SellerReviewCount = 20, SellerVerified = true, CanShip = true }) == "");
+    Check("IsSuperDeal requires 8+ typical listings, >=40% under, and >=€15",
+        !Filters.IsSuperDeal(new Listing { Price = 4, TypicalPrice = 20, TypicalCount = 15 }) &&
+        !Filters.IsSuperDeal(new Listing { Price = 60, TypicalPrice = 40, TypicalCount = 20 }) &&
+        !Filters.IsSuperDeal(new Listing { Price = 50, TypicalPrice = 0, TypicalCount = 0 }) &&
+        !Filters.IsSuperDeal(new Listing { Price = 50, TypicalPrice = 100, TypicalCount = 5 }) &&
+        Filters.IsSuperDeal(new Listing { Price = 100, TypicalPrice = 200, TypicalCount = 10 }));
+    Check("MatchesTitle handles aliases, squashed words, and ignores fault words",
+        Filters.MatchesTitle("ps5 defect", "PlayStation 5 Disc Edition") &&
+        Filters.MatchesTitle("gameboy", "Nintendo Game Boy Advance") &&
+        Filters.MatchesTitle("ddr4 16gb", "Corsair DDR4 2 x 8GB") &&
+        Filters.MatchesTitle("pc defect", "Desktop Computer i7") &&
+        !Filters.MatchesTitle("ps5 defect", "Originele controller kabel") &&
+        Filters.MatchesTitle("monitor geen beeld", "Samsung 27 inch monitor"));
+    Check("FindAccessoryWord skips standalone accessories but keeps bundles & negations",
+        Filters.FindAccessoryWord("Oplader voor iPhone", "iphone") == "oplader" &&
+        Filters.FindAccessoryWord("Muurbeugel Sonos", "sonos") == "beugel" &&
+        Filters.FindAccessoryWord("Nintendo DS Lite met oplader", "nintendo ds") == "" &&
+        Filters.FindAccessoryWord("Xbox + 2 controllers en kabels", "xbox") == "" &&
+        Filters.FindAccessoryWord("Switch incl. hoes", "switch") == "" &&
+        Filters.FindAccessoryWord("Monitor zonder adapter", "monitor") == "" &&
+        Filters.FindAccessoryWord("Dell oplader 65W", "oplader") == "");
+    AiGradeResult? aiMismatch = AiGrader.ParseGradeJson("""{"match":false,"type":"accessory","reason":"Just a plastic stand"}""");
+    Check("AiGrader parses match/type/reason JSON cleanly",
+        aiMismatch != null && !aiMismatch.Match && aiMismatch.ItemType == "accessory");
 
     Console.WriteLine("\n=== 3. BusinessFilter, RepairHints & PriceLookup ===");
     Check("BVermeer is NOT flagged as BV", BusinessFilter.Score(new Listing { SellerName = "BVermeer", Title = "Monitor", Price = 50 }) == 0);
@@ -133,7 +161,15 @@ try
     Check("CoolblueSource parses Tweedekans price, retail discount, and condition", cbAds.Count == 1 && cbAds[0].Id == "cb-3100497" && cbAds[0].Price == 198 && cbAds[0].OldPrice == 219 && cbAds[0].Condition == "Onbeschadigd" && cbAds[0].Source == "Coolblue Tweedekans");
     Check("CoolblueSource rejects normal discounts and allows real price errors",
         !CoolblueSource.IsPriceErrorDeal(new Listing { Price = 198, OldPrice = 219 }, 250) &&
+        !CoolblueSource.IsPriceErrorDeal(new Listing { Price = 9, OldPrice = 299 }, 250) &&
+        !CoolblueSource.IsPriceErrorDeal(new Listing { Price = 15, OldPrice = 250 }, 250) &&
         CoolblueSource.IsPriceErrorDeal(new Listing { Price = 79, OldPrice = 219 }, 150));
+    string sampleCbThousands = """<script type="application/ld+json">{"@type":"ItemList","itemListElement":[{"productID":999,"name":"OLED Monitor 49","offers":{"price":1299}},{"productID":998,"name":"Gaming Monitor 32","offers":{"price":1299}}]}</script><a href="https://www.coolblue.nl/product-tweedekans/999/555">OLED Monitor 49</a><div>Onbeschadigd</div><div>Nieuwprijs 1.299 ,- 999 ,-</div><a href="https://www.coolblue.nl/product-tweedekans/998/556">Gaming Monitor 32</a><div>Onbeschadigd</div><div>Nieuwprijs 1299,- 999,-</div>""";
+    List<Listing> cbTh = CoolblueSource.ParseHtml(sampleCbThousands);
+    Check("CoolblueSource parses both dotted (1.299,-) and no-dot (1299,-) prices without €9 bug",
+        cbTh.Count == 2 &&
+        cbTh[0].OldPrice == 1299 && cbTh[0].Price == 999 &&
+        cbTh[1].OldPrice == 1299 && cbTh[1].Price == 999);
 
     string sampleVinted = """<div data-testid="product-item-id-10982054445"><img src="https://images1.vinted.net/t/1.webp" alt="Vendo nintendo switch, Merk: Nintendo, Staat: Heel goed, 100.00 €, 105.70 €" data-testid="product-item-id-10982054445--image--img"/><a href="/items/10982054445-vendo-nintendo-switch?referrer=catalog" data-testid="product-item-id-10982054445--overlay-link"></a></div>""";
     List<Listing> vAds = VintedSource.ParseHtml(sampleVinted);
@@ -192,12 +228,25 @@ try
     ListingHistory hist = new ListingHistory(simDir);
     Listing dropAd = new Listing { Id = "m1001", Title = "Odyssey", SellerName = "Jan", CategoryId = 322, Price = 80 };
     hist.Remember(dropAd, "searchA");
-    dropAd.Price = 55;
-    Check("SearchA sees drop from 80", hist.Remember(dropAd, "searchA") == 80);
+    dropAd.Price = 76; // only 5% drop -> ignored
+    Check("Ignores <10% price drop (80 -> 76)", hist.Remember(dropAd, "searchA") == 0);
+    dropAd.Price = 55; // >=10% drop -> triggers
+    Check("SearchA sees >=10% drop from 80", hist.Remember(dropAd, "searchA") == 80);
     hist.MarkPriceDropChecked("m1001", "searchA");
     Check("SearchA won't re-trigger; SearchB still catches drop", hist.Remember(dropAd, "searchA") == 0 && hist.Remember(dropAd, "searchB") == 80);
     hist.MarkPriceAlerted("m1001");
     Check("SearchC won't duplicate drop", hist.Remember(dropAd, "searchC") == 0);
+
+    // TypicalPrice computed per search + category ID (returns 0 for category 0 or different search, skips accessories)
+    for (int i = 0; i < 8; i++)
+    {
+        hist.Remember(new Listing { Id = $"cat{i}", Title = $"PS5 Console {i}", CategoryId = 2954, Price = 300 + i * 10 }, "ps5");
+    }
+    hist.Remember(new Listing { Id = "acc1", Title = "PS5 kabel", CategoryId = 2954, Price = 5 }, "ps5");
+    Check("TypicalPrice computes per search + category ID and returns 0 for category 0 or other search",
+        hist.TypicalPrice("ps5", 2954, out int catCount) >= 330 && catCount == 8 &&
+        hist.TypicalPrice("other", 2954, out int otherCount) == 0 && otherCount == 0 &&
+        hist.TypicalPrice("ps5", 0, out int zeroCount) == 0 && zeroCount == 0);
 
     // Photo-hash repost detection with a DIFFERENT title
     hist.SetPhotoHash("m1001", "d:0f0f0f0f0f0f0f0f");
@@ -245,6 +294,16 @@ try
     int beforeMenu = tgMessagesSent;
     await owner.Commands!.HandleMessage("/menu", null);
     Check("Opening /menu as owner succeeds without null userManager", tgMessagesSent > beforeMenu);
+
+    // EventLog init, feedback callback, and ExportZip
+    EventLog.Init(simDir);
+    EventLog.Write("sent", new { id = "m1001", price = 55 });
+    await owner.Commands!.HandleCallback("cb-fb", 1, "fb:good:m1001");
+    string expZipPath = EventLog.ExportZip(7);
+    byte[] expBytes = File.ReadAllBytes(expZipPath);
+    File.Delete(expZipPath);
+    Check("EventLog writes JSONL, logs feedback callback, and exports valid .zip",
+        expBytes.Length > 50 && expBytes[0] == (byte)'P' && expBytes[1] == (byte)'K' && EventLog.HashUser("100").Length == 10);
 
     // Test 11a: Telegram 429 retry_after waits and retries cleanly
     int attempts429 = 0;

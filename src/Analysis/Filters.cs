@@ -132,14 +132,143 @@ public static class Filters
         return hour >= settings.NightStartHour && hour < settings.NightEndHour;
     }
 
-    public static bool IsSuperDeal(Listing ad, int maxPrice)
+    // SUPER DEAL requires a reliable typical price (8+ similar listings), >= 40% under typical, and price >= €15.
+    public static bool IsSuperDeal(Listing ad)
     {
-        if (ad.PriceType != "FIXED")
+        if (ad.Price < 15 || ad.TypicalPrice <= 0 || ad.TypicalCount < 8)
         {
             return false;
         }
 
-        return ad.Price > 0 && ad.Price <= maxPrice / 2.0;
+        return ad.Price <= ad.TypicalPrice * 0.60;
+    }
+
+    public static readonly string[] DefaultAccessorySkipWords =
+    {
+        "kabel", "adapter", "oplader", "beugel", "houder", "hoes", "hoesje",
+        "stylus", "amiibo", "filter", "accessoires", "boekje", "brochure"
+    };
+
+    private static readonly Regex IncludedBefore = new Regex(
+        @"\b(?:met|incl|inclusief|inc|plus|en|with|and)\b|[+&]", RegexOptions.Compiled);
+
+    // Checks if a listing title is an accessory from the global skip list, unless the search query asks for it,
+    // it is included as part of a bundle ("met oplader", "incl. hoes", "+ kabels"), or negated ("zonder adapter").
+    public static string FindAccessoryWord(string title, string searchQuery)
+    {
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            return "";
+        }
+
+        string lower = title.ToLowerInvariant();
+        string qLower = searchQuery.ToLowerInvariant();
+        foreach (string w in DefaultAccessorySkipWords)
+        {
+            if (qLower.Contains(w, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            int index = lower.IndexOf(w, StringComparison.Ordinal);
+            if (index < 0)
+            {
+                continue;
+            }
+
+            string before = lower.Substring(0, index);
+            if (IncludedBefore.IsMatch(before) || NegationBeforeWord.IsMatch(before))
+            {
+                continue;
+            }
+
+            return w;
+        }
+
+        return "";
+    }
+
+    private static readonly Dictionary<string, string[]> TitleAliases = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["ps5"] = new[] { "playstation 5" },
+        ["ps4"] = new[] { "playstation 4" },
+        ["gameboy"] = new[] { "game boy" },
+        ["pc"] = new[] { "computer", "desktop", "workstation" },
+        ["computer"] = new[] { "pc", "desktop" },
+        ["ram"] = new[] { "geheugen", "memory", "ddr3", "ddr4", "ddr5" },
+        ["16gb"] = new[] { "2x8gb" },
+        ["32gb"] = new[] { "2x16gb" },
+        ["64gb"] = new[] { "2x32gb" },
+    };
+
+    private static readonly HashSet<string> TitleIgnoredFaultWords = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "defect", "defecte", "kapot", "kapotte", "stuk", "broken", "faulty", "niet", "werkend",
+        "geen", "beeld", "zwart", "scherm", "gaat", "aan", "meer", "knippert", "flikkert",
+        "start", "op", "valt", "uit", "blauw", "piept", "oververhit", "herrie", "lawaai",
+        "maakt", "veel", "drift", "stickdrift", "schade", "barst", "kras", "dode", "pixel",
+        "zonder", "voet", "adapter", "voeding", "ssd", "oplader", "moet", "weg", "partij",
+        "laadt", "signaal", "wordt", "heet", "fan", "disc", "drive", "windows"
+    };
+
+    // Light title check for Marktplaats: every non-fault word in the search query must appear in the title.
+    public static bool MatchesTitle(string searchText, string title)
+    {
+        string[] rawWords = searchText.ToLowerInvariant().Split(WordSeparators, StringSplitOptions.RemoveEmptyEntries);
+        List<string> coreWords = new List<string>();
+        foreach (string w in rawWords)
+        {
+            if (!TitleIgnoredFaultWords.Contains(w))
+            {
+                coreWords.Add(w);
+            }
+        }
+
+        if (coreWords.Count == 0)
+        {
+            return true;
+        }
+
+        string[] titleWords = title.ToLowerInvariant().Split(WordSeparators, StringSplitOptions.RemoveEmptyEntries);
+        string squashedTitle = string.Concat(titleWords);
+
+        foreach (string word in coreWords)
+        {
+            bool found = false;
+            foreach (string tw in titleWords)
+            {
+                if (tw.StartsWith(word, StringComparison.Ordinal) ||
+                    (tw.Any(char.IsDigit) && tw.Contains(word, StringComparison.Ordinal)))
+                {
+                    found = true;
+                    break;
+                }
+            }
+
+            if (!found && (word.Length >= 5 || word.Any(char.IsDigit)) && squashedTitle.Contains(word, StringComparison.Ordinal))
+            {
+                found = true;
+            }
+
+            if (!found && TitleAliases.TryGetValue(word, out string[]? aliases))
+            {
+                foreach (string alias in aliases)
+                {
+                    if (squashedTitle.Contains(alias.Replace(" ", ""), StringComparison.Ordinal))
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!found)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static readonly char[] WordSeparators =
