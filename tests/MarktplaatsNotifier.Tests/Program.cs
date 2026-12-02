@@ -36,16 +36,24 @@ try
     Check("Loads searches.txt cleanly", sl.Load() == "");
     Check("Add full 5-field line preserves skipWords + urgent + subcategory",
         sl.Add("test item;99;356/2954;barst,water;urgent").StartsWith("✅") &&
-        sl.Rules.TryGetValue("test item", out var r) &&
+        sl.TryGetRule("test item", out var r) &&
+        r!.Key == "test item|356/2954" &&
         r.SubCategory == 2954 && r.Urgent && !r.Defect && r.SkipWords.Length == 2);
-    Check("Add urgent,defect,vinted,2dehands line round-trips all flags on disk",
-        sl.Add("defect gpu;120;322;water;urgent,defect,vinted,2dehands").StartsWith("✅") &&
-        sl.Rules.TryGetValue("defect gpu", out var dr) && dr.Urgent && dr.Defect && dr.Vinted && dr.Tweedehands &&
-        File.ReadAllText(Path.Combine(simDir, "searches.txt")).Contains("defect gpu;120;322;water;urgent,defect,vinted,2dehands"));
+    Check("Add urgent,defect,vinted,2dehands,ebay,lock line round-trips all flags on disk",
+        sl.Add("defect gpu;120;322;water;urgent,defect,vinted,2dehands,ebay,lock").StartsWith("✅") &&
+        sl.TryGetRule("defect gpu", out var dr) && dr!.Urgent && dr.Defect && dr.Vinted && dr.Tweedehands && dr.Ebay && dr.Locked &&
+        File.ReadAllText(Path.Combine(simDir, "searches.txt")).Contains("defect gpu;120;322;water;urgent,defect,vinted,2dehands,ebay,lock"));
     Check("Add bieden,min=25,maxkm=15,intent=... (with comma) round-trip on disk",
         sl.Add("makita boor;90;504;;bieden,min=25,maxkm=15,intent=the drill itself, not batteries").StartsWith("✅") &&
-        sl.Rules.TryGetValue("makita boor", out var mr) && mr.Bieden && mr.MinPrice == 25 && mr.MaxKm == 15 && mr.Intent == "the drill itself, not batteries" &&
+        sl.TryGetRule("makita boor", out var mr) && mr!.Bieden && mr.MinPrice == 25 && mr.MaxKm == 15 && mr.Intent == "the drill itself, not batteries" &&
         File.ReadAllText(Path.Combine(simDir, "searches.txt")).Contains("bieden,min=25,maxkm=15,intent=the drill itself, not batteries"));
+    Check("Add car flags maxmileage,minyear,fuel,gearbox,apk,nap round-trips cleanly",
+        sl.Add("volkswagen golf;5000;91;;apk,nap,maxmileage=180000,minyear=2013,fuel=benzine,gearbox=automaat").StartsWith("✅") &&
+        sl.TryGetRule("volkswagen golf", out var carRule) && carRule!.IsCarRule &&
+        carRule.RequireApk && carRule.RequireNap &&
+        carRule.MaxMileage == 180000 && carRule.MinYear == 2013 && carRule.Fuel == "benzine" && carRule.Gearbox == "automaat" &&
+        File.ReadAllText(Path.Combine(simDir, "searches.txt")).Contains("apk,nap,maxmileage=180000,minyear=2013,fuel=benzine,gearbox=automaat"));
+    sl.Remove("volkswagen golf", out _);
     Check("Rejects unknown 5th-column flag", sl.Add("badflag;50;322;;banana").StartsWith("❌"));
     Check("Rejects /2954 without main category", sl.Add("bad;50;/2954").StartsWith("❌"));
     Check("Rejects zero or negative category", sl.Add("badcat;50;0").StartsWith("❌") && sl.Add("badcat2;50;-5").StartsWith("❌"));
@@ -60,8 +68,12 @@ try
         SearchList.ValidateContent("valid item;50;322\n") == "" &&
         SearchList.ValidateContent("broken line without price\n") != "");
     Check("Rejects negative price", sl.Add("neg;-10;322").StartsWith("❌"));
-    Check("Case-insensitive duplicate check", sl.Add("TEST ITEM;50").StartsWith("⚠️"));
-    Check("Case-insensitive Remove", sl.Remove("TEST ITEM", out string remKey).StartsWith("🗑️") && remKey == "test item");
+    Check("Case-insensitive duplicate check (same query + same category)", sl.Add("TEST ITEM;50;356/2954").StartsWith("⚠️"));
+    Check("Composite key allows same query in two different categories & disambiguates Remove",
+        sl.Add("TEST ITEM;50;322").StartsWith("✅") &&
+        sl.Remove("TEST ITEM", out _).StartsWith("⚠️") &&
+        sl.Remove("test item|322", out string remCatKey).StartsWith("🗑️") && remCatKey.Equals("test item|322", StringComparison.OrdinalIgnoreCase));
+    Check("Case-insensitive Remove", sl.Remove("TEST ITEM", out string remKey).StartsWith("🗑️") && remKey == "test item|356/2954");
 
     // Duplicate lines in searches.txt should warn & skip instead of failing startup
     string dupDir = Path.Combine(simDir, "dup_test");
@@ -69,7 +81,7 @@ try
     File.WriteAllText(Path.Combine(dupDir, "searches.txt"), "ddr5 32gb;65;322\nDDR5 32GB;90;322\nrtx 4070;300;322\n");
     SearchList dupList = new SearchList(dupDir);
     Check("Duplicate line in searches.txt warns & skips without crashing Load()",
-        dupList.Load() == "" && dupList.Rules.Count == 2 && dupList.Rules["ddr5 32gb"].MaxPrice == 65);
+        dupList.Load() == "" && dupList.Rules.Count == 2 && dupList.Rules["ddr5 32gb|322"].MaxPrice == 65);
 
     Console.WriteLine("\n=== 2. Filters (Negation, MatchesSearch, Description Price) ===");
     string[] monSkip = { "barst", "gebarsten", "strepen", "waterschade" };
@@ -290,8 +302,16 @@ try
     hist.SetPhotoHash("m1001", "d:0f0f0f0f0f0f0f0f");
     hist.GetById("m1001")!.FirstSeen = DateTime.Now.AddDays(-3);
     Listing renamedRepost = new Listing { Id = "m2002", Title = "Completely New Title", SellerName = "OtherAccount", CategoryId = 322, PhotoHash = "d:0f0f0f0f0f0f0f0e" };
-    HistoryEntry? photoRepost = hist.FindRepost(renamedRepost, out bool byPhoto);
-    Check("FindRepost detects reposted photo even when title & seller changed", photoRepost?.Id == "m1001" && byPhoto);
+    HistoryEntry? photoRepost = hist.FindRepost(renamedRepost, out bool byPhoto, out bool photoCrossSeller);
+    Check("FindRepost detects reposted photo even when title & seller changed", photoRepost?.Id == "m1001" && byPhoto && photoCrossSeller);
+
+    // Cross-seller normalized title repost detection (new ID + different seller within days)
+    hist.Remember(new Listing { Id = "m5001", Title = "Sony PlayStation 5 Disc Edition met 2 controllers!", SellerName = "SellerA", CategoryId = 356, Price = 290 }, "ps5|356");
+    hist.GetById("m5001")!.FirstSeen = DateTime.Now.AddHours(-12);
+    Listing copiedTitleAd = new Listing { Id = "m5002", Title = "Sony PlayStation 5 Disc Edition met 2 controllers", SellerName = "SellerB", CategoryId = 356, Price = 270 };
+    HistoryEntry? titleRepost = hist.FindRepost(copiedTitleAd, out bool titleByPhoto, out bool titleCrossSeller);
+    Check("FindRepost detects cross-seller normalized-title repost under new ID",
+        titleRepost?.Id == "m5001" && !titleByPhoto && titleCrossSeller);
 
     // FindStaleListings excludes non-Marktplaats IDs (cb-*, tw*, vinted-*, 2dh-*)
     sl.Add("stale test;100;322");
@@ -468,6 +488,334 @@ try
 
     byte[] zip = await webClient.GetByteArrayAsync("/api/backup");
     Check("GET /api/backup produces valid .zip", zip.Length > 200 && zip[0] == (byte)'P' && zip[1] == (byte)'K');
+
+    Console.WriteLine("\n=== 7. Quick Fixes (CrashReporter, Gemini 3.5 Flash-Lite, Vinted Feedback, PickupKm) ===");
+    string crashDir = Path.Combine(simDir, "crash_test");
+    try
+    {
+        throw new InvalidOperationException("Simulated boom");
+    }
+    catch (Exception ex)
+    {
+        CrashReporter.RecordCrash(crashDir, ex, "UnitTest");
+    }
+    string? crashHtml = CrashReporter.ConsumePendingCrashHtml(crashDir);
+    CrashReporter.RecordCrash(crashDir, new InvalidOperationException("Unobserved noise"), "UnobservedTaskException", markPendingRestartAlert: false);
+    Check("CrashReporter logs crash with file/line, emits one-time alert, and skips pending alert for UnobservedTaskException",
+        crashHtml != null && crashHtml.Contains("Simulated boom") && crashHtml.Contains("InvalidOperationException") &&
+        File.Exists(Path.Combine(crashDir, "crash.log")) &&
+        File.ReadAllText(Path.Combine(crashDir, "crash.log")).Contains("Unobserved noise") &&
+        CrashReporter.ConsumePendingCrashHtml(crashDir) == null);
+
+    BotSettings freshSettings = BotSettings.Load(Path.Combine(simDir, "fresh_settings"));
+    Check("Defaults: gemini-3.5-flash-lite, PickupKm=25, VintedNlBeOnly=true",
+        freshSettings.AiModel == "gemini-3.5-flash-lite" &&
+        AiGrader.DefaultModelFor("gemini") == "gemini-3.5-flash-lite" &&
+        freshSettings.PickupKm == 25 &&
+        freshSettings.VintedNlBeOnly);
+
+    // Vinted feedback bug: persists recent_sent.json AND falls back to EventLog.FindRecentSent
+    string vintedDir = Path.Combine(simDir, "vinted_fb");
+    Directory.CreateDirectory(vintedDir);
+    EventLog.Init(vintedDir);
+    UserSession vSession1 = new UserSession("101", true, "Owner", vintedDir, "FAKE", "3511AB", 25, true, mockClient, mockClient);
+    vSession1.LoadData();
+    Listing vAd = new Listing
+    {
+        Id = "vinted-998877",
+        Source = "Vinted",
+        Title = "Nintendo Switch Lite Grijs",
+        MatchedSearch = "switch lite",
+        MatchedSearchKey = "switch lite|356",
+        Price = 85,
+        CategoryId = 356,
+        CanShip = true,
+        Link = "https://www.vinted.nl/items/998877"
+    };
+    vSession1.RememberSentMessage(vAd, 555);
+    EventLog.Write("sent", new { id = vAd.Id, source = "Vinted", search = "switch lite", title = vAd.Title, price = 85.0, category = 356 });
+
+    // Simulate restart into fresh UserSession — recent_sent.json reloads Vinted metadata cleanly
+    UserSession vSession2 = new UserSession("101", true, "Owner", vintedDir, "FAKE", "3511AB", 25, true, mockClient, mockClient);
+    vSession2.LoadData();
+    UserManager vUm = new UserManager(vSession2, "FAKE", mockClient, mockClient, (s, m) =>
+    {
+        s.Commands = new CommandHandler(s, m, new Dictionary<int, string>(), _ => "ok", (_, _) => Task.FromResult<Listing?>(null), (_, _) => Task.FromResult("ok"), (_, q) => Task.FromResult(PriceLookup.Compute(q, Array.Empty<double>(), Array.Empty<double>())), () => { });
+    });
+    await vSession2.Commands!.HandleCallback("cb-vfb", 555, "fb:bad:vinted-998877");
+    var fbEvents = EventLog.ReadRecent(1).Where(e => e.Type == "feedback" && EventLog.ReadStr(e.Data, "id") == "vinted-998877").ToList();
+    Check("Vinted 👍/👎 feedback preserves title, search, and source across restart",
+        fbEvents.Count == 1 &&
+        EventLog.ReadStr(fbEvents[0].Data, "title") == "Nintendo Switch Lite Grijs" &&
+        EventLog.ReadStr(fbEvents[0].Data, "search") == "switch lite" &&
+        EventLog.ReadStr(fbEvents[0].Data, "source") == "Vinted");
+
+    // secrets.txt extra lines (e.g. eBay credentials) must survive SaveProfile()
+    File.WriteAllLines(Path.Combine(vintedDir, "secrets.txt"), new[] { "FAKE", "101", "3511AB", "25", "EBAY_CLIENT_ID=myid123", "EBAY_CLIENT_SECRET=mysec456" });
+    vSession2.PickupKm = 30;
+    vSession2.SaveProfile();
+    string secretsAfter = File.ReadAllText(Path.Combine(vintedDir, "secrets.txt"));
+    Check("SaveProfile preserves extra secrets.txt lines (eBay credentials)",
+        secretsAfter.Contains("EBAY_CLIENT_ID=myid123") && secretsAfter.Contains("EBAY_CLIENT_SECRET=mysec456") && secretsAfter.Contains("\n30\n"));
+
+    Console.WriteLine("\n=== 8. Weekly Tune-Up, AutoPriceStore & Custom Aliases ===");
+    string tuDir = Path.Combine(simDir, "tuneup_test");
+    Directory.CreateDirectory(tuDir);
+    EventLog.Init(tuDir);
+    UserSession tuUser = new UserSession("102", true, "Owner", tuDir, "FAKE", "3511AB", 25, true, mockClient, mockClient);
+    tuUser.LoadData();
+    tuUser.SearchList.Add("lenovo tiny;100;322;adapter");
+    tuUser.SearchList.Add("locked item;100;322;;lock");
+    // Feed 16 uncapped listings at median €224 PLUS 20 capped cheap listings at €40 -> MarketMedian must ignore capped ones!
+    for (int i = 0; i < 16; i++)
+    {
+        tuUser.History.Remember(new Listing { Id = $"m700{i}", Title = $"Lenovo ThinkCentre Tiny i5 #{i}", CategoryId = 322, Price = 200 + i * 3 }, "lenovo tiny|322", uncapped: true);
+        tuUser.History.Remember(new Listing { Id = $"m800{i}", Title = $"Locked Item #{i}", CategoryId = 322, Price = 200 + i * 3 }, "locked item|322", uncapped: true);
+    }
+    for (int i = 0; i < 20; i++)
+    {
+        tuUser.History.Remember(new Listing { Id = $"m790{i}", Title = $"Lenovo ThinkCentre Tiny cheap #{i}", CategoryId = 322, Price = 40 }, "lenovo tiny|322", uncapped: false);
+    }
+    // Verify Uncapped flag survives Save() + Load() on disk
+    tuUser.History.Save();
+    ListingHistory reloadedHist = new ListingHistory(tuDir);
+    reloadedHist.Load();
+    double uncappedMed = reloadedHist.MarketMedian("lenovo tiny|322", 0, 15, out int uncappedCnt);
+    Check("HistoryEntry.Uncapped persists to disk and MarketMedian ignores capped entries (no downward drift)",
+        uncappedCnt == 16 && uncappedMed >= 220 && uncappedMed <= 230);
+    // Feed missed titles under max failing only on title words -> should suggest "m720q" alias
+    tuUser.TuneUp.RecordMissedTitle("lenovo tiny|322", "lenovo tiny", "ThinkCentre m720q i5 16GB", 80);
+    tuUser.TuneUp.RecordMissedTitle("lenovo tiny|322", "lenovo tiny", "Lenovo m720q mini desktop", 85);
+    tuUser.TuneUp.RecordMissedTitle("lenovo tiny|322", "lenovo tiny", "Compact m720q 256GB SSD", 75);
+    // Feed harmful skip word logs & 👎 junk votes
+    for (int i = 0; i < 4; i++)
+    {
+        EventLog.Write("skipped", new { search = "lenovo tiny", searchKey = "lenovo tiny|322", title = $"Lenovo Tiny met adapter #{i}", reason = "Skip word: adapter" });
+        EventLog.Write("feedback", new { vote = "bad", search = "lenovo tiny", title = $"Lenovo Tiny muurbeugel steun #{i}", price = 25.0 });
+    }
+    var (tuHtml, tuMarkup) = await tuUser.TuneUp.BuildSundayTuneUpAsync(tuUser, markWeekSent: false, includeAiAliases: false);
+    Check("Sunday tune-up generates auto-price (with ±12% cap & respects lock), alias, harmful skip & junk skip suggestions",
+        tuHtml.Contains("lenovo tiny") && tuHtml.Contains("€112") && !tuHtml.Contains("locked item") &&
+        tuHtml.Contains("m720q") && tuHtml.Contains("adapter") && tuHtml.Contains("muurbeugel") &&
+        tuMarkup.Contains("tu:ok:"), tuHtml);
+
+    // Apply price override & verify lock respects base price
+    tuUser.AutoPrices.SetOverride("lenovo tiny|322", 112, 100, 220, 16);
+    tuUser.SearchList.TryGetRule("lenovo tiny|322", out var tinyRule);
+    tuUser.SearchList.TryGetRule("locked item|322", out var lockedRule);
+    tuUser.AutoPrices.SetOverride("locked item|322", 112, 100, 220, 16);
+    Check("AutoPriceStore overrides effective max for unlocked rules and ignores locked rules",
+        tuUser.AutoPrices.GetEffectiveMaxPrice(tinyRule!) == 112 &&
+        tuUser.AutoPrices.GetEffectiveMaxPrice(lockedRule!) == 100);
+
+    Filters.LoadCustomAliases(tuDir);
+    Filters.AddCustomAlias("lenovo tiny", "m720q");
+    Check("Custom TitleAlias persists and makes MatchesTitle match 'ThinkCentre M720q'",
+        Filters.MatchesTitle("lenovo tiny", "ThinkCentre M720q i5 8GB"));
+
+    Console.WriteLine("\n=== 9. Better Alerts (Grounded Profit, Budget, Buy Message) ===");
+    Listing profAd = new Listing { Source = "Marktplaats", Price = 100, TypicalPrice = 200, TypicalCount = 12, CanShip = true };
+    double ship = Filters.EstimateShippingCost(profAd);
+    double calcProfit = Math.Round(profAd.TypicalPrice * 0.85 - profAd.Price - ship);
+    Check("Grounded profit math computes typical*0.85 - price - shipping", ship == 6.95 && calcProfit == 63);
+    string buyMsg = Filters.BuildBuyMessage("PS5 Disc Edition", 220, 200, canShip: false, hintQuestion: "Doet de HDMI het nog?");
+    Check("BuildBuyMessage creates copy-ready Dutch message with hint question",
+        buyMsg.Contains("PS5 Disc Edition") && buyMsg.Contains("€200") && buyMsg.Contains("ophalen") && buyMsg.Contains("Doet de HDMI het nog?"));
+
+    tuUser.Settings.BudgetEuros = 250;
+    tuUser.AdjustBudget(-120);
+    tuUser.AdjustBudget(-15);
+    tuUser.AdjustBudget(220);
+    Check("Budget auto-updates from purchases, parts, and sales", Math.Abs(tuUser.Settings.BudgetEuros - 335) < 0.01);
+
+    Console.WriteLine("\n=== 10. Scam Detection (Too Good To Be True + New Account Gate) ===");
+    SearchRule phoneRule = new SearchRule { Query = "iphone 15", Category = "820", MaxPrice = 500 };
+    Listing tooGoodAd = new Listing { Title = "iPhone 15 Pro", CategoryId = 820, Price = 200, TypicalPrice = 500, TypicalCount = 12, SellerYears = 4, SellerReviewCount = 10, SellerVerified = true };
+    Listing newAcctDeal = new Listing { Title = "Lenovo Tiny", CategoryId = 322, Price = 110, TypicalPrice = 200, TypicalCount = 12, SellerYears = 0, SellerReviewCount = 0, SellerVerified = false };
+    Listing legitsuper = new Listing { Title = "Samsung Monitor", CategoryId = 322, Price = 110, TypicalPrice = 200, TypicalCount = 12, SellerYears = 5, SellerReviewCount = 18, SellerVerified = true };
+    Check("Too-good-to-be-true & new unverified account suppress SUPER DEAL",
+        Filters.IsTooGoodToBeTrue(tooGoodAd, phoneRule) && !Filters.IsSuperDeal(tooGoodAd, phoneRule) &&
+        Filters.IsRiskyNewAccount(newAcctDeal) && !Filters.IsSuperDeal(newAcctDeal, new SearchRule { Query = "lenovo tiny", Category = "322" }) &&
+        Filters.IsSuperDeal(legitsuper, new SearchRule { Query = "monitor", Category = "322" }));
+
+    Console.WriteLine("\n=== 11. Smarter Data (SoldTracker & Few-Shot Feedback) ===");
+    SoldTracker soldTracker = new SoldTracker(tuDir);
+    DateTime t0 = DateTime.Now;
+    List<Listing> batch1 = new()
+    {
+        new Listing { Id = "m300010", Title = "RTX 3070 A", CategoryId = 322, Price = 160 },
+        new Listing { Id = "m300008", Title = "RTX 3070 Fast Sold", CategoryId = 322, Price = 135 },
+        new Listing { Id = "m300005", Title = "RTX 3070 B", CategoryId = 322, Price = 190 },
+        new Listing { Id = "m300001", Title = "RTX 3070 Scrolled Off", CategoryId = 322, Price = 210 }
+    };
+    soldTracker.ObserveBatch("cat:322", batch1, _ => "rtx 3070|322", _ => false, t0);
+    // 18 min later: m300008 vanished while still ABOVE min ID m300005 -> probably sold! m300001 scrolled off bottom -> NOT sold!
+    List<Listing> batch2 = new()
+    {
+        new Listing { Id = "m300012", Title = "RTX 3070 New", CategoryId = 322, Price = 180 },
+        new Listing { Id = "m300010", Title = "RTX 3070 A", CategoryId = 322, Price = 160 },
+        new Listing { Id = "m300005", Title = "RTX 3070 B", CategoryId = 322, Price = 190 }
+    };
+    List<SoldRecord> detectedSold = soldTracker.ObserveBatch("cat:322", batch2, _ => "rtx 3070|322", _ => false, t0.AddMinutes(18));
+    Check("SoldTracker catches fast-disappearing ad above page bottom and ignores scrolled-off ad",
+        detectedSold.Count == 1 && detectedSold[0].Id == "m300008" && detectedSold[0].Price == 135 && detectedSold[0].MinutesOnline == 18 &&
+        soldTracker.GetRecentSoldPrices("rtx 3070|322", 322).Contains(135));
+
+    EventLog.Write("feedback", new { vote = "good", search = "rtx 3070", title = "MSI RTX 3070 Ventus", price = 140.0 });
+    EventLog.Write("feedback", new { vote = "bad", search = "rtx 3070", title = "RTX 3070 lege doos", price = 20.0 });
+    EventLog.InvalidateFeedbackCache();
+    var fewShot = EventLog.GetFeedbackExamples("rtx 3070|322", 3, 3);
+    Check("EventLog.GetFeedbackExamples returns recent 👍/👎 examples for few-shot AI",
+        fewShot.Any(x => x.Good && x.Title.Contains("Ventus")) && fewShot.Any(x => !x.Good && x.Title.Contains("doos")));
+
+    Console.WriteLine("\n=== 12. Cars (Attributes, Filters, Summary, RDW Kenteken Lookup) ===");
+    string carJson = """
+    {
+      "itemId": "m299000111",
+      "title": "Volkswagen Golf 1.4 TSI 2014",
+      "description": "Nette auto, altijd onderhouden, kenteken 12-ABC-3.",
+      "categoryId": 91,
+      "priceInfo": { "priceCents": 495000, "priceType": "FIXED" },
+      "location": { "distanceMeters": 8000, "cityName": "Utrecht" },
+      "sellerInformation": { "sellerName": "Piet" },
+      "vipUrl": "/v/auto-s/m299000111",
+      "attributes": [
+        { "key": "constructionYear", "value": "2014" },
+        { "key": "mileage", "value": "145000" },
+        { "key": "fuel", "value": "Benzine" },
+        { "key": "transmission", "value": "Handgeschakeld" }
+      ]
+    }
+    """;
+    using (JsonDocument cDoc = JsonDocument.Parse(carJson))
+    {
+        Listing carAd = Listing.FromJson(cDoc.RootElement);
+        SearchRule strictCar = new SearchRule { Query = "volkswagen golf", Category = "91", MaxMileage = 160000, MinYear = 2013, Fuel = "benzine", Gearbox = "handgeschakeld" };
+        SearchRule dieselCar = new SearchRule { Query = "volkswagen golf", Category = "91", Fuel = "diesel" };
+        SearchRule lowKmCar = new SearchRule { Query = "volkswagen golf", Category = "91", MaxMileage = 100000 };
+        Check("Listing.FromJson saves raw Attributes, parses car fields, formats summary & enforces car filters",
+            carAd.Attributes.Count == 4 &&
+            carAd.CarYear == 2014 && carAd.CarMileageKm == 145000 &&
+            carAd.FormatCarSummaryLine() == "🚗 2014 · 145.000 km · Benzine · Handgeschakeld" &&
+            Filters.CheckCarFilters(carAd, strictCar) == "" &&
+            Filters.CheckCarFilters(carAd, dieselCar).Contains("Fuel") &&
+            Filters.CheckCarFilters(carAd, lowKmCar).Contains("Mileage"));
+    }
+
+    Check("RdwLookup validates Dutch sidecodes, formats plates, and avoids false positives on RTX3070",
+        RdwLookup.IsValidDutchPlate("K-123-BB") &&
+        RdwLookup.FormatPlate("12abc3") == "12-ABC-3" &&
+        !RdwLookup.IsValidDutchPlate("RTX3070") &&
+        RdwLookup.ExtractPlateFromText("GeForce RTX3070 gaming") == "" &&
+        RdwLookup.ExtractPlateFromText("VW Golf kenteken H-456-KD goed onderhouden") == "H-456-KD");
+
+    string rdwVehicleSample = """[{"kenteken":"H456KD","merk":"VOLKSWAGEN","handelsbenaming":"GOLF","datum_eerste_toelating":"20140512","vervaldatum_apk":"20270512","wam_verzekerd":"Ja","tellerstandoordeel":"Logisch"}]""";
+    string rdwFuelSample = """[{"brandstof_omschrijving":"Benzine"}]""";
+    RdwVehicleInfo? rdwMatch = RdwLookup.ParseRdwJson("H-456-KD", rdwVehicleSample, rdwFuelSample, "Volkswagen Golf 1.4 TSI");
+    RdwVehicleInfo? rdwMismatch = RdwLookup.ParseRdwJson("H-456-KD", rdwVehicleSample, rdwFuelSample, "BMW 320i Touring 2016");
+    Check("RdwLookup parses RDW vehicle+fuel JSON and warns when plate doesn't match ad title",
+        rdwMatch != null && rdwMatch.Brand == "VOLKSWAGEN" && rdwMatch.Fuel == "Benzine" && rdwMatch.Insured == "Ja" && rdwMatch.TitleMismatchWarning == "" &&
+        rdwMismatch != null && rdwMismatch.TitleMismatchWarning.Contains("VOLKSWAGEN"));
+
+    Console.WriteLine("\n=== 13. eBay.de Source & 14. Speed Stats & 15. Vinted NL/BE ===");
+    string ebaySecrets = Path.Combine(simDir, "ebay_secrets.txt");
+    File.WriteAllLines(ebaySecrets, new[] { "tok", "chat", "3511AB", "25", "EBAY_CLIENT_ID=client-abc", "EBAY_CLIENT_SECRET=secret-xyz" });
+    var (eId, eSec) = EbaySource.LoadCredentials(ebaySecrets);
+    Check("EbaySource.LoadCredentials reads EBAY_CLIENT_ID/SECRET from secrets.txt", eId == "client-abc" && eSec == "secret-xyz");
+
+    string ebayJson = """
+    {
+      "itemSummaries": [
+        {
+          "itemId": "v1|123456789|0",
+          "title": "Lenovo M720q Mainboard Motherboard",
+          "price": { "value": "39.50", "currency": "EUR" },
+          "shippingOptions": [ { "shippingCost": { "value": "12.50", "currency": "EUR" } } ],
+          "condition": "Used",
+          "itemWebUrl": "https://www.ebay.de/itm/123456789",
+          "itemCreationDate": "2026-12-02T20:00:00Z",
+          "seller": { "username": "de_parts_shop", "feedbackPercentage": "99.4", "feedbackScore": 450 },
+          "itemLocation": { "city": "Berlin", "country": "DE" },
+          "image": { "imageUrl": "https://i.ebayimg.com/1.jpg" }
+        }
+      ]
+    }
+    """;
+    List<Listing> ebayAds = EbaySource.ParseBrowseJson(ebayJson);
+    Check("EbaySource.ParseBrowseJson includes shipping cost in ad.Price and sets eBay.de metadata",
+        ebayAds.Count == 1 && ebayAds[0].Source == "eBay.de" && Math.Abs(ebayAds[0].Price - 52.0) < 0.01 &&
+        Math.Abs(ebayAds[0].EstimatedShipping - 12.50) < 0.01 && ebayAds[0].PriceText.Contains("verz."));
+
+    SearchStats speedStats = new SearchStats(tuDir);
+    speedStats.RecordAlertSpeed("Marktplaats", 1.5);
+    speedStats.RecordAlertSpeed("Marktplaats", 3.0);
+    speedStats.RecordAlertSpeed("Marktplaats", 10.0);
+    speedStats.RecordAlertSpeed("Vinted", 6.5);
+    var speedMedians = speedStats.GetSourceSpeedMedians();
+    Check("SearchStats tracks median alert speed per source",
+        speedMedians.Count == 2 && Math.Abs(speedMedians["Marktplaats"].MedianMin - 3.0) < 0.01 && speedMedians["Vinted"].Samples == 1);
+
+    Check("VintedSource detects NL/BE vs non-NL/BE countries from HTML",
+        VintedSource.ParseItemCountryFromHtml("""{"country_iso_code":"NL"}""") == "NL" &&
+        VintedSource.IsNlOrBe("NL") && VintedSource.IsNlOrBe("BE") &&
+        VintedSource.ParseItemCountryFromHtml("""{"country_title":"Frankrijk"}""") == "FR" &&
+        !VintedSource.IsNlOrBe("FR"));
+
+    Console.WriteLine("\n=== 14. Bonus Upgrades (APK/NAP, Tiered Auto-Pricing, Vinted Lang Pre-filter, Liquidity, Web Tune-Up) ===");
+    SearchRule apkNapRule = new SearchRule { Query = "vw golf", Category = "91", RequireApk = true, RequireNap = true };
+    Listing okCar = new Listing { RdwInfo = new RdwVehicleInfo { ApkExpired = false, OdometerJudgment = "Logisch" } };
+    Listing expiredApkCar = new Listing { RdwInfo = new RdwVehicleInfo { ApkExpired = true, ApkExpiry = "01-01-2024", OdometerJudgment = "Logisch" } };
+    Listing badNapCar = new Listing { RdwInfo = new RdwVehicleInfo { ApkExpired = false, OdometerJudgment = "Onlogisch" } };
+    Check("Filters.CheckRdwFilters enforces apk and nap auto-skip flags cleanly",
+        Filters.CheckRdwFilters(okCar, apkNapRule) == "" &&
+        Filters.CheckRdwFilters(expiredApkCar, apkNapRule).Contains("APK expired") &&
+        Filters.CheckRdwFilters(badNapCar, apkNapRule).Contains("Onlogisch"));
+
+    Check("WeeklyTuneUp.GetAutoPriceRatio scales across price bands and car category",
+        Math.Abs(WeeklyTuneUp.GetAutoPriceRatio(new SearchRule { Category = "322" }, 80) - 0.55) < 0.001 &&
+        Math.Abs(WeeklyTuneUp.GetAutoPriceRatio(new SearchRule { Category = "322" }, 300) - 0.65) < 0.001 &&
+        Math.Abs(WeeklyTuneUp.GetAutoPriceRatio(new SearchRule { Category = "322" }, 750) - 0.75) < 0.001 &&
+        Math.Abs(WeeklyTuneUp.GetAutoPriceRatio(new SearchRule { Category = "322", Defect = true }, 80) - 0.35) < 0.001 &&
+        Math.Abs(WeeklyTuneUp.GetAutoPriceRatio(new SearchRule { Category = "322", Defect = true }, 750) - 0.45) < 0.001 &&
+        Math.Abs(WeeklyTuneUp.GetAutoPriceRatio(new SearchRule { Category = "91" }, 4500) - 0.80) < 0.001);
+
+    Check("VintedSource.DetectNonNlBeLanguage catches FR/ES/IT/PL listings without false-positiving Dutch",
+        VintedSource.DetectNonNlBeLanguage("Vendo Nintendo Switch en perfecto estado") == "ES" &&
+        VintedSource.DetectNonNlBeLanguage("PS5 comme neuf avec chargeur") == "FR" &&
+        VintedSource.DetectNonNlBeLanguage("GPU ottime condizioni") == "IT" &&
+        VintedSource.DetectNonNlBeLanguage("Nintendo Switch heel nette staat met oplader") == "");
+
+    // Seed 3 fast sales (15m, 22m, 30m) for "rtx 3070|322" -> Fast mover; 0 fast sales + 15 history -> Slow mover
+    SoldTracker liqTracker = new SoldTracker(Path.Combine(simDir, "liq_test"));
+    DateTime lt = DateTime.Now;
+    liqTracker.ObserveBatch("cat:322", new List<Listing>
+    {
+        new Listing { Id = "m900010", Title = "GPU 1", CategoryId = 322, Price = 150 },
+        new Listing { Id = "m900009", Title = "GPU 2", CategoryId = 322, Price = 155 },
+        new Listing { Id = "m900008", Title = "GPU 3", CategoryId = 322, Price = 160 },
+        new Listing { Id = "m900001", Title = "Anchor", CategoryId = 322, Price = 200 }
+    }, _ => "rtx 3070|322", _ => false, lt);
+    liqTracker.ObserveBatch("cat:322", new List<Listing>
+    {
+        new Listing { Id = "m900012", Title = "New1", CategoryId = 322, Price = 180 },
+        new Listing { Id = "m900011", Title = "New2", CategoryId = 322, Price = 185 },
+        new Listing { Id = "m900001", Title = "Anchor", CategoryId = 322, Price = 200 }
+    }, _ => "rtx 3070|322", _ => false, lt.AddMinutes(22));
+    string fastNote = liqTracker.GetLiquidityNote("rtx 3070|322", 322, 15, 30);
+    string slowNote = liqTracker.GetLiquidityNote("old monitor|322", 322, 15, 30);
+    Check("SoldTracker.GetLiquidityNote labels Fast mover and Slow mover accurately",
+        fastNote.Contains("Fast mover") && fastNote.Contains("22m") &&
+        slowNote.Contains("Slow mover"));
+
+    // WebDashboard Tune-Up API endpoints: run, apply/dismiss, auto-price override reset
+    owner.AutoPrices.SetOverride("web test|322", 95, 80, 145, 18);
+    string stateWithTu = await webClient.GetStringAsync("/api/state");
+    var tuRunResp = await webClient.PostAsync("/api/tuneup/run", new StringContent("""{"includeAi":false}""", Encoding.UTF8, "application/json"));
+    var tuClearResp = await webClient.DeleteAsync("/api/tuneup/autoprices/" + Uri.EscapeDataString("web test|322"));
+    Check("WebDashboard serves tuneUp state, runs /api/tuneup/run, and resets auto-price override",
+        stateWithTu.Contains("\"tuneUp\"") && stateWithTu.Contains("web test|322") &&
+        tuRunResp.IsSuccessStatusCode && tuClearResp.IsSuccessStatusCode &&
+        owner.AutoPrices.GetOverride("web test|322") == null);
 
     Console.WriteLine($"\n=== RESULT: {passed} passed, {failed} failed ===");
     Environment.Exit(failed == 0 ? 0 : 1);

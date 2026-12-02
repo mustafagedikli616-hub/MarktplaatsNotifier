@@ -46,6 +46,7 @@ public class Telegram
             "2dehands.be" => "🔗 Bekijk op 2dehands.be",
             "coolblue tweedekans" => "🔗 Bekijk op Coolblue",
             "vinted" => "🔗 Bekijk op Vinted",
+            "ebay.de" => "🔗 Bekijk op eBay.de",
             _ => "🔗 Bekijk op Marktplaats"
         };
 
@@ -60,7 +61,8 @@ public class Telegram
 
         object[] feedbackRow = new[]
         {
-            CallbackButton(dutch ? "👍 Goede deal" : "👍 Good", $"fb:good:{itemId}"),
+            CallbackButton(dutch ? "💬 Bericht" : "💬 Copy msg", $"msg:{itemId}"),
+            CallbackButton(dutch ? "👍 Goed" : "👍 Good", $"fb:good:{itemId}"),
             CallbackButton(dutch ? "👎 Rommel" : "👎 Junk", $"fb:bad:{itemId}")
         };
 
@@ -259,7 +261,8 @@ public class Telegram
             "tweakers" => "🔧 <b>Tweakers V&amp;A</b>\n",
             "2dehands.be" => "🇧🇪 <b>2dehands.be</b>\n",
             "coolblue tweedekans" => "🔵 <b>Coolblue Tweedekans</b>\n",
-            "vinted" => "🛍️ <b>Vinted</b>\n",
+            "vinted" => "🛍️ <b>Vinted</b>" + (ad.CountryCode != "" ? $" ({Encode(ad.CountryCode)})" : "") + "\n",
+            "ebay.de" => "🇩🇪 <b>eBay.de</b>\n",
             _ => ""
         };
         if (sourceHeader != "")
@@ -269,7 +272,19 @@ public class Telegram
 
         sb.Append($"<b>{Encode(ad.Title)}</b>\n");
 
-        if (ad.Price > 0 && ad.TypicalPrice > 0 && !ad.LikelyBusiness && ad.SellerType != "TRADER")
+        if (ad.OverBudget && ad.UserBudget > 0)
+        {
+            sb.Append($"💸 <b>Over budget</b> (budget: {Listing.FormatEuro(ad.UserBudget)})\n");
+        }
+
+        if (Filters.IsRiskyNewAccount(ad))
+        {
+            sb.Append(dutch
+                ? "🚨 <b>NIEUW ONGEVERIFIEERD ACCOUNT</b> (0 jr · 0 reviews) — let op!\n"
+                : "🚨 <b>NEW UNVERIFIED ACCOUNT</b> (0 yr · 0 reviews) — verify seller!\n");
+        }
+
+        if (ad.Price > 0 && ad.TypicalPrice > 0 && !ad.LikelyBusiness && ad.SellerType != "TRADER" && !Filters.IsRiskyNewAccount(ad) && !ad.CrossSellerRepost)
         {
             int pctUnder = (int)Math.Round((ad.TypicalPrice - ad.Price) / ad.TypicalPrice * 100);
             if (pctUnder >= 30)
@@ -290,6 +305,30 @@ public class Telegram
         }
         sb.Append('\n');
 
+        string carLine = ad.FormatCarSummaryLine();
+        if (carLine != "")
+        {
+            sb.Append($"{Encode(carLine)}\n");
+        }
+
+        if (ad.RdwInfo != null)
+        {
+            RdwVehicleInfo rdw = ad.RdwInfo;
+            List<string> rdwParts = new List<string>();
+            if (rdw.Brand != "" || rdw.Model != "") rdwParts.Add($"{rdw.Brand} {rdw.Model}".Trim());
+            if (rdw.FirstRegistration != "") rdwParts.Add($"1st reg {rdw.FirstRegistration}");
+            if (rdw.ApkExpiry != "") rdwParts.Add(rdw.ApkExpired ? $"⚠️ APK EXPIRED ({rdw.ApkExpiry})" : $"APK {rdw.ApkExpiry}");
+            if (rdw.Insured != "") rdwParts.Add(rdw.Insured.Equals("Nee", StringComparison.OrdinalIgnoreCase) ? "⚠️ NOT INSURED" : $"Insured: {rdw.Insured}");
+            if (rdw.OdometerJudgment != "") rdwParts.Add(rdw.OdometerJudgment.Contains("Onlogisch", StringComparison.OrdinalIgnoreCase) ? $"⚠️ KM: {rdw.OdometerJudgment}" : $"KM: {rdw.OdometerJudgment}");
+            if (rdw.WaitingForInspection) rdwParts.Add("⚠️ WOK");
+            if (rdw.Exported) rdwParts.Add("⚠️ Exported");
+            sb.Append($"🪪 <b>RDW [{Encode(rdw.Plate)}]:</b> {Encode(string.Join(" · ", rdwParts))}\n");
+            if (rdw.TitleMismatchWarning != "")
+            {
+                sb.Append($"🚨 <b>PLATE MISMATCH:</b> {Encode(rdw.TitleMismatchWarning)}\n");
+            }
+        }
+
         if (ad.Price == 0 && ad.MentionedPrice > 0)
         {
             sb.Append($"💬 Mentions {Listing.FormatEuro(ad.MentionedPrice)} in description\n");
@@ -307,9 +346,21 @@ public class Telegram
             sb.Append($"📊 Typical {Listing.FormatEuro(ad.TypicalPrice)} ({ad.TypicalCount} similar listings) · {compared}\n");
         }
 
+        if (ad.EstimatedProfit.HasValue)
+        {
+            string shipNote = ad.EstimatedShipping > 0 ? $" − {Listing.FormatEuro(ad.EstimatedShipping)} ship" : "";
+            sb.Append($"💵 Est. profit: <b>{FlipTracker.FormatSignedEuro(ad.EstimatedProfit.Value)}</b> (85% typical{shipNote})\n");
+        }
+
+        if (ad.LiquidityNote != "")
+        {
+            sb.Append($"{Encode(ad.LiquidityNote)}\n");
+        }
+
         if (ad.RepostInfo != "")
         {
-            sb.Append($"🔁 {Encode(ad.RepostInfo)}\n");
+            string icon = ad.CrossSellerRepost ? "⚠️ <b>REPOST:</b> " : "🔁 ";
+            sb.Append($"{icon}{Encode(ad.RepostInfo)}\n");
         }
         if (ad.FaultReason != "")
         {

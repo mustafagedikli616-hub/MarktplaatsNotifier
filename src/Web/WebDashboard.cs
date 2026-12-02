@@ -220,9 +220,17 @@ public class WebDashboard : IDisposable
                 bool defect = GetBool(root, "defect", false);
                 bool vinted = GetBool(root, "vinted", false);
                 bool tweedehands = GetBool(root, "tweedehands", false);
+                bool ebay = GetBool(root, "ebay", false);
+                bool locked = GetBool(root, "locked", false);
                 bool bieden = GetBool(root, "bieden", false);
                 int minPrice = GetInt(root, "minPrice", 0);
                 int maxKm = GetInt(root, "maxKm", 0);
+                int maxMileage = GetInt(root, "maxMileage", 0);
+                int minYear = GetInt(root, "minYear", 0);
+                string fuel = GetStr(root, "fuel");
+                string gearbox = GetStr(root, "gearbox");
+                bool requireApk = GetBool(root, "requireApk", false);
+                bool requireNap = GetBool(root, "requireNap", false);
                 string intent = GetStr(root, "intent");
                 string[] skipWords = GetStringArray(root, "skipWords");
 
@@ -266,9 +274,17 @@ public class WebDashboard : IDisposable
                     Defect = defect,
                     Vinted = vinted,
                     Tweedehands = tweedehands,
+                    Ebay = ebay,
+                    Locked = locked,
                     Bieden = bieden,
                     MinPrice = Math.Max(0, minPrice),
                     MaxKm = Math.Max(0, maxKm),
+                    MaxMileage = Math.Max(0, maxMileage),
+                    MinYear = Math.Max(0, minYear),
+                    Fuel = fuel.Trim().ToLowerInvariant(),
+                    Gearbox = gearbox.Trim().ToLowerInvariant(),
+                    RequireApk = requireApk,
+                    RequireNap = requireNap,
                     Intent = intent.Trim()
                 };
 
@@ -338,9 +354,17 @@ public class WebDashboard : IDisposable
                             Defect = GetBool(root, "defect", existing.Defect),
                             Vinted = GetBool(root, "vinted", existing.Vinted),
                             Tweedehands = GetBool(root, "tweedehands", existing.Tweedehands),
+                            Ebay = GetBool(root, "ebay", existing.Ebay),
+                            Locked = GetBool(root, "locked", existing.Locked),
                             Bieden = GetBool(root, "bieden", existing.Bieden),
                             MinPrice = Math.Max(0, GetInt(root, "minPrice", existing.MinPrice)),
                             MaxKm = Math.Max(0, GetInt(root, "maxKm", existing.MaxKm)),
+                            MaxMileage = Math.Max(0, GetInt(root, "maxMileage", existing.MaxMileage)),
+                            MinYear = Math.Max(0, GetInt(root, "minYear", existing.MinYear)),
+                            Fuel = GetStr(root, "fuel", existing.Fuel).Trim().ToLowerInvariant(),
+                            Gearbox = GetStr(root, "gearbox", existing.Gearbox).Trim().ToLowerInvariant(),
+                            RequireApk = GetBool(root, "requireApk", existing.RequireApk),
+                            RequireNap = GetBool(root, "requireNap", existing.RequireNap),
                             Intent = GetStr(root, "intent", existing.Intent).Trim(),
                             SkipWords = root.TryGetProperty("skipWords", out _)
                                 ? GetStringArray(root, "skipWords")
@@ -354,7 +378,7 @@ public class WebDashboard : IDisposable
 
                     if (method == "DELETE")
                     {
-                        owner.SearchList.Remove(existing.Query, out string removedKey);
+                        owner.SearchList.Remove(existing.Key, out string removedKey);
                         if (removedKey != "")
                         {
                             owner.RemoveWatermark(removedKey);
@@ -440,6 +464,7 @@ public class WebDashboard : IDisposable
                 }
                 double buyPrice = Math.Max(0, GetDouble(body.RootElement, "buyPrice", 0));
                 FlipItem created = owner.FlipTracker.AddPurchase(name, buyPrice);
+                owner.AdjustBudget(-buyPrice);
                 await WriteJsonAsync(res, new { ok = true, id = created.Id });
                 return;
             }
@@ -453,7 +478,10 @@ public class WebDashboard : IDisposable
                     {
                         using JsonDocument body = await ReadJsonAsync(req);
                         double cost = Math.Max(0, GetDouble(body.RootElement, "cost", 0));
-                        owner.FlipTracker.AddParts($"#{flipId}", cost);
+                        if (owner.FlipTracker.AddParts($"#{flipId}", cost) != null)
+                        {
+                            owner.AdjustBudget(-cost);
+                        }
                         await WriteJsonAsync(res, new { ok = true });
                         return;
                     }
@@ -462,7 +490,10 @@ public class WebDashboard : IDisposable
                     {
                         using JsonDocument body = await ReadJsonAsync(req);
                         double sellPrice = Math.Max(0, GetDouble(body.RootElement, "sellPrice", 0));
-                        owner.FlipTracker.MarkSold($"#{flipId}", sellPrice);
+                        if (owner.FlipTracker.MarkSold($"#{flipId}", sellPrice) != null)
+                        {
+                            owner.AdjustBudget(sellPrice);
+                        }
                         await WriteJsonAsync(res, new { ok = true });
                         return;
                     }
@@ -512,6 +543,12 @@ public class WebDashboard : IDisposable
                     owner.Settings.EnableTweedehands = GetBool(sEl, "enableTweedehands", owner.Settings.EnableTweedehands);
                     owner.Settings.EnableCoolblue = GetBool(sEl, "enableCoolblue", owner.Settings.EnableCoolblue);
                     owner.Settings.EnableVinted = GetBool(sEl, "enableVinted", owner.Settings.EnableVinted);
+                    owner.Settings.VintedNlBeOnly = GetBool(sEl, "vintedNlBeOnly", owner.Settings.VintedNlBeOnly);
+                    owner.Settings.EnableEbay = GetBool(sEl, "enableEbay", owner.Settings.EnableEbay);
+                    owner.Settings.WeeklyTuneUpEnabled = GetBool(sEl, "weeklyTuneUpEnabled", owner.Settings.WeeklyTuneUpEnabled);
+                    owner.Settings.AutoApplyPrices = GetBool(sEl, "autoApplyPrices", owner.Settings.AutoApplyPrices);
+                    owner.Settings.WeeklyAiAliases = GetBool(sEl, "weeklyAiAliases", owner.Settings.WeeklyAiAliases);
+                    owner.Settings.BudgetEuros = Math.Max(0, GetDouble(sEl, "budgetEuros", owner.Settings.BudgetEuros));
                     owner.Settings.AiEnabled = GetBool(sEl, "aiEnabled", owner.Settings.AiEnabled);
                     owner.Settings.AiProvider = GetStr(sEl, "aiProvider", owner.Settings.AiProvider);
                     owner.Settings.AiModel = GetStr(sEl, "aiModel", owner.Settings.AiModel);
@@ -565,6 +602,54 @@ public class WebDashboard : IDisposable
                 string seller = Uri.UnescapeDataString(path.Substring("/api/blocklist/sellers/".Length));
                 owner.Blocklist.RemoveSeller(seller);
                 await WriteJsonAsync(res, new { ok = true });
+                return;
+            }
+
+            if (method == "POST" && path == "/api/tuneup/run")
+            {
+                using JsonDocument body = await ReadJsonAsync(req);
+                bool includeAi = GetBool(body.RootElement, "includeAi", false);
+                var (html, _) = await owner.TuneUp.BuildSundayTuneUpAsync(owner, markWeekSent: false, includeAiAliases: includeAi);
+                BroadcastUpdate();
+                await WriteJsonAsync(res, new
+                {
+                    ok = true,
+                    html = html.Replace("\n", "<br>"),
+                    pendingCount = owner.TuneUp.GetPendingSuggestions().Count
+                });
+                return;
+            }
+
+            if (path.StartsWith("/api/tuneup/suggestions/"))
+            {
+                string[] segs = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
+                if (segs.Length == 5 && int.TryParse(segs[3], out int sugId) && method == "POST")
+                {
+                    if (segs[4] == "apply")
+                    {
+                        string msg = owner.TuneUp.ApplySuggestion(owner, sugId, out bool ok);
+                        if (!ok) res.StatusCode = 400;
+                        BroadcastUpdate();
+                        await WriteJsonAsync(res, new { ok, message = msg });
+                        return;
+                    }
+
+                    if (segs[4] == "dismiss")
+                    {
+                        string msg = owner.TuneUp.DismissSuggestion(sugId);
+                        BroadcastUpdate();
+                        await WriteJsonAsync(res, new { ok = true, message = msg });
+                        return;
+                    }
+                }
+            }
+
+            if (method == "DELETE" && path.StartsWith("/api/tuneup/autoprices/"))
+            {
+                string ruleKey = Uri.UnescapeDataString(path.Substring("/api/tuneup/autoprices/".Length));
+                bool removed = owner.AutoPrices.RemoveOverride(ruleKey);
+                BroadcastUpdate();
+                await WriteJsonAsync(res, new { ok = removed });
                 return;
             }
 
@@ -675,12 +760,14 @@ public class WebDashboard : IDisposable
 
         var searches = owner.SearchList.GetRulesSnapshot().Select(r =>
         {
-            SearchStatEntry? st = owner.Stats.GetFor(r.Query);
+            SearchStatEntry? st = owner.Stats.GetFor(r.Key);
             return new
             {
                 r.Id,
+                r.Key,
                 r.Query,
                 r.MaxPrice,
+                effectiveMaxPrice = owner.AutoPrices.GetEffectiveMaxPrice(r),
                 r.Category,
                 r.SubCategory,
                 r.SkipWords,
@@ -688,9 +775,17 @@ public class WebDashboard : IDisposable
                 r.Defect,
                 r.Vinted,
                 r.Tweedehands,
+                r.Ebay,
+                r.Locked,
                 r.Bieden,
                 r.MinPrice,
                 r.MaxKm,
+                r.MaxMileage,
+                r.MinYear,
+                r.Fuel,
+                r.Gearbox,
+                r.RequireApk,
+                r.RequireNap,
                 r.Intent,
                 sent = st?.Sent ?? 0,
                 skipped = st?.FilteredOut ?? 0
@@ -771,6 +866,33 @@ public class WebDashboard : IDisposable
             stale,
             flips,
             settings = owner.Settings,
+            tuneUp = new
+            {
+                suggestions = owner.TuneUp.GetPendingSuggestions().Select(s => new
+                {
+                    s.Id,
+                    s.Kind,
+                    s.RuleKey,
+                    s.Query,
+                    s.TargetWord,
+                    s.AliasValue,
+                    s.OldPrice,
+                    s.NewPrice,
+                    s.MedianPrice,
+                    s.SampleCount
+                }).ToList(),
+                autoPrices = owner.AutoPrices.Snapshot()
+                    .OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+                    .Select(kv => new
+                    {
+                        ruleKey = kv.Key,
+                        kv.Value.EffectiveMaxPrice,
+                        kv.Value.BaseMaxPrice,
+                        kv.Value.MedianPrice,
+                        kv.Value.SampleCount,
+                        updatedAt = kv.Value.UpdatedAt.ToString("yyyy-MM-dd")
+                    }).ToList()
+            },
             blocklist = new
             {
                 globalSkipWords = owner.Blocklist.GlobalSkipWords,

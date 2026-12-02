@@ -168,6 +168,27 @@ public partial class CommandHandler
             await session.Telegram.AnswerCallbackQuery(callbackId, session.Settings.EnableVinted ? "Vinted ON" : "Vinted OFF");
             await SendSettingsMenu(messageId);
         }
+        else if (settingAction == "vinted_nlbe")
+        {
+            session.Settings.VintedNlBeOnly = !session.Settings.VintedNlBeOnly;
+            session.Settings.Save();
+            await session.Telegram.AnswerCallbackQuery(callbackId, session.Settings.VintedNlBeOnly ? "Vinted NL/BE only ON" : "Vinted all EU");
+            await SendSettingsMenu(messageId);
+        }
+        else if (settingAction == "ebay")
+        {
+            session.Settings.EnableEbay = !session.Settings.EnableEbay;
+            session.Settings.Save();
+            await session.Telegram.AnswerCallbackQuery(callbackId, session.Settings.EnableEbay ? "eBay.de ON" : "eBay.de OFF");
+            await SendSettingsMenu(messageId);
+        }
+        else if (settingAction == "autoprice")
+        {
+            session.Settings.AutoApplyPrices = !session.Settings.AutoApplyPrices;
+            session.Settings.Save();
+            await session.Telegram.AnswerCallbackQuery(callbackId, session.Settings.AutoApplyPrices ? "Auto-apply prices ON" : "Suggest-only prices");
+            await SendSettingsMenu(messageId);
+        }
         else
         {
             await session.Telegram.AnswerCallbackQuery(callbackId);
@@ -220,7 +241,8 @@ public partial class CommandHandler
             $"💬 {L("Skip high price in description", "Hoge prijs in tekst overslaan")}: <b>{descPriceText}</b>\n" +
             $"⚡ {L("Fast 35s category feed", "Snelle 35s categorie-check")}: <b>{(s.FastCategoryMode ? "ON" : "OFF")}</b>\n" +
             $"🔧 Tweakers V&amp;A: <b>{(s.EnableTweakers ? "ON" : "OFF")}</b> · 🇧🇪 2dehands: <b>{(s.EnableTweedehands ? "ON" : "OFF")}</b>\n" +
-            $"🔵 Coolblue: <b>{(s.EnableCoolblue ? "ON" : "OFF")}</b> · 🛍️ Vinted: <b>{(s.EnableVinted ? "ON" : "OFF")}</b>\n" +
+            $"🔵 Coolblue: <b>{(s.EnableCoolblue ? "ON" : "OFF")}</b> · 🛍️ Vinted: <b>{(s.EnableVinted ? "ON" : "OFF")}</b> {(s.VintedNlBeOnly ? "(NL/BE)" : "(EU)")}\n" +
+            $"🇩🇪 eBay.de: <b>{(s.EnableEbay ? "ON" : "OFF")}</b> · 💶 Auto-prices: <b>{(s.AutoApplyPrices ? "AUTO" : "Suggest")}</b>\n" +
             $"☀️ {L("Morning digest", "Ochtendoverzicht")}: <b>{digestText}</b>";
 
         string markup = Telegram.InlineKeyboard(new[]
@@ -251,9 +273,18 @@ public partial class CommandHandler
             new[]
             {
                 Telegram.CallbackButton(s.EnableVinted ? "🛍️ Vinted: ON" : "🛍️ Vinted: OFF", "set:vinted"),
-                Telegram.CallbackButton(s.MorningDigestEnabled ? "☀️ Digest: ON" : "☀️ Digest: OFF", "set:digest")
+                Telegram.CallbackButton(s.VintedNlBeOnly ? "🇳🇱 Vinted: NL/BE" : "🇪🇺 Vinted: All EU", "set:vinted_nlbe")
             },
-            new[] { Telegram.CallbackButton("🏠 Menu", "menu:home") }
+            new[]
+            {
+                Telegram.CallbackButton(s.EnableEbay ? "🇩🇪 eBay.de: ON" : "🇩🇪 eBay.de: OFF", "set:ebay"),
+                Telegram.CallbackButton(s.AutoApplyPrices ? "💶 Prices: AUTO" : "💶 Prices: Suggest", "set:autoprice")
+            },
+            new[]
+            {
+                Telegram.CallbackButton(s.MorningDigestEnabled ? "☀️ Digest: ON" : "☀️ Digest: OFF", "set:digest"),
+                Telegram.CallbackButton("🏠 Menu", "menu:home")
+            }
         });
 
         if (editMessageId.HasValue)

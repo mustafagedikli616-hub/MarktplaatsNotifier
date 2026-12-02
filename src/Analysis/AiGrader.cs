@@ -12,15 +12,17 @@ public class AiGradeResult
     public string Reason { get; set; } = "";
     public string Resale { get; set; } = "";
     public string MaxBid { get; set; } = "";
+    public string Plate { get; set; } = "";
+    public string Opener { get; set; } = "";
 }
 
 public class AiGrader
 {
     public static readonly (string Id, string Name, string DefaultModel, string Note)[] Providers =
     {
-        ("gemini", "✨ Gemini (Recommended)", "gemini-2.5-flash", "Free tier + generous limits · aistudio.google.com/apikey"),
+        ("gemini", "✨ Gemini (Recommended)", "gemini-3.5-flash-lite", "Free tier + generous limits · aistudio.google.com/apikey"),
         ("groq", "⚡ Groq", "meta-llama/llama-4-scout-17b-16e-instruct", "Fast free tier · console.groq.com"),
-        ("openrouter", "🌐 OpenRouter (100+ models)", "google/gemini-2.5-flash", "Gemini, Claude, GPT, Llama, Qwen · openrouter.ai/keys"),
+        ("openrouter", "🌐 OpenRouter (100+ models)", "google/gemini-3.5-flash-lite", "Gemini, Claude, GPT, Llama, Qwen · openrouter.ai/keys"),
         ("claude", "🧠 Claude", "claude-haiku-4-5", "Anthropic API · console.anthropic.com"),
         ("openai", "🤖 OpenAI", "gpt-4o-mini", "GPT-4o / GPT-4.1 · platform.openai.com"),
         ("ollama", "🏠 Ollama (Local / Mini PC)", "llama3.2-vision", "100% free & offline · no API key needed")
@@ -68,7 +70,7 @@ public class AiGrader
             }
         }
 
-        return "gemini-2.5-flash";
+        return "gemini-3.5-flash-lite";
     }
 
     public string GetApiKey(string provider)
@@ -121,14 +123,18 @@ public class AiGrader
         return GetApiKey(settings.AiProvider) != "";
     }
 
-    public async Task<AiGradeResult?> GradeAsync(Listing ad, SearchRule rule, BotSettings settings)
+    public async Task<AiGradeResult?> GradeAsync(
+        Listing ad,
+        SearchRule rule,
+        BotSettings settings,
+        IReadOnlyList<(bool Good, string Title, double Price)>? feedbackExamples = null)
     {
         if (!IsReady(settings))
         {
             return null;
         }
 
-        string cacheKey = $"{ad.Id}|{rule.Query.ToLowerInvariant()}|{rule.Intent.ToLowerInvariant()}";
+        string cacheKey = $"{ad.Id}|{rule.Key.ToLowerInvariant()}|{rule.Intent.ToLowerInvariant()}";
         lock (cacheLock)
         {
             RolloverDayUnlocked();
@@ -152,21 +158,9 @@ public class AiGrader
         try
         {
             List<(string MimeType, string Base64)> images = await DownloadPhotosAsync(ad);
-            string prompt = BuildPrompt(ad, rule);
+            string prompt = BuildPrompt(ad, rule, feedbackExamples);
 
-            string rawResponse = provider switch
-            {
-                "gemini" => await CallGeminiAsync(apiKey, model, prompt, images),
-                "claude" => await CallClaudeAsync(apiKey, model, prompt, images),
-                "ollama" => await CallOllamaAsync(settings.AiBaseUrl, model, prompt, images),
-                "openai" => await CallOpenAiCompatibleAsync(
-                    "https://api.openai.com/v1/chat/completions", apiKey, model, prompt, images),
-                "openrouter" => await CallOpenAiCompatibleAsync(
-                    "https://openrouter.ai/api/v1/chat/completions", apiKey, model, prompt, images),
-                "groq" => await CallOpenAiCompatibleAsync(
-                    "https://api.groq.com/openai/v1/chat/completions", apiKey, model, prompt, images),
-                _ => ""
-            };
+            string rawResponse = await CallProviderAsync(provider, apiKey, model, settings.AiBaseUrl, prompt, images);
 
             AiGradeResult? parsed = ParseGradeJson(rawResponse);
             lock (cacheLock)
@@ -189,6 +183,118 @@ public class AiGrader
             BotLog.Write($"AI grader ({provider}/{model}) failed for '{ad.Title}': {ex.Message}");
             return null;
         }
+    }
+
+    public async Task<Dictionary<string, List<string>>> SuggestDutchAliasesAsync(
+        IReadOnlyList<string> searchQueries,
+        BotSettings settings)
+    {
+        Dictionary<string, List<string>> result = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        if (!IsReady(settings) || searchQueries.Count == 0)
+        {
+            return result;
+        }
+
+        lock (cacheLock)
+        {
+            RolloverDayUnlocked();
+            if (callsToday >= settings.AiDailyLimit)
+            {
+                return result;
+            }
+        }
+
+        string provider = settings.AiProvider.ToLowerInvariant();
+        string model = string.IsNullOrWhiteSpace(settings.AiModel)
+            ? DefaultModelFor(provider)
+            : settings.AiModel.Trim();
+        string apiKey = GetApiKey(provider);
+
+        string listText = string.Join("\n", searchQueries.Take(8).Select(q => "- " + q));
+        string prompt =
+            "You help tune a Dutch Marktplaats search bot.\n" +
+            "For each search query below, suggest 2-4 common Dutch Marktplaats title variants, model codes, or abbreviations sellers write WITHOUT repeating the exact query words (e.g. for 'lenovo tiny' -> ['m720q', 'm920q', 'm710q']; for 'nintendo switch' -> ['oled', 'hac-001']).\n" +
+            "Only suggest specific, unambiguous terms (never generic words like 'nieuw' or 'goed').\n" +
+            $"Queries:\n{listText}\n\n" +
+            "Respond with ONLY valid JSON mapping each exact query string to an array of lowercase variant strings.";
+
+        try
+        {
+            string raw = await CallProviderAsync(provider, apiKey, model, settings.AiBaseUrl, prompt, new List<(string, string)>());
+            lock (cacheLock)
+            {
+                RolloverDayUnlocked();
+                callsToday++;
+            }
+
+            int start = raw.IndexOf('{');
+            int end = raw.LastIndexOf('}');
+            if (start < 0 || end <= start)
+            {
+                return result;
+            }
+
+            using JsonDocument doc = JsonDocument.Parse(raw.Substring(start, end - start + 1));
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return result;
+            }
+
+            foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
+            {
+                if (prop.Value.ValueKind != JsonValueKind.Array)
+                {
+                    continue;
+                }
+
+                List<string> variants = new List<string>();
+                foreach (JsonElement item in prop.Value.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.String)
+                    {
+                        string v = (item.GetString() ?? "").Trim().ToLowerInvariant();
+                        if (v.Length >= 3 && v.Length <= 24)
+                        {
+                            variants.Add(v);
+                        }
+                    }
+                }
+
+                if (variants.Count > 0)
+                {
+                    result[prop.Name] = variants.Distinct().Take(4).ToList();
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            BotLog.Write($"Weekly AI alias suggestion failed: {ex.Message}");
+        }
+
+        return result;
+    }
+
+    private Task<string> CallProviderAsync(
+        string provider,
+        string apiKey,
+        string model,
+        string baseUrl,
+        string prompt,
+        List<(string MimeType, string Base64)> images)
+    {
+        return provider switch
+        {
+            "gemini" => CallGeminiAsync(apiKey, model, prompt, images),
+            "claude" => CallClaudeAsync(apiKey, model, prompt, images),
+            "ollama" => CallOllamaAsync(baseUrl, model, prompt, images),
+            "openai" => CallOpenAiCompatibleAsync(
+                "https://api.openai.com/v1/chat/completions", apiKey, model, prompt, images),
+            "openrouter" => CallOpenAiCompatibleAsync(
+                "https://openrouter.ai/api/v1/chat/completions", apiKey, model, prompt, images),
+            "groq" => CallOpenAiCompatibleAsync(
+                "https://api.groq.com/openai/v1/chat/completions", apiKey, model, prompt, images),
+            _ => Task.FromResult("")
+        };
     }
 
     private async Task<List<(string MimeType, string Base64)>> DownloadPhotosAsync(Listing ad)
@@ -230,29 +336,59 @@ public class AiGrader
         return results;
     }
 
-    private static string BuildPrompt(Listing ad, SearchRule rule)
+    public static string BuildPrompt(
+        Listing ad,
+        SearchRule rule,
+        IReadOnlyList<(bool Good, string Title, double Price)>? feedbackExamples = null)
     {
         string typical = ad.TypicalPrice > 0
             ? $"{Listing.FormatEuro(ad.TypicalPrice)} ({ad.TypicalCount} similar listings)"
             : "unknown";
+        string shipStr = ad.EstimatedShipping > 0
+            ? Listing.FormatEuro(ad.EstimatedShipping)
+            : (ad.CanShip ? "€6.95" : "€0 (pickup)");
+        string profitStr = ad.EstimatedProfit.HasValue
+            ? $" · Grounded est. profit (typical*0.85 - price - ship): {FlipTracker.FormatSignedEuro(ad.EstimatedProfit.Value)}"
+            : "";
         string desc = ad.Description.Length > 1200 ? ad.Description.Substring(0, 1200) : ad.Description;
 
         string intentLine = string.IsNullOrWhiteSpace(rule.Intent)
             ? $"Buyer wants: the actual \"{rule.Query}\" hardware/item itself, NOT accessories, cables, boxes, manuals, games, or unrelated parts.\n"
             : $"Buyer intent: {rule.Intent}\n";
 
+        StringBuilder fbBlock = new StringBuilder();
+        if (feedbackExamples != null && feedbackExamples.Count > 0)
+        {
+            fbBlock.AppendLine("Past buyer feedback on this search (calibrate match & verdict):");
+            foreach (var ex in feedbackExamples)
+            {
+                string tag = ex.Good ? "GOOD (wanted)" : "JUNK (skip)";
+                string p = ex.Price > 0 ? $" ({Listing.FormatEuro(ex.Price)})" : "";
+                fbBlock.AppendLine($"- {tag}: \"{ex.Title}\"{p}");
+            }
+        }
+
+        bool isCar = rule.IsCarRule || ad.CategoryId == 91;
+        string carInstruction = isCar
+            ? "If a Dutch license plate (kenteken) is visible in any photo or text, include it in \"plate\" (e.g. \"AB-123-C\"), otherwise \"\".\n"
+            : "";
+        string plateSchema = isCar ? ",\"plate\":\"Dutch plate like AB-123-C or empty\"" : "";
+
         return
-            "You are grading a Dutch second-hand electronics listing for a repair-and-resell buyer.\n" +
+            "You are grading a Dutch second-hand listing for a repair-and-resell buyer.\n" +
             "First decide if this listing actually matches what the buyer wants (match: true/false). Set match=false for accessories, brackets, cables, empty boxes, games, manuals, or wrong products.\n" +
             "Also inspect the text AND attached photos for damage (cracked LCD panels, vertical lines, ink bleed, water damage, bent pins, missing parts).\n" +
+            "Ground your resale estimate in the observed Dutch typical market price and shipping cost below (do not invent inflated retail prices).\n" +
+            carInstruction +
             $"Search: {rule.Query} (buyer max budget: €{rule.MaxPrice})\n" +
             intentLine +
+            fbBlock +
             $"Title: {ad.Title}\n" +
-            $"Price: {ad.PriceText} (Highest bid: {(ad.HighestBid > 0 ? Listing.FormatEuro(ad.HighestBid) : "none")}, Typical: {typical})\n" +
+            $"Price: {ad.PriceText} (Highest bid: {(ad.HighestBid > 0 ? Listing.FormatEuro(ad.HighestBid) : "none")}, Typical: {typical}, Shipping: {shipStr}{profitStr})\n" +
             $"Condition: {ad.Condition}\n" +
             $"Description:\n{desc}\n\n" +
             "Respond with ONLY valid JSON (no markdown fences) with these exact keys:\n" +
-            "{\"match\":true,\"type\":\"short item type like monitor|gpu|console|pc|accessory|game|part\",\"verdict\":\"BUY|MAYBE|SKIP\",\"reason\":\"max 18 words in English explaining match/damage/value\",\"resale\":\"estimated Dutch working resale like €120-150\",\"max_bid\":\"suggested max buy price like €55\"}";
+            "{\"match\":true,\"type\":\"short item type like monitor|gpu|console|pc|car|accessory|game|part\",\"verdict\":\"BUY|MAYBE|SKIP\",\"reason\":\"max 18 words in English explaining match/damage/value\",\"resale\":\"grounded Dutch resale like €120-150\",\"max_bid\":\"suggested max buy price like €55\",\"opener\":\"1 short natural Dutch message to send seller\"" + plateSchema + "}";
     }
 
     private async Task<string> CallGeminiAsync(
@@ -463,7 +599,9 @@ public class AiGrader
                 Verdict = verdict,
                 Reason = ReadJsonString(root, "reason"),
                 Resale = ReadJsonString(root, "resale"),
-                MaxBid = ReadJsonString(root, "max_bid")
+                MaxBid = ReadJsonString(root, "max_bid"),
+                Plate = ReadJsonString(root, "plate"),
+                Opener = ReadJsonString(root, "opener")
             };
         }
         catch (JsonException)

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace MarktplaatsNotifier;
@@ -138,15 +139,255 @@ public static class Filters
         return hour >= settings.NightStartHour && hour < settings.NightEndHour;
     }
 
-    // SUPER DEAL requires a reliable typical price (8+ similar listings), >= 40% under typical, and price >= €15.
-    public static bool IsSuperDeal(Listing ad)
+    private static readonly HashSet<string> ScamHeavyCategoryIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "820", "356", "322", "31", "445", "91"
+    };
+
+    private static readonly string[] ScamHeavyKeywords =
+    {
+        "iphone", "macbook", "ps5", "playstation 5", "rtx", "switch", "fatbike", "dyson", "airpods", "ipad", "galaxy s2"
+    };
+
+    public static bool IsRiskyNewAccount(Listing ad)
+    {
+        if (ad.Source.Equals("Coolblue Tweedekans", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return ad.SellerYears == 0 && ad.SellerReviewCount <= 0 && !ad.SellerVerified;
+    }
+
+    public static bool IsScamHeavyCategory(Listing ad, SearchRule? rule = null)
+    {
+        if (rule != null && rule.Category != "" && ScamHeavyCategoryIds.Contains(rule.Category))
+        {
+            return true;
+        }
+
+        if (ad.CategoryId > 0 && ScamHeavyCategoryIds.Contains(ad.CategoryId.ToString(CultureInfo.InvariantCulture)))
+        {
+            return true;
+        }
+
+        string text = (ad.Title + " " + (rule?.Query ?? "")).ToLowerInvariant();
+        foreach (string kw in ScamHeavyKeywords)
+        {
+            if (text.Contains(kw, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public static bool IsTooGoodToBeTrue(Listing ad, SearchRule? rule = null)
+    {
+        if (ad.Source.Equals("Coolblue Tweedekans", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (ad.Price <= 0 || ad.TypicalPrice <= 0 || ad.TypicalCount < 8)
+        {
+            return false;
+        }
+
+        return ad.Price < ad.TypicalPrice * 0.50 && IsScamHeavyCategory(ad, rule);
+    }
+
+    // SUPER DEAL requires a reliable typical price (8+ similar listings), >= 40% under typical, price >= €15,
+    // and must not be a risky new unverified account, cross-seller repost, or too-good-to-be-true scam risk.
+    public static bool IsSuperDeal(Listing ad) => IsSuperDeal(ad, null);
+
+    public static bool IsSuperDeal(Listing ad, SearchRule? rule)
     {
         if (ad.Price < 15 || ad.TypicalPrice <= 0 || ad.TypicalCount < 8)
         {
             return false;
         }
 
+        if (ad.CrossSellerRepost || IsRiskyNewAccount(ad))
+        {
+            return false;
+        }
+
+        if (rule != null && IsTooGoodToBeTrue(ad, rule))
+        {
+            return false;
+        }
+
         return ad.Price <= ad.TypicalPrice * 0.60;
+    }
+
+    public static double EstimateShippingCost(Listing ad)
+    {
+        if (ad.EstimatedShipping > 0)
+        {
+            return ad.EstimatedShipping;
+        }
+
+        if (ad.Source.Equals("Coolblue Tweedekans", StringComparison.OrdinalIgnoreCase) || !ad.CanShip)
+        {
+            return 0;
+        }
+
+        if (ad.Source.Equals("2dehands.be", StringComparison.OrdinalIgnoreCase))
+        {
+            return 10.0;
+        }
+
+        if (ad.Source.Equals("Vinted", StringComparison.OrdinalIgnoreCase))
+        {
+            return 4.50;
+        }
+
+        return 6.95; // Standard PostNL/DHL NL parcel
+    }
+
+    public static string BuildBuyMessage(
+        string title,
+        double price,
+        double suggestedOffer,
+        bool canShip,
+        string hintQuestion = "",
+        string aiOpener = "")
+    {
+        if (!string.IsNullOrWhiteSpace(aiOpener))
+        {
+            return aiOpener.Trim();
+        }
+
+        string shortTitle = string.IsNullOrWhiteSpace(title) ? "het artikel" : title.Trim();
+        if (shortTitle.Length > 55)
+        {
+            shortTitle = shortTitle.Substring(0, 55).TrimEnd();
+        }
+
+        double offer = suggestedOffer > 0 ? Math.Round(suggestedOffer) : (price > 0 ? Math.Round(price) : 0);
+        string offerPart = offer > 0
+            ? (canShip
+                ? $"Ik kan hem overnemen voor €{(int)offer} (verzenden of ophalen)."
+                : $"Ik kan hem snel ophalen voor €{(int)offer}.")
+            : (canShip
+                ? "Wat is je richtprijs? Verzenden of ophalen kan allebei."
+                : "Wat is je richtprijs? Ik kan hem snel komen ophalen.");
+
+        string questionPart = !string.IsNullOrWhiteSpace(hintQuestion) ? " " + hintQuestion.Trim() : "";
+        return $"Hoi, is de {shortTitle} nog beschikbaar? {offerPart}{questionPart}";
+    }
+
+    private static readonly Regex TextMileageRegex = new Regex(
+        @"\b(\d{1,3}(?:\.\d{3})|\d{5,6})\s*km\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex TextCarYearRegex = new Regex(
+        @"\b(19[89]\d|20[0-2]\d)\b",
+        RegexOptions.Compiled);
+
+    public static string CheckCarFilters(Listing ad, SearchRule rule)
+    {
+        if (!rule.IsCarRule)
+        {
+            return "";
+        }
+
+        string combined = (ad.Title + " " + ad.Description).ToLowerInvariant();
+
+        // Populate missing car fields from title/description when Marktplaats attributes didn't include them
+        if (ad.CarMileageKm < 0)
+        {
+            Match mm = TextMileageRegex.Match(combined);
+            if (mm.Success && int.TryParse(mm.Groups[1].Value.Replace(".", ""), NumberStyles.Integer, CultureInfo.InvariantCulture, out int km) && km >= 1000)
+            {
+                ad.CarMileageKm = km;
+            }
+        }
+
+        if (ad.CarYear <= 0)
+        {
+            Match ym = TextCarYearRegex.Match(ad.Title);
+            if (ym.Success && int.TryParse(ym.Groups[1].Value, out int y))
+            {
+                ad.CarYear = y;
+            }
+        }
+
+        if (ad.CarFuel == "")
+        {
+            if (combined.Contains("hybride") || combined.Contains("hybrid")) ad.CarFuel = "Hybride";
+            else if (combined.Contains("elektrisch") || combined.Contains("electric")) ad.CarFuel = "Elektrisch";
+            else if (combined.Contains("diesel") || combined.Contains("tdi") || combined.Contains("cdti") || combined.Contains("dci")) ad.CarFuel = "Diesel";
+            else if (combined.Contains("lpg")) ad.CarFuel = "LPG";
+            else if (combined.Contains("benzine") || combined.Contains("tsi") || combined.Contains("tfsi") || combined.Contains("vti")) ad.CarFuel = "Benzine";
+        }
+
+        if (ad.CarGearbox == "")
+        {
+            if (combined.Contains("automaat") || combined.Contains("dsg") || combined.Contains("tiptronic") || combined.Contains("cvt") || combined.Contains("s-tronic"))
+            {
+                ad.CarGearbox = "Automaat";
+            }
+            else if (combined.Contains("handgeschakeld") || combined.Contains("schakelbak") || combined.Contains("handbak"))
+            {
+                ad.CarGearbox = "Handgeschakeld";
+            }
+        }
+
+        if (rule.MaxMileage > 0 && ad.CarMileageKm > rule.MaxMileage)
+        {
+            return $"Mileage {ad.CarMileageKm.ToString("#,0", CultureInfo.GetCultureInfo("nl-NL"))} km > max {rule.MaxMileage.ToString("#,0", CultureInfo.GetCultureInfo("nl-NL"))} km";
+        }
+
+        if (rule.MinYear > 0 && ad.CarYear > 0 && ad.CarYear < rule.MinYear)
+        {
+            return $"Year {ad.CarYear} < min {rule.MinYear}";
+        }
+
+        if (rule.Fuel != "" && ad.CarFuel != "")
+        {
+            string[] allowedFuels = rule.Fuel.Split('|', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            bool matchesFuel = allowedFuels.Any(f => ad.CarFuel.Contains(f, StringComparison.OrdinalIgnoreCase));
+            if (!matchesFuel)
+            {
+                return $"Fuel {ad.CarFuel} != {rule.Fuel}";
+            }
+        }
+
+        if (rule.Gearbox != "" && ad.CarGearbox != "")
+        {
+            string[] allowedGears = rule.Gearbox.Split('|', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            bool matchesGear = allowedGears.Any(g => ad.CarGearbox.Contains(g, StringComparison.OrdinalIgnoreCase));
+            if (!matchesGear)
+            {
+                return $"Gearbox {ad.CarGearbox} != {rule.Gearbox}";
+            }
+        }
+
+        return "";
+    }
+
+    // Optional RDW-backed car filters: 'apk' skips expired APK, 'nap' skips Onlogisch odometer judgments.
+    public static string CheckRdwFilters(Listing ad, SearchRule rule)
+    {
+        if (ad.RdwInfo == null)
+        {
+            return "";
+        }
+
+        if (rule.RequireApk && ad.RdwInfo.ApkExpired)
+        {
+            return $"RDW APK expired ({ad.RdwInfo.ApkExpiry})";
+        }
+
+        if (rule.RequireNap && ad.RdwInfo.OdometerJudgment.Contains("onlogisch", StringComparison.OrdinalIgnoreCase))
+        {
+            return $"RDW odometer {ad.RdwInfo.OdometerJudgment} (nap flag)";
+        }
+
+        return "";
     }
 
     public static readonly string[] DefaultAccessorySkipWords =
@@ -207,6 +448,95 @@ public static class Filters
         ["64gb"] = new[] { "2x32gb" },
     };
 
+    private static readonly object AliasLock = new object();
+    private static readonly Dictionary<string, List<string>> CustomTitleAliases = new(StringComparer.OrdinalIgnoreCase);
+    private static string customAliasesPath = "";
+
+    public static void LoadCustomAliases(string dataDir)
+    {
+        lock (AliasLock)
+        {
+            customAliasesPath = Path.Combine(dataDir, "aliases.json");
+            CustomTitleAliases.Clear();
+            if (!File.Exists(customAliasesPath))
+            {
+                return;
+            }
+
+            try
+            {
+                var loaded = JsonSerializer.Deserialize<Dictionary<string, List<string>>>(File.ReadAllText(customAliasesPath));
+                if (loaded != null)
+                {
+                    foreach (var kv in loaded)
+                    {
+                        if (!string.IsNullOrWhiteSpace(kv.Key) && kv.Value != null)
+                        {
+                            CustomTitleAliases[kv.Key.Trim().ToLowerInvariant()] = kv.Value
+                                .Where(v => !string.IsNullOrWhiteSpace(v))
+                                .Select(v => v.Trim().ToLowerInvariant())
+                                .Distinct()
+                                .ToList();
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                BotLog.Write($"Couldn't read aliases.json: {ex.Message}");
+            }
+        }
+    }
+
+    public static bool AddCustomAlias(string word, string alias)
+    {
+        string k = word.Trim().ToLowerInvariant();
+        string v = alias.Trim().ToLowerInvariant();
+        if (k == "" || v == "" || k == v)
+        {
+            return false;
+        }
+
+        lock (AliasLock)
+        {
+            if (!CustomTitleAliases.TryGetValue(k, out List<string>? list))
+            {
+                list = new List<string>();
+                CustomTitleAliases[k] = list;
+            }
+
+            if (list.Contains(v, StringComparer.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            list.Add(v);
+            if (!string.IsNullOrEmpty(customAliasesPath))
+            {
+                string tmp = customAliasesPath + ".tmp";
+                File.WriteAllText(tmp, JsonSerializer.Serialize(CustomTitleAliases, new JsonSerializerOptions { WriteIndented = true }));
+                File.Move(tmp, customAliasesPath, overwrite: true);
+            }
+
+            return true;
+        }
+    }
+
+    public static bool HasAlias(string word, string alias)
+    {
+        if (TitleAliases.TryGetValue(word, out string[]? builtIn) &&
+            builtIn.Contains(alias, StringComparer.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        lock (AliasLock)
+        {
+            return CustomTitleAliases.TryGetValue(word, out List<string>? custom) &&
+                   custom.Contains(alias, StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
     private static readonly HashSet<string> TitleIgnoredFaultWords = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
         "defect", "defecte", "kapot", "kapotte", "stuk", "broken", "faulty", "niet", "werkend",
@@ -264,6 +594,34 @@ public static class Filters
                     {
                         found = true;
                         break;
+                    }
+                }
+            }
+
+            if (!found)
+            {
+                List<string>? customAliases = null;
+                lock (AliasLock)
+                {
+                    if (CustomTitleAliases.TryGetValue(word, out List<string>? foundList))
+                    {
+                        customAliases = foundList.ToList();
+                    }
+                    else if (CustomTitleAliases.TryGetValue(searchText.Trim().ToLowerInvariant(), out List<string>? queryList))
+                    {
+                        customAliases = queryList.ToList();
+                    }
+                }
+
+                if (customAliases != null)
+                {
+                    foreach (string alias in customAliases)
+                    {
+                        if (squashedTitle.Contains(alias.Replace(" ", ""), StringComparison.Ordinal))
+                        {
+                            found = true;
+                            break;
+                        }
                     }
                 }
             }

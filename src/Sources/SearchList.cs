@@ -14,10 +14,21 @@ public class SearchRule
     public bool Defect { get; set; }
     public bool Vinted { get; set; }
     public bool Tweedehands { get; set; }
+    public bool Ebay { get; set; }
     public bool Bieden { get; set; }
+    public bool Locked { get; set; }
     public int MinPrice { get; set; }
     public int MaxKm { get; set; }
+    public int MaxMileage { get; set; }
+    public int MinYear { get; set; }
+    public string Fuel { get; set; } = "";
+    public string Gearbox { get; set; } = "";
+    public bool RequireApk { get; set; }
+    public bool RequireNap { get; set; }
     public string Intent { get; set; } = "";
+
+    public string Key => SearchList.MakeKey(Query, Category, SubCategory);
+    public bool IsCarRule => Category == "91" || MaxMileage > 0 || MinYear > 0 || Fuel != "" || Gearbox != "" || RequireApk || RequireNap;
 }
 
 public class SearchList
@@ -42,19 +53,58 @@ public class SearchList
         filePath = Path.Combine(dir, "searches.txt");
     }
 
-    public bool ContainsQuery(string query)
+    public static string MakeKey(string query, string category, int subCategory = 0)
+    {
+        string q = (query ?? "").Trim();
+        string cat = (category ?? "").Trim();
+        if (cat == "")
+        {
+            return q;
+        }
+
+        return subCategory > 0 ? $"{q}|{cat}/{subCategory}" : $"{q}|{cat}";
+    }
+
+    public bool ContainsKey(string key)
     {
         lock (rulesLock)
         {
-            return Rules.ContainsKey(query);
+            return Rules.ContainsKey(key);
         }
     }
 
-    public bool TryGetRule(string query, out SearchRule? rule)
+    public bool ContainsQuery(string query, string category = "", int subCategory = 0)
+    {
+        string key = MakeKey(query, category, subCategory);
+        lock (rulesLock)
+        {
+            return Rules.ContainsKey(key);
+        }
+    }
+
+    public bool TryGetRule(string keyOrQuery, out SearchRule? rule)
     {
         lock (rulesLock)
         {
-            return Rules.TryGetValue(query, out rule);
+            if (Rules.TryGetValue(keyOrQuery, out rule))
+            {
+                return true;
+            }
+
+            if (!keyOrQuery.Contains('|'))
+            {
+                foreach (SearchRule candidate in Rules.Values)
+                {
+                    if (string.Equals(candidate.Query, keyOrQuery, StringComparison.OrdinalIgnoreCase))
+                    {
+                        rule = candidate;
+                        return true;
+                    }
+                }
+            }
+
+            rule = null;
+            return false;
         }
     }
 
@@ -107,15 +157,17 @@ public class SearchList
             return "❌ " + validationError;
         }
 
+        string ruleKey = rule.Key;
         lock (rulesLock)
         {
-            if (Rules.ContainsKey(rule.Query))
+            if (Rules.ContainsKey(ruleKey))
             {
-                return $"⚠️ \"{rule.Query}\" is already in your list.";
+                string catNote = rule.Category != "" ? $" (cat {rule.Category})" : "";
+                return $"⚠️ \"{rule.Query}\"{catNote} is already in your list.";
             }
 
             rule.Id = nextRuleId++;
-            Rules.Add(rule.Query, rule);
+            Rules.Add(ruleKey, rule);
 
             string newLine = FormatLine(rule);
             if (File.Exists(filePath))
@@ -142,14 +194,46 @@ public class SearchList
             return false;
         }
 
+        string newKey = rule.Key;
         lock (rulesLock)
         {
-            if (!Rules.ContainsKey(rule.Query))
+            SearchRule? existing = null;
+            string oldKey = "";
+            if (rule.Id > 0)
+            {
+                foreach (var kv in Rules)
+                {
+                    if (kv.Value.Id == rule.Id)
+                    {
+                        oldKey = kv.Key;
+                        existing = kv.Value;
+                        break;
+                    }
+                }
+            }
+
+            if (existing == null && Rules.TryGetValue(newKey, out SearchRule? byKey))
+            {
+                oldKey = newKey;
+                existing = byKey;
+            }
+
+            if (existing == null)
             {
                 return false;
             }
 
-            Rules[rule.Query] = rule;
+            if (!string.Equals(oldKey, newKey, StringComparison.OrdinalIgnoreCase) && Rules.ContainsKey(newKey))
+            {
+                return false;
+            }
+
+            rule.Id = existing.Id;
+            if (!string.Equals(oldKey, newKey, StringComparison.OrdinalIgnoreCase))
+            {
+                Rules.Remove(oldKey);
+            }
+            Rules[newKey] = rule;
 
             if (File.Exists(filePath))
             {
@@ -157,9 +241,7 @@ public class SearchList
                 bool replaced = false;
                 foreach (string fileLine in File.ReadAllLines(filePath))
                 {
-                    bool isComment = fileLine.Trim().StartsWith("#");
-                    string lineSearch = fileLine.Split(';')[0].Trim();
-                    if (!isComment && string.Equals(lineSearch, rule.Query, StringComparison.OrdinalIgnoreCase))
+                    if (!replaced && LineMatchesKey(fileLine, oldKey))
                     {
                         updatedLines.Add(FormatLine(rule));
                         replaced = true;
@@ -188,22 +270,37 @@ public class SearchList
         lock (rulesLock)
         {
             removedKey = "";
-            if (!Rules.TryGetValue(searchText, out SearchRule? existing))
+            SearchRule? existing = null;
+            if (!Rules.TryGetValue(searchText, out existing))
+            {
+                List<SearchRule> matches = Rules.Values
+                    .Where(r => string.Equals(r.Query, searchText, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                if (matches.Count == 1)
+                {
+                    existing = matches[0];
+                }
+                else if (matches.Count > 1)
+                {
+                    string options = string.Join(", ", matches.Select(m => m.Key));
+                    return $"⚠️ Multiple searches match \"{searchText}\": {options}. Use /remove query|category or /list to delete by button.";
+                }
+            }
+
+            if (existing == null)
             {
                 return $"❌ \"{searchText}\" is not in your list. Send /list to see your searches.";
             }
 
-            removedKey = existing.Query;
-            Rules.Remove(existing.Query);
+            removedKey = existing.Key;
+            Rules.Remove(removedKey);
 
             if (File.Exists(filePath))
             {
                 List<string> keptLines = new List<string>();
                 foreach (string fileLine in File.ReadAllLines(filePath))
                 {
-                    bool isComment = fileLine.Trim().StartsWith("#");
-                    string lineSearch = fileLine.Split(';')[0].Trim();
-                    if (!isComment && string.Equals(lineSearch, existing.Query, StringComparison.OrdinalIgnoreCase))
+                    if (LineMatchesKey(fileLine, removedKey))
                     {
                         continue;
                     }
@@ -215,8 +312,27 @@ public class SearchList
                 UpdateFileTimestamp();
             }
 
-            return $"🗑️ Removed: {existing.Query}";
+            return $"🗑️ Removed: {existing.Query}" + (existing.Category != "" ? $" ({existing.Category})" : "");
         }
+    }
+
+    private static bool LineMatchesKey(string fileLine, string targetKey)
+    {
+        string trimmed = fileLine.Trim();
+        if (trimmed == "" || trimmed.StartsWith("#"))
+        {
+            return false;
+        }
+
+        string[] parts = fileLine.Split(';');
+        string q = parts[0].Trim();
+        string rawCat = parts.Length > 2 ? parts[2].Trim() : "";
+        if (!TryParseCategory(rawCat, out string cat, out int sub, out _))
+        {
+            return string.Equals(q, targetKey, StringComparison.OrdinalIgnoreCase);
+        }
+
+        return string.Equals(MakeKey(q, cat, sub), targetKey, StringComparison.OrdinalIgnoreCase);
     }
 
     public string ListText()
@@ -255,7 +371,7 @@ public class SearchList
             foreach (SearchRule rule in parsed.Values)
             {
                 rule.Id = nextRuleId++;
-                Rules.Add(rule.Query, rule);
+                Rules.Add(rule.Key, rule);
             }
 
             UpdateFileTimestamp();
@@ -311,14 +427,14 @@ public class SearchList
             Dictionary<string, int> existingIds = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             foreach (SearchRule existing in Rules.Values)
             {
-                existingIds[existing.Query] = existing.Id;
+                existingIds[existing.Key] = existing.Id;
             }
 
             Rules.Clear();
             foreach (SearchRule rule in parsed.Values)
             {
-                rule.Id = existingIds.TryGetValue(rule.Query, out int prevId) ? prevId : nextRuleId++;
-                Rules.Add(rule.Query, rule);
+                rule.Id = existingIds.TryGetValue(rule.Key, out int prevId) ? prevId : nextRuleId++;
+                Rules.Add(rule.Key, rule);
             }
 
             return true;
@@ -350,13 +466,14 @@ public class SearchList
                 return error;
             }
 
-            if (parsed.ContainsKey(rule!.Query))
+            string key = rule!.Key;
+            if (parsed.ContainsKey(key))
             {
-                BotLog.Write($"Warning: line {lineNumber} in searches.txt duplicates \"{rule.Query}\" — skipping duplicate.");
+                BotLog.Write($"Warning: line {lineNumber} in searches.txt duplicates \"{key}\" — skipping duplicate.");
                 continue;
             }
 
-            parsed.Add(rule.Query, rule);
+            parsed.Add(key, rule);
         }
 
         return "";
@@ -409,6 +526,10 @@ public class SearchList
         rule.SubCategory = Math.Max(0, rule.SubCategory);
         rule.MinPrice = Math.Max(0, rule.MinPrice);
         rule.MaxKm = Math.Max(0, rule.MaxKm);
+        rule.MaxMileage = Math.Max(0, rule.MaxMileage);
+        rule.MinYear = Math.Max(0, rule.MinYear);
+        rule.Fuel = (rule.Fuel ?? "").Replace(";", "").Replace(",", "").Trim().ToLowerInvariant();
+        rule.Gearbox = (rule.Gearbox ?? "").Replace(";", "").Replace(",", "").Trim().ToLowerInvariant();
         rule.Intent = (rule.Intent ?? "").Replace("\r", " ").Replace("\n", " ").Replace(";", " ").Trim();
         rule.SkipWords = (rule.SkipWords ?? Array.Empty<string>())
             .Select(w => w.Replace("\r", "").Replace("\n", "").Replace(";", "").Replace(",", "").Trim().ToLowerInvariant())
@@ -523,9 +644,17 @@ public class SearchList
         bool defect = false;
         bool vinted = false;
         bool tweedehands = false;
+        bool ebay = false;
         bool bieden = false;
+        bool locked = false;
         int minPrice = 0;
         int maxKm = 0;
+        int maxMileage = 0;
+        int minYear = 0;
+        string fuel = "";
+        string gearbox = "";
+        bool requireApk = false;
+        bool requireNap = false;
 
         foreach (string rawFlag in rawFlags)
         {
@@ -534,7 +663,11 @@ public class SearchList
             else if (f == "defect") { defect = true; }
             else if (f == "vinted") { vinted = true; }
             else if (f == "2dehands") { tweedehands = true; }
+            else if (f == "ebay") { ebay = true; }
             else if (f == "bieden") { bieden = true; }
+            else if (f == "lock") { locked = true; }
+            else if (f == "apk") { requireApk = true; }
+            else if (f == "nap") { requireNap = true; }
             else if (f.StartsWith("min=", StringComparison.Ordinal))
             {
                 if (!int.TryParse(f.Substring(4).Trim(), out minPrice) || minPrice < 0)
@@ -551,9 +684,44 @@ public class SearchList
                     return false;
                 }
             }
+            else if (f.StartsWith("maxmileage=", StringComparison.Ordinal))
+            {
+                string numPart = f.Substring(11).Replace(".", "").Replace("km", "").Trim();
+                if (!int.TryParse(numPart, out maxMileage) || maxMileage <= 0)
+                {
+                    error = $"{prefix}\"{rawFlag}\" is not a valid maxmileage. Use e.g. maxmileage=180000.";
+                    return false;
+                }
+            }
+            else if (f.StartsWith("minyear=", StringComparison.Ordinal))
+            {
+                if (!int.TryParse(f.Substring(8).Trim(), out minYear) || minYear < 1950 || minYear > 2035)
+                {
+                    error = $"{prefix}\"{rawFlag}\" is not a valid minyear. Use e.g. minyear=2012.";
+                    return false;
+                }
+            }
+            else if (f.StartsWith("fuel=", StringComparison.Ordinal))
+            {
+                fuel = f.Substring(5).Trim();
+                if (fuel == "")
+                {
+                    error = $"{prefix}\"{rawFlag}\" is not a valid fuel. Use e.g. fuel=benzine.";
+                    return false;
+                }
+            }
+            else if (f.StartsWith("gearbox=", StringComparison.Ordinal))
+            {
+                gearbox = f.Substring(8).Trim();
+                if (gearbox == "")
+                {
+                    error = $"{prefix}\"{rawFlag}\" is not a valid gearbox. Use e.g. gearbox=handgeschakeld or gearbox=automaat.";
+                    return false;
+                }
+            }
             else
             {
-                error = $"{prefix}\"{rawFlag}\" is not valid. Use urgent, defect, vinted, 2dehands, bieden, min=N, maxkm=N, intent=..., or leave it out.";
+                error = $"{prefix}\"{rawFlag}\" is not valid. Use urgent, defect, vinted, 2dehands, ebay, bieden, lock, apk, nap, min=N, maxkm=N, maxmileage=N, minyear=N, fuel=..., gearbox=..., intent=..., or leave it out.";
                 return false;
             }
         }
@@ -569,9 +737,17 @@ public class SearchList
             Defect = defect,
             Vinted = vinted,
             Tweedehands = tweedehands,
+            Ebay = ebay,
             Bieden = bieden,
+            Locked = locked,
             MinPrice = minPrice,
             MaxKm = maxKm,
+            MaxMileage = maxMileage,
+            MinYear = minYear,
+            Fuel = fuel,
+            Gearbox = gearbox,
+            RequireApk = requireApk,
+            RequireNap = requireNap,
             Intent = intent
         };
         return true;
@@ -591,9 +767,17 @@ public class SearchList
         if (rule.Defect) flagList.Add("defect");
         if (rule.Vinted) flagList.Add("vinted");
         if (rule.Tweedehands) flagList.Add("2dehands");
+        if (rule.Ebay) flagList.Add("ebay");
         if (rule.Bieden) flagList.Add("bieden");
+        if (rule.Locked) flagList.Add("lock");
+        if (rule.RequireApk) flagList.Add("apk");
+        if (rule.RequireNap) flagList.Add("nap");
         if (rule.MinPrice > 0) flagList.Add($"min={rule.MinPrice}");
         if (rule.MaxKm > 0) flagList.Add($"maxkm={rule.MaxKm}");
+        if (rule.MaxMileage > 0) flagList.Add($"maxmileage={rule.MaxMileage}");
+        if (rule.MinYear > 0) flagList.Add($"minyear={rule.MinYear}");
+        if (!string.IsNullOrWhiteSpace(rule.Fuel)) flagList.Add($"fuel={rule.Fuel}");
+        if (!string.IsNullOrWhiteSpace(rule.Gearbox)) flagList.Add($"gearbox={rule.Gearbox}");
         if (!string.IsNullOrWhiteSpace(rule.Intent)) flagList.Add($"intent={rule.Intent.Replace(";", " ").Trim()}");
         if (flagList.Count > 0)
         {

@@ -48,7 +48,7 @@ public partial class CommandHandler
             await session.Telegram.AnswerCallbackQuery(callbackId);
             await session.Telegram.SendText(
                 $"🎛️ Send the model name for <b>{Encode(session.Settings.AiProvider)}</b> (currently <code>{Encode(session.Settings.AiModel)}</code>).\n" +
-                "Examples: <code>gemini-2.5-flash</code>, <code>gemini-2.5-flash-lite</code>, <code>claude-haiku-4-5</code>, <code>gpt-4o-mini</code>, <code>llama3.2-vision</code>. (or /cancel)",
+                "Examples: <code>gemini-3.5-flash-lite</code>, <code>gemini-2.5-flash</code>, <code>claude-haiku-4-5</code>, <code>gpt-4o-mini</code>, <code>llama3.2-vision</code>. (or /cancel)",
                 parseMode: "HTML");
         }
         else if (sub == "limit")

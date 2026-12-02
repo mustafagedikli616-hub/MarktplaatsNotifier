@@ -6,6 +6,7 @@ namespace MarktplaatsNotifier;
 public class BotSettings
 {
     public string Language { get; set; } = "en";
+    public int PickupKm { get; set; } = 25;
     public bool QuietNightsEnabled { get; set; } = true;
     public int NightStartHour { get; set; } = 23;
     public int NightEndHour { get; set; } = 7;
@@ -16,13 +17,21 @@ public class BotSettings
     public bool EnableTweedehands { get; set; } = true;
     public bool EnableCoolblue { get; set; } = true;
     public bool EnableVinted { get; set; } = false;
+    public bool VintedNlBeOnly { get; set; } = true;
+    public bool EnableEbay { get; set; } = true;
     public bool MorningDigestEnabled { get; set; } = true;
     public int MorningDigestHour { get; set; } = 7;
+
+    // Weekly tune-up & budget awareness
+    public bool WeeklyTuneUpEnabled { get; set; } = true;
+    public bool AutoApplyPrices { get; set; } = false;
+    public bool WeeklyAiAliases { get; set; } = true;
+    public double BudgetEuros { get; set; } = 0;
 
     // AI photo + description grader settings (Gemini recommended: free tier + high limits)
     public bool AiEnabled { get; set; } = false;
     public string AiProvider { get; set; } = "gemini";
-    public string AiModel { get; set; } = "gemini-2.5-flash";
+    public string AiModel { get; set; } = "gemini-3.5-flash-lite";
     public string AiBaseUrl { get; set; } = "http://localhost:11434";
     public int AiDailyLimit { get; set; } = 30;
     public bool AiAutoSkip { get; set; } = false;
@@ -101,6 +110,7 @@ public class BotSettings
                 }
 
                 Language = loaded.Language;
+                PickupKm = loaded.PickupKm;
                 QuietNightsEnabled = loaded.QuietNightsEnabled;
                 NightStartHour = loaded.NightStartHour;
                 NightEndHour = loaded.NightEndHour;
@@ -111,8 +121,14 @@ public class BotSettings
                 EnableTweedehands = loaded.EnableTweedehands;
                 EnableCoolblue = loaded.EnableCoolblue;
                 EnableVinted = loaded.EnableVinted;
+                VintedNlBeOnly = loaded.VintedNlBeOnly;
+                EnableEbay = loaded.EnableEbay;
                 MorningDigestEnabled = loaded.MorningDigestEnabled;
                 MorningDigestHour = loaded.MorningDigestHour;
+                WeeklyTuneUpEnabled = loaded.WeeklyTuneUpEnabled;
+                AutoApplyPrices = loaded.AutoApplyPrices;
+                WeeklyAiAliases = loaded.WeeklyAiAliases;
+                BudgetEuros = loaded.BudgetEuros;
                 AiEnabled = loaded.AiEnabled;
                 AiProvider = loaded.AiProvider;
                 AiModel = loaded.AiModel;
@@ -132,6 +148,11 @@ public class BotSettings
         lock (fileLock)
         {
             Clamp();
+            string? dir = Path.GetDirectoryName(FilePath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
             string tempPath = FilePath + ".tmp";
             File.WriteAllText(tempPath, JsonSerializer.Serialize(this, JsonOptions));
             File.Move(tempPath, FilePath, overwrite: true);
@@ -141,9 +162,11 @@ public class BotSettings
     private void Clamp()
     {
         Language = Language.Equals("nl", StringComparison.OrdinalIgnoreCase) ? "nl" : "en";
+        PickupKm = Math.Clamp(PickupKm, 0, 500);
         NightStartHour = Math.Clamp(NightStartHour, 0, 23);
         NightEndHour = Math.Clamp(NightEndHour, 0, 23);
         MorningDigestHour = Math.Clamp(MorningDigestHour, 0, 23);
+        BudgetEuros = Math.Max(0, Math.Round(BudgetEuros, 2));
         AiDailyLimit = Math.Clamp(AiDailyLimit, 1, 500);
         if (string.IsNullOrWhiteSpace(AiProvider))
         {

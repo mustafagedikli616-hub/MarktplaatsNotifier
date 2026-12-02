@@ -800,6 +800,7 @@
             <option value="356">356 · Consoles &amp; Games</option>
             <option value="820">820 · Phones</option>
             <option value="31">31 · Audio, Tv &amp; Foto</option>
+            <option value="91">91 · Cars (Auto's)</option>
             <option value="2600">2600 · Car Parts</option>
             <option value="445">445 · Bikes</option>
             <option value="537">537 · Appliances</option>
@@ -851,6 +852,24 @@
           </thead>
           <tbody id="searchTableBody"></tbody>
         </table>
+      </div>
+    </div>
+
+    <div class="equal-col">
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title">Weekly Tune-Up suggestions</div>
+          <button class="btn btn-sm btn-primary" onclick="runTuneUpNow()">Run tune-up now</button>
+        </div>
+        <div id="tuneUpSuggestionsList"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title">Active auto-prices (auto_prices.json)</div>
+          <span style="font-size:11.5px;color:var(--muted)">Overrides searches.txt unless locked</span>
+        </div>
+        <div id="autoPricesList"></div>
       </div>
     </div>
   </section>
@@ -966,8 +985,12 @@
             <input type="text" id="setPostcode" style="width:106px;text-transform:uppercase" maxlength="6">
           </div>
           <div class="form-row">
-            <div><div class="form-label">Max pickup distance (km)</div><div class="form-help">0 = shipping only</div></div>
+            <div><div class="form-label">Max pickup distance (km)</div><div class="form-help">Default 25 km (0 = shipping only)</div></div>
             <input type="number" id="setPickupKm" style="width:86px" min="0">
+          </div>
+          <div class="form-row">
+            <div><div class="form-label">Flipping budget (€)</div><div class="form-help">0 = off · Auto-updated from flips · Alerts above get 💸 tag</div></div>
+            <input type="number" id="setBudget" style="width:96px" min="0" step="10">
           </div>
           <div class="form-row">
             <div><div class="form-label">Telegram language</div><div class="form-help">Menus and Watch button</div></div>
@@ -1019,6 +1042,26 @@
           <div class="form-row">
             <div><div class="form-label">Vinted.nl</div><div class="form-help">Opt-in only for searches tagged with the 'vinted' flag</div></div>
             <input type="checkbox" class="toggle" id="setVinted">
+          </div>
+          <div class="form-row">
+            <div><div class="form-label">Vinted NL/BE only</div><div class="form-help">Skip Vinted sellers outside Netherlands &amp; Belgium</div></div>
+            <input type="checkbox" class="toggle" id="setVintedNlBe">
+          </div>
+          <div class="form-row">
+            <div><div class="form-label">eBay.de (parts)</div><div class="form-help">Opt-in for 'ebay' flagged searches (requires credentials in secrets.txt)</div></div>
+            <input type="checkbox" class="toggle" id="setEbay">
+          </div>
+          <div class="form-row">
+            <div><div class="form-label">Weekly Sunday tune-up</div><div class="form-help">Weekly report + auto-price, alias &amp; skip-word suggestions</div></div>
+            <input type="checkbox" class="toggle" id="setWeeklyTuneUp">
+          </div>
+          <div class="form-row">
+            <div><div class="form-label">Auto-apply price tuning</div><div class="form-help">Off = suggest with ✅/❌ buttons · On = apply automatically (auto_prices.json)</div></div>
+            <input type="checkbox" class="toggle" id="setAutoApplyPrices">
+          </div>
+          <div class="form-row">
+            <div><div class="form-label">Weekly AI alias suggestions</div><div class="form-help">Ask AI once a week for common Dutch title variants</div></div>
+            <input type="checkbox" class="toggle" id="setWeeklyAiAliases">
           </div>
         </div>
       </div>
@@ -1141,9 +1184,9 @@
 
 <script>
 const DEFAULT_MODELS = {
-  gemini: "gemini-2.5-flash",
+  gemini: "gemini-3.5-flash-lite",
   groq: "meta-llama/llama-4-scout-17b-16e-instruct",
-  openrouter: "google/gemini-2.5-flash",
+  openrouter: "google/gemini-3.5-flash-lite",
   claude: "claude-haiku-4-5",
   openai: "gpt-4o-mini",
   ollama: "llama3.2-vision"
@@ -1298,15 +1341,30 @@ let state = {
     enableTweedehands: true,
     enableCoolblue: true,
     enableVinted: false,
+    vintedNlBeOnly: true,
+    enableEbay: true,
+    weeklyTuneUpEnabled: true,
+    autoApplyPrices: false,
+    weeklyAiAliases: true,
+    budgetEuros: 0,
     aiEnabled: true,
     aiProvider: "gemini",
-    aiModel: "gemini-2.5-flash",
+    aiModel: "gemini-3.5-flash-lite",
     aiDailyLimit: 30,
     aiAutoSkip: false
   },
   blocklist: {
     globalSkipWords: ["waterschade", "alleen doos", "lege doos"],
     blockedSellers: ["QuickFlipElectronics"]
+  },
+  tuneUp: {
+    suggestions: [
+      { id: 1, kind: "price", ruleKey: "lenovo tiny|322", query: "lenovo tiny", oldPrice: 80, newPrice: 90, medianPrice: 145, sampleCount: 19 },
+      { id: 2, kind: "alias", ruleKey: "lenovo tiny|322", query: "lenovo tiny", targetWord: "lenovo tiny", aliasValue: "m720q", sampleCount: 4 }
+    ],
+    autoPrices: [
+      { ruleKey: "rtx 3070|322", effectiveMaxPrice: 152, baseMaxPrice: 140, medianPrice: 235, sampleCount: 22, updatedAt: "2026-12-01" }
+    ]
   },
   hints: `# Repair hints: words;hint;question to ask the seller\n# Use + when all parts must match, e.g. ps5+geen beeld\nscherm gebroken,gebroken scherm,barst;Broken screen: panel usually costs more than a monitor is worth;Is er achter de barst nog beeld te zien?\ngeen beeld+geluid,zwart scherm+geluid;Sound but no picture: usually backlight or power board;Als je met een zaklamp op het scherm schijnt, zie je dan iets?\noververhit,te heet;Overheating: often dried thermal paste or dusty fan;Hoe lang blijft hij aan voordat hij uitvalt?\nventilator+lawaai,maakt lawaai;Loud fan: usually dust or worn fan bearing;Is hij ooit schoongemaakt?`
 };
@@ -1363,6 +1421,7 @@ async function init() {
       renderHeader();
       renderOverview();
       if (!document.activeElement?.closest("#tab-searches")) renderSearches();
+      renderTuneUp();
       if (!document.activeElement?.closest("#watchList")) renderWatchAndStale();
       renderFlips();
     };
@@ -1403,6 +1462,7 @@ function renderAll() {
   renderHeader();
   renderOverview();
   renderSearches();
+  renderTuneUp();
   renderWatchAndStale();
   renderFlips();
   renderSettings();
@@ -1550,10 +1610,14 @@ function renderSearches() {
   tbody.innerHTML = list.map(s => {
     const cat = s.category ? (s.subCategory ? `${s.category}/${s.subCategory}` : s.category) : "";
     const checked = selectedIds.has(s.id) ? "checked" : "";
+    const tags = [];
+    if (s.locked) tags.push(`<span class="badge badge-skip" title="Price locked">🔒</span>`);
+    if (s.ebay) tags.push(`<span class="badge badge-blue">eBay</span>`);
+    if (s.effectiveMaxPrice && s.effectiveMaxPrice !== s.maxPrice) tags.push(`<span class="badge badge-accent" title="Auto-tuned effective max (base €${s.maxPrice})">auto €${s.effectiveMaxPrice}</span>`);
     return `
       <tr>
         <td><input type="checkbox" ${checked} onchange="toggleSelectRow(${s.id}, this.checked)"></td>
-        <td><strong>${esc(s.query)}</strong></td>
+        <td><strong>${esc(s.query)}</strong> ${tags.join(" ")}</td>
         <td><input type="number" class="inline-input" value="${s.maxPrice}" min="0" onchange="updateSearchField(${s.id}, 'maxPrice', Number(this.value))"></td>
         <td><input type="text" class="inline-input" style="width:82px" value="${esc(cat)}" placeholder="all" onchange="updateSearchCat(${s.id}, this.value)"></td>
         <td><input type="text" class="inline-wide" value="${esc((s.skipWords || []).join(', '))}" placeholder="none" onchange="updateSearchSkip(${s.id}, this.value)"></td>
@@ -1705,7 +1769,8 @@ function renderFlips() {
 function renderSettings() {
   const s = state.settings;
   document.getElementById("setPostcode").value = state.status.postcode || "";
-  document.getElementById("setPickupKm").value = state.status.pickupKm ?? 0;
+  document.getElementById("setPickupKm").value = state.status.pickupKm ?? 25;
+  document.getElementById("setBudget").value = s.budgetEuros ?? 0;
   document.getElementById("setLang").value = s.language || "en";
   document.getElementById("setQuietNights").checked = !!s.quietNightsEnabled;
   document.getElementById("setNightStart").value = s.nightStartHour ?? 23;
@@ -1718,10 +1783,15 @@ function renderSettings() {
   document.getElementById("setTweedehands").checked = s.enableTweedehands !== false;
   document.getElementById("setCoolblue").checked = s.enableCoolblue !== false;
   document.getElementById("setVinted").checked = !!s.enableVinted;
+  document.getElementById("setVintedNlBe").checked = s.vintedNlBeOnly !== false;
+  document.getElementById("setEbay").checked = s.enableEbay !== false;
+  document.getElementById("setWeeklyTuneUp").checked = s.weeklyTuneUpEnabled !== false;
+  document.getElementById("setAutoApplyPrices").checked = !!s.autoApplyPrices;
+  document.getElementById("setWeeklyAiAliases").checked = s.weeklyAiAliases !== false;
 
   document.getElementById("setAiEnabled").checked = !!s.aiEnabled;
   document.getElementById("setAiProvider").value = s.aiProvider || "gemini";
-  document.getElementById("setAiModel").value = s.aiModel || DEFAULT_MODELS[s.aiProvider] || "gemini-2.5-flash";
+  document.getElementById("setAiModel").value = s.aiModel || DEFAULT_MODELS[s.aiProvider] || "gemini-3.5-flash-lite";
   document.getElementById("setAiLimit").value = s.aiDailyLimit ?? 30;
   document.getElementById("setAiAutoSkip").checked = !!s.aiAutoSkip;
   document.getElementById("aiKeyStatus").textContent = state.status.aiKeySet ? "API key is set (leave blank to keep)" : "No key set yet";
@@ -1945,8 +2015,8 @@ async function addSearch() {
     const m = rawQuery.match(/\/q\/([^\/#?]+)/i);
     if (m) query = decodeURIComponent(m[1].replace(/\+/g, " "));
   }
-  if (!isUrl && state.searches.some(s => s.query.toLowerCase() === query.toLowerCase())) {
-    showToast(`"${query}" is already in your list`);
+  if (!isUrl && state.searches.some(s => s.query.toLowerCase() === query.toLowerCase() && (s.category || "") === (category || "") && (s.subCategory || 0) === 0)) {
+    showToast(`"${query}" in that category is already in your list`);
     return;
   }
 
@@ -1954,7 +2024,7 @@ async function addSearch() {
     id: Math.max(0, ...state.searches.map(s => s.id)) + 1,
     query, maxPrice: Math.max(0, Math.round(price)), category, subCategory: 0,
     skipWords: skipRaw.split(",").map(s => s.trim().toLowerCase()).filter(Boolean),
-    urgent, defect: false, vinted: false, tweedehands: false, bieden: false, minPrice: 0, maxKm: 0, intent: "",
+    urgent, defect: false, vinted: false, tweedehands: false, ebay: false, locked: false, bieden: false, minPrice: 0, maxKm: 0, maxMileage: 0, minYear: 0, fuel: "", gearbox: "", requireApk: false, requireNap: false, intent: "",
     sent: 0, skipped: 0
   };
 
@@ -2014,9 +2084,17 @@ function exportSearchesTxt() {
     if (s.defect) flags.push("defect");
     if (s.vinted) flags.push("vinted");
     if (s.tweedehands) flags.push("2dehands");
+    if (s.ebay) flags.push("ebay");
+    if (s.locked) flags.push("lock");
+    if (s.requireApk) flags.push("apk");
+    if (s.requireNap) flags.push("nap");
     if (s.bieden) flags.push("bieden");
     if (s.minPrice > 0) flags.push(`min=${s.minPrice}`);
     if (s.maxKm > 0) flags.push(`maxkm=${s.maxKm}`);
+    if (s.maxMileage > 0) flags.push(`maxmileage=${s.maxMileage}`);
+    if (s.minYear > 0) flags.push(`minyear=${s.minYear}`);
+    if (s.fuel && s.fuel.trim()) flags.push(`fuel=${s.fuel.trim()}`);
+    if (s.gearbox && s.gearbox.trim()) flags.push(`gearbox=${s.gearbox.trim()}`);
     if (s.intent && s.intent.trim()) flags.push(`intent=${s.intent.replace(/;/g, " ").trim()}`);
     if (flags.length > 0) return `${s.query};${s.maxPrice};${cat};${skip};${flags.join(",")}`;
     if (skip) return `${s.query};${s.maxPrice};${cat};${skip}`;
@@ -2152,6 +2230,115 @@ async function checkNow(id) {
   }
   const res = await api(`/api/searches/${id}/check`, { method: "POST" });
   document.getElementById("modalBody").innerHTML = res?.html || `<div class="empty">No results.</div>`;
+}
+
+// Weekly Tune-Up & Auto-Prices UI
+function renderTuneUp() {
+  const tu = state.tuneUp || { suggestions: [], autoPrices: [] };
+  const sugEl = document.getElementById("tuneUpSuggestionsList");
+  const apEl = document.getElementById("autoPricesList");
+  if (!sugEl || !apEl) return;
+
+  const suggestions = tu.suggestions || [];
+  if (suggestions.length === 0) {
+    sugEl.innerHTML = `<div class="empty">No pending suggestions. Click "Run tune-up now" or wait for Sunday's report.</div>`;
+  } else {
+    sugEl.innerHTML = suggestions.map(s => {
+      let label = "";
+      if (s.kind === "price") {
+        label = `💶 <strong>${esc(s.query)}</strong>: €${s.oldPrice} → <strong>€${s.newPrice}</strong> <span style="color:var(--muted)">(median ${fmtEuro(s.medianPrice)}, ${s.sampleCount} ads)</span>`;
+      } else if (s.kind === "alias") {
+        label = `🔤 Alias for <strong>${esc(s.query)}</strong>: add <code>${esc(s.aliasValue)}</code>${s.sampleCount ? ` <span style="color:var(--muted)">(${s.sampleCount} missed titles)</span>` : ""}`;
+      } else if (s.kind === "rmskip") {
+        label = `✂️ Remove skip word <code>${esc(s.targetWord)}</code> from <strong>${esc(s.query)}</strong> <span style="color:var(--muted)">(${s.sampleCount}x blocked)</span>`;
+      } else if (s.kind === "addskip") {
+        label = `👎 Add global skip word <code>${esc(s.targetWord)}</code> <span style="color:var(--muted)">(${s.sampleCount} junk votes)</span>`;
+      } else {
+        label = esc(s.query || s.kind);
+      }
+      return `
+        <div class="feed-item">
+          <div class="feed-main"><div style="font-size:13px">${label}</div></div>
+          <div style="display:flex;gap:6px;flex-shrink:0">
+            <button class="btn btn-xs btn-green" onclick="applyTuneUp(${s.id})">Apply</button>
+            <button class="btn btn-xs btn-ghost" onclick="dismissTuneUp(${s.id})">Dismiss</button>
+          </div>
+        </div>
+      `;
+    }).join("");
+  }
+
+  const autoPrices = tu.autoPrices || [];
+  if (autoPrices.length === 0) {
+    apEl.innerHTML = `<div class="empty">No active auto-price overrides yet. Your searches.txt prices are used as-is.</div>`;
+  } else {
+    apEl.innerHTML = autoPrices.map(a => `
+      <div class="feed-item">
+        <div class="feed-main">
+          <div style="font-size:13px"><strong>${esc(a.ruleKey)}</strong> · <span class="badge badge-accent">€${a.effectiveMaxPrice}</span> <span style="color:var(--muted)">(base €${a.baseMaxPrice})</span></div>
+          <div class="feed-meta">
+            <span>Median: ${fmtEuro(a.medianPrice)} (${a.sampleCount} ads)</span>
+            <span>Updated ${esc(a.updatedAt)}</span>
+          </div>
+        </div>
+        <button class="btn btn-xs btn-danger" onclick="clearAutoPrice('${escJs(a.ruleKey)}')">Reset</button>
+      </div>
+    `).join("");
+  }
+}
+
+async function runTuneUpNow() {
+  if (isDemo) {
+    showToast("Tune-up preview shown (demo mode)");
+    return;
+  }
+  showToast("Running tune-up analysis...");
+  const res = await api("/api/tuneup/run", { method: "POST", body: JSON.stringify({ includeAi: false }) });
+  const live = await api("/api/state");
+  if (live) {
+    state = live;
+    renderSearches();
+    renderTuneUp();
+  }
+  if (res?.html) {
+    openModal("Weekly Tune-Up Report", `<div style="font-size:13px;line-height:1.5">${res.html}</div>`, null);
+  }
+}
+
+async function applyTuneUp(id) {
+  if (!isDemo) {
+    const res = await api(`/api/tuneup/suggestions/${id}/apply`, { method: "POST", body: "{}" });
+    if (!res?.ok) {
+      showToast(res?.message || "Couldn't apply suggestion");
+      return;
+    }
+    showToast(res.message || "Suggestion applied");
+    const live = await api("/api/state");
+    if (live) { state = live; renderAll(); return; }
+  }
+  state.tuneUp.suggestions = (state.tuneUp?.suggestions || []).filter(s => s.id !== id);
+  renderTuneUp();
+  showToast("Suggestion applied");
+}
+
+async function dismissTuneUp(id) {
+  if (!isDemo) {
+    await api(`/api/tuneup/suggestions/${id}/dismiss`, { method: "POST", body: "{}" });
+  }
+  state.tuneUp.suggestions = (state.tuneUp?.suggestions || []).filter(s => s.id !== id);
+  renderTuneUp();
+  showToast("Suggestion dismissed");
+}
+
+async function clearAutoPrice(ruleKey) {
+  if (!isDemo) {
+    await api(`/api/tuneup/autoprices/${encodeURIComponent(ruleKey)}`, { method: "DELETE" });
+    const live = await api("/api/state");
+    if (live) { state = live; renderSearches(); renderTuneUp(); showToast(`Reset ${ruleKey} to base price`); return; }
+  }
+  state.tuneUp.autoPrices = (state.tuneUp?.autoPrices || []).filter(a => a.ruleKey !== ruleKey);
+  renderTuneUp();
+  showToast(`Reset ${ruleKey} to base price`);
 }
 
 // Watchlist & Stale
@@ -2327,6 +2514,12 @@ async function saveSettings() {
   state.settings.enableTweedehands = document.getElementById("setTweedehands").checked;
   state.settings.enableCoolblue = document.getElementById("setCoolblue").checked;
   state.settings.enableVinted = document.getElementById("setVinted").checked;
+  state.settings.vintedNlBeOnly = document.getElementById("setVintedNlBe").checked;
+  state.settings.enableEbay = document.getElementById("setEbay").checked;
+  state.settings.weeklyTuneUpEnabled = document.getElementById("setWeeklyTuneUp").checked;
+  state.settings.autoApplyPrices = document.getElementById("setAutoApplyPrices").checked;
+  state.settings.weeklyAiAliases = document.getElementById("setWeeklyAiAliases").checked;
+  state.settings.budgetEuros = Math.max(0, Number(document.getElementById("setBudget").value) || 0);
 
   state.settings.aiEnabled = document.getElementById("setAiEnabled").checked;
   state.settings.aiProvider = document.getElementById("setAiProvider").value;

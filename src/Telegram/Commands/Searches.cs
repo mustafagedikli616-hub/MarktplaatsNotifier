@@ -119,10 +119,10 @@ public partial class CommandHandler
             return;
         }
 
-        if (session.SearchList.ContainsQuery(parsed!.Query))
+        if (session.SearchList.ContainsKey(SearchList.MakeKey(parsed!.Query, parsed.Category, parsed.SubCategory)))
         {
             step = "";
-            await session.Telegram.SendText($"⚠️ \"{parsed.Query}\" is already in your list.");
+            await session.Telegram.SendText($"⚠️ \"{parsed.Query}\" is already in your list for that category.");
             return;
         }
 
@@ -285,6 +285,7 @@ public partial class CommandHandler
 
             step = "";
             FlipItem item = session.FlipTracker.AddPurchase(pendingFlipName, buyPrice);
+            session.AdjustBudget(-buyPrice);
             await session.Telegram.SendText(
                 $"🛒 Logged #{item.Id}: <b>{Encode(item.Name)}</b> ({Listing.FormatEuro(item.BuyPrice)}).",
                 parseMode: "HTML");
@@ -306,6 +307,7 @@ public partial class CommandHandler
                 return;
             }
 
+            session.AdjustBudget(-cost);
             await SendFlipDetail(item);
         }
         else if (step == "flip_sold")
@@ -324,6 +326,7 @@ public partial class CommandHandler
                 return;
             }
 
+            session.AdjustBudget(sellPrice);
             await SendSaleCelebration(item);
         }
         else if (step == "watch_target")
@@ -669,9 +672,11 @@ public partial class CommandHandler
         string urgentText = rule.Urgent ? "🚨 ON (fast + loud at night)" : "OFF";
         string categoryText = FormatCategory(rule.Category, rule.SubCategory);
 
+        int effectiveMax = session.AutoPrices.GetEffectiveMaxPrice(rule);
+        string autoNote = effectiveMax != rule.MaxPrice ? $" (auto-tuned: <b>€{effectiveMax}</b>)" : "";
         StringBuilder sb = new StringBuilder();
         sb.AppendLine($"🔎 <b>{Encode(rule.Query)}</b>\n");
-        sb.AppendLine($"💶 Max price: <b>€{rule.MaxPrice}</b>" + (rule.MinPrice > 0 ? $" (min €{rule.MinPrice})" : ""));
+        sb.AppendLine($"💶 Max price: <b>€{rule.MaxPrice}</b>{autoNote}" + (rule.MinPrice > 0 ? $" (min €{rule.MinPrice})" : ""));
         sb.AppendLine($"📂 Category: <b>{Encode(categoryText)}</b>");
         sb.AppendLine($"🚫 Skip words: <code>{Encode(skipText)}</code>");
         sb.Append($"🚨 Urgent: <b>{urgentText}</b>");
@@ -679,9 +684,17 @@ public partial class CommandHandler
         List<string> extraFlags = new List<string>();
         if (rule.Defect) extraFlags.Add("defect");
         if (rule.Bieden) extraFlags.Add("bieden");
+        if (rule.Locked) extraFlags.Add("lock");
         if (rule.Vinted) extraFlags.Add("vinted");
         if (rule.Tweedehands) extraFlags.Add("2dehands");
+        if (rule.Ebay) extraFlags.Add("ebay");
         if (rule.MaxKm > 0) extraFlags.Add($"maxkm={rule.MaxKm}");
+        if (rule.MaxMileage > 0) extraFlags.Add($"maxmileage={rule.MaxMileage}");
+        if (rule.MinYear > 0) extraFlags.Add($"minyear={rule.MinYear}");
+        if (rule.Fuel != "") extraFlags.Add($"fuel={rule.Fuel}");
+        if (rule.Gearbox != "") extraFlags.Add($"gearbox={rule.Gearbox}");
+        if (rule.RequireApk) extraFlags.Add("apk");
+        if (rule.RequireNap) extraFlags.Add("nap");
         if (extraFlags.Count > 0)
         {
             sb.Append($"\n🏷️ Flags: <code>{Encode(string.Join(", ", extraFlags))}</code>");

@@ -102,6 +102,7 @@ public partial class CommandHandler
             }
 
             FlipItem flip = session.FlipTracker.AddPurchase(listing.Title, buyPrice);
+            session.AdjustBudget(-buyPrice);
             await session.Telegram.SendText(
                 $"🛒 Logged purchase #{flip.Id}: <b>{Encode(flip.Name)}</b> for {Listing.FormatEuro(flip.BuyPrice)}.",
                 Telegram.InlineKeyboard(new[] { new[] { Telegram.CallbackButton("💰 Open Flips", "flip:home") } }),

@@ -116,4 +116,219 @@ public static class EventLog
         }
         return zipPath;
     }
+
+    public record EventRecord(DateTime TimestampUtc, string Type, JsonElement Data);
+
+    // Reads recent event records across the last N days (cloning JsonElements so caller can inspect them safely)
+    public static List<EventRecord> ReadRecent(int days)
+    {
+        List<EventRecord> records = new List<EventRecord>();
+        days = Math.Clamp(days, 1, 60);
+        List<string> lines = new List<string>();
+
+        lock (WriteLock)
+        {
+            if (string.IsNullOrEmpty(folder) || !Directory.Exists(folder))
+            {
+                return records;
+            }
+
+            for (int i = days - 1; i >= 0; i--)
+            {
+                string file = Path.Combine(folder, $"{DateTime.Now.AddDays(-i):yyyy-MM-dd}.jsonl");
+                if (!File.Exists(file))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    lines.AddRange(File.ReadAllLines(file));
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        foreach (string line in lines)
+        {
+            if (string.IsNullOrWhiteSpace(line))
+            {
+                continue;
+            }
+
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(line);
+                JsonElement root = doc.RootElement;
+                string type = root.TryGetProperty("type", out JsonElement tEl) && tEl.ValueKind == JsonValueKind.String
+                    ? tEl.GetString() ?? ""
+                    : "";
+                if (type == "" || !root.TryGetProperty("data", out JsonElement dataEl))
+                {
+                    continue;
+                }
+
+                DateTime ts = DateTime.UtcNow;
+                if (root.TryGetProperty("t", out JsonElement tsEl) && tsEl.ValueKind == JsonValueKind.String)
+                {
+                    DateTime.TryParse(tsEl.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal, out ts);
+                }
+
+                records.Add(new EventRecord(ts, type, dataEl.Clone()));
+            }
+            catch
+            {
+            }
+        }
+
+        return records;
+    }
+
+    // Looks up metadata for a previously sent alert ID from recent JSONL logs (fallback for feedback buttons after restart)
+    public static (string Title, string Search, double Price, int Category, string Source)? FindRecentSent(string itemId, int days = 14)
+    {
+        if (string.IsNullOrWhiteSpace(itemId))
+        {
+            return null;
+        }
+
+        List<EventRecord> recent = ReadRecent(days);
+        for (int i = recent.Count - 1; i >= 0; i--)
+        {
+            EventRecord rec = recent[i];
+            if (rec.Type != "sent")
+            {
+                continue;
+            }
+
+            string id = ReadStr(rec.Data, "id");
+            if (!id.Equals(itemId, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            return (
+                ReadStr(rec.Data, "title"),
+                ReadStr(rec.Data, "search"),
+                ReadDouble(rec.Data, "price"),
+                ReadInt(rec.Data, "category"),
+                ReadStr(rec.Data, "source")
+            );
+        }
+
+        return null;
+    }
+
+    private static DateTime feedbackCacheTime = DateTime.MinValue;
+    private static List<(string Search, bool Good, string Title, double Price)> feedbackCache = new();
+
+    public static void InvalidateFeedbackCache()
+    {
+        lock (WriteLock)
+        {
+            feedbackCacheTime = DateTime.MinValue;
+        }
+    }
+
+    // Returns recent 👍/👎 examples for a search so AiGrader can use few-shot learning
+    public static List<(bool Good, string Title, double Price)> GetFeedbackExamples(
+        string searchQuery,
+        int maxGood = 3,
+        int maxBad = 3,
+        int days = 30)
+    {
+        List<(string Search, bool Good, string Title, double Price)> snapshot;
+        bool needsRefresh;
+        lock (WriteLock)
+        {
+            needsRefresh = DateTime.Now - feedbackCacheTime > TimeSpan.FromMinutes(10);
+            snapshot = feedbackCache;
+        }
+
+        if (needsRefresh)
+        {
+            List<EventRecord> recs = ReadRecent(days);
+            List<(string Search, bool Good, string Title, double Price)> loaded = new();
+            for (int i = recs.Count - 1; i >= 0; i--)
+            {
+                if (recs[i].Type != "feedback")
+                {
+                    continue;
+                }
+
+                string s = ReadStr(recs[i].Data, "search");
+                string t = ReadStr(recs[i].Data, "title");
+                string vote = ReadStr(recs[i].Data, "vote");
+                double p = ReadDouble(recs[i].Data, "price");
+                if (s == "" || t == "")
+                {
+                    continue;
+                }
+
+                loaded.Add((s, vote.Equals("good", StringComparison.OrdinalIgnoreCase), t, p));
+            }
+
+            lock (WriteLock)
+            {
+                feedbackCache = loaded;
+                feedbackCacheTime = DateTime.Now;
+                snapshot = loaded;
+            }
+        }
+
+        string baseQuery = searchQuery.Contains('|')
+            ? searchQuery.Substring(0, searchQuery.IndexOf('|'))
+            : searchQuery;
+
+        List<(bool Good, string Title, double Price)> result = new();
+        int goodCount = 0;
+        int badCount = 0;
+        HashSet<string> seenTitles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var item in snapshot)
+        {
+            string itemBase = item.Search.Contains('|')
+                ? item.Search.Substring(0, item.Search.IndexOf('|'))
+                : item.Search;
+            if (!item.Search.Equals(searchQuery, StringComparison.OrdinalIgnoreCase) &&
+                !itemBase.Equals(baseQuery, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (!seenTitles.Add(item.Title))
+            {
+                continue;
+            }
+
+            if (item.Good && goodCount < maxGood)
+            {
+                result.Add((true, item.Title, item.Price));
+                goodCount++;
+            }
+            else if (!item.Good && badCount < maxBad)
+            {
+                result.Add((false, item.Title, item.Price));
+                badCount++;
+            }
+
+            if (goodCount >= maxGood && badCount >= maxBad)
+            {
+                break;
+            }
+        }
+
+        return result;
+    }
+
+    public static string ReadStr(JsonElement el, string prop) =>
+        el.TryGetProperty(prop, out JsonElement p) && p.ValueKind == JsonValueKind.String ? (p.GetString() ?? "").Trim() : "";
+
+    public static double ReadDouble(JsonElement el, string prop) =>
+        el.TryGetProperty(prop, out JsonElement p) && p.ValueKind == JsonValueKind.Number && p.TryGetDouble(out double v) ? v : 0;
+
+    public static int ReadInt(JsonElement el, string prop) =>
+        el.TryGetProperty(prop, out JsonElement p) && p.ValueKind == JsonValueKind.Number && p.TryGetInt32(out int v) ? v : 0;
 }

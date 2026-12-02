@@ -16,6 +16,8 @@ public partial class CommandHandler
         new { command = "price", description = "Check live market price for an item" },
         new { command = "watchlist", description = "View watched listings" },
         new { command = "profit", description = "Flips and profit tracker" },
+        new { command = "budget", description = "Set or view flip budget" },
+        new { command = "tuneup", description = "Run weekly report & tune-up suggestions" },
         new { command = "settings", description = "Settings, language, filters" },
         new { command = "pause", description = "Pause or snooze notifications" },
         new { command = "export", description = "Export recent event logs as .zip (owner)" },
@@ -64,6 +66,10 @@ public partial class CommandHandler
                 break;
             case "test":
                 await SendTestListing();
+                break;
+            case "tuneup":
+                var (tuHtml, tuMarkup) = await session.TuneUp.BuildSundayTuneUpAsync(session, markWeekSent: false);
+                await session.Telegram.SendText(tuHtml, tuMarkup, parseMode: "HTML");
                 break;
             case "users" when session.IsOwner:
                 await SendUsersMenu(messageId);
@@ -120,7 +126,7 @@ public partial class CommandHandler
             int added = 0;
             foreach (SearchRule template in pack.Rules)
             {
-                if (!session.SearchList.ContainsQuery(template.Query))
+                if (!session.SearchList.ContainsKey(template.Key))
                 {
                     session.SearchList.AddRule(new SearchRule
                     {
@@ -226,7 +232,8 @@ public partial class CommandHandler
             new[]
             {
                 Telegram.CallbackButton("📦 Backup", "menu:backup"),
-                Telegram.CallbackButton(L("🧪 Test Alert", "🧪 Testmelding"), "menu:test")
+                Telegram.CallbackButton("🛠️ Tune-Up", "menu:tuneup"),
+                Telegram.CallbackButton(L("🧪 Test", "🧪 Test"), "menu:test")
             }
         };
 
@@ -300,7 +307,7 @@ public partial class CommandHandler
             "• Send a <code>.zip</code> backup or <code>searches.txt</code> to restore\n\n" +
             "<b>All commands</b>\n" +
             "/menu · /add · /list · /find · /price · /watchlist · /stale · /stats\n" +
-            "/settings · /ai · /block · /profit · /today · /backup\n" +
+            "/settings · /ai · /block · /profit · /budget · /tuneup · /today · /backup\n" +
             "/pause · /snooze 2h · /resume · /status · /test\n" +
             ownerExtra;
     }

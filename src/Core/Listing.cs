@@ -1,7 +1,24 @@
 using System.Globalization;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace MarktplaatsNotifier;
+
+public class RdwVehicleInfo
+{
+    public string Plate { get; set; } = "";
+    public string Brand { get; set; } = "";
+    public string Model { get; set; } = "";
+    public string FirstRegistration { get; set; } = "";
+    public string ApkExpiry { get; set; } = "";
+    public bool ApkExpired { get; set; }
+    public string Insured { get; set; } = "";
+    public string OdometerJudgment { get; set; } = "";
+    public string Fuel { get; set; } = "";
+    public bool WaitingForInspection { get; set; }
+    public bool Exported { get; set; }
+    public string TitleMismatchWarning { get; set; } = "";
+}
 
 public class Listing
 {
@@ -11,7 +28,10 @@ public class Listing
     public string PhotoHash { get; set; } = "";
     public string PriceText { get; set; } = "";
     public double Price { get; set; } = 0;
+    public double EstimatedShipping { get; set; } = 0;
+    public double? EstimatedProfit { get; set; }
     public string City { get; set; } = "";
+    public string CountryCode { get; set; } = "";
     public int DistanceKm { get; set; } = -1;
     public bool CanShip { get; set; } = false;
     public string Date { get; set; } = "";
@@ -26,6 +46,7 @@ public class Listing
     public bool SellerVerified { get; set; } = false;
     public int PhotoCount { get; set; } = 0;
     public string MatchedSearch { get; set; } = "";
+    public string MatchedSearchKey { get; set; } = "";
     public string PriceType { get; set; } = "";
     public int Views { get; set; } = -1;
     public int Saves { get; set; } = -1;
@@ -44,16 +65,39 @@ public class Listing
     public string HintQuestion { get; set; } = "";
     public double TypicalPrice { get; set; } = 0;
     public int TypicalCount { get; set; } = 0;
+    public string LiquidityNote { get; set; } = "";
     public string RepostInfo { get; set; } = "";
+    public bool CrossSellerRepost { get; set; } = false;
     public int CategoryId { get; set; } = 0;
     public string CategoryName { get; set; } = "";
     public string FaultReason { get; set; } = "";
     public string ScamWarning { get; set; } = "";
+    public bool OverBudget { get; set; } = false;
+    public double UserBudget { get; set; } = 0;
     public string AiVerdict { get; set; } = "";
     public string AiReason { get; set; } = "";
     public string AiResale { get; set; } = "";
     public string AiMaxBid { get; set; } = "";
+    public string AiPlate { get; set; } = "";
+    public string AiOpener { get; set; } = "";
     public bool PageDetailsLoaded { get; set; } = false;
+
+    // All Marktplaats attributes stored raw for cars and future category filters
+    public Dictionary<string, string> Attributes { get; set; } =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+    // Parsed car metadata (populated from Attributes or title/description)
+    public int CarYear { get; set; } = 0;
+    public int CarMileageKm { get; set; } = -1;
+    public string CarFuel { get; set; } = "";
+    public string CarGearbox { get; set; } = "";
+    public string LicensePlate { get; set; } = "";
+    public RdwVehicleInfo? RdwInfo { get; set; }
+
+    private static readonly object LoggedAttrKeysLock = new object();
+    private static readonly HashSet<string> LoggedAttrKeyCategories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    private static readonly Regex MileageDigitsRegex = new Regex(@"(\d{1,3}(?:[.\s]\d{3})+|\d{4,6})", RegexOptions.Compiled);
+    private static readonly Regex YearRegex = new Regex(@"\b(19[6-9]\d|20[0-3]\d)\b", RegexOptions.Compiled);
 
     public static string FormatEuro(double amount)
     {
@@ -188,9 +232,9 @@ public class Listing
         ad.Date = ReadStr(json, "date");
         ad.Link = ReadStr(json, "vipUrl");
 
-        if (json.TryGetProperty("attributes", out JsonElement attributes) && attributes.ValueKind == JsonValueKind.Array)
+        void ParseAttributeArray(JsonElement arr)
         {
-            foreach (JsonElement attribute in attributes.EnumerateArray())
+            foreach (JsonElement attribute in arr.EnumerateArray())
             {
                 if (attribute.ValueKind != JsonValueKind.Object)
                 {
@@ -199,6 +243,16 @@ public class Listing
 
                 string key = ReadStr(attribute, "key");
                 string value = ReadStr(attribute, "value");
+                if (value == "" && attribute.TryGetProperty("value", out JsonElement rawVal) && rawVal.ValueKind == JsonValueKind.Number)
+                {
+                    value = rawVal.GetRawText();
+                }
+
+                if (key != "" && value != "")
+                {
+                    ad.Attributes[key] = value;
+                }
+
                 if (key == "delivery")
                 {
                     ad.Delivery = value;
@@ -212,6 +266,22 @@ public class Listing
                     ad.Condition = value;
                 }
             }
+        }
+
+        if (json.TryGetProperty("attributes", out JsonElement attributes) && attributes.ValueKind == JsonValueKind.Array)
+        {
+            ParseAttributeArray(attributes);
+        }
+
+        if (json.TryGetProperty("extendedAttributes", out JsonElement extAttrs) && extAttrs.ValueKind == JsonValueKind.Array)
+        {
+            ParseAttributeArray(extAttrs);
+        }
+
+        if (ad.Attributes.Count > 0)
+        {
+            ad.PopulateCarFieldsFromAttributes();
+            LogAttributeKeysOnce(ad.CategoryId, ad.Attributes.Keys);
         }
 
         if (json.TryGetProperty("imageUrls", out JsonElement images) &&
@@ -245,5 +315,108 @@ public class Listing
         }
 
         return ad;
+    }
+
+    public void PopulateCarFieldsFromAttributes()
+    {
+        if (TryGetAnyAttr(out string yearVal, "constructionYear", "bouwjaar", "year", "modelYear"))
+        {
+            Match ym = YearRegex.Match(yearVal);
+            if (ym.Success && int.TryParse(ym.Groups[1].Value, out int y))
+            {
+                CarYear = y;
+            }
+        }
+
+        if (TryGetAnyAttr(out string kmVal, "mileage", "kilometerstand", "odometer", "kilometers"))
+        {
+            Match km = MileageDigitsRegex.Match(kmVal);
+            if (km.Success)
+            {
+                string digits = km.Groups[1].Value.Replace(".", "").Replace(" ", "");
+                if (int.TryParse(digits, NumberStyles.Integer, CultureInfo.InvariantCulture, out int miles) && miles >= 0)
+                {
+                    CarMileageKm = miles;
+                }
+            }
+        }
+
+        if (TryGetAnyAttr(out string fuelVal, "fuel", "brandstof", "fuelType"))
+        {
+            CarFuel = fuelVal.Trim();
+        }
+
+        if (TryGetAnyAttr(out string gearVal, "transmission", "transmissie", "gearbox", "versnellingsbak"))
+        {
+            CarGearbox = gearVal.Trim();
+        }
+
+        if (TryGetAnyAttr(out string plateVal, "kenteken", "licensePlate", "license_plate"))
+        {
+            string norm = RdwLookup.NormalizePlate(plateVal);
+            if (RdwLookup.IsValidDutchPlate(norm))
+            {
+                LicensePlate = RdwLookup.FormatPlate(norm);
+            }
+        }
+    }
+
+    public bool HasCarInfo => CarYear > 0 || CarMileageKm >= 0 || CarFuel != "" || CarGearbox != "" || LicensePlate != "" || RdwInfo != null;
+
+    public string FormatCarSummaryLine()
+    {
+        List<string> parts = new List<string>();
+        if (CarYear > 0) parts.Add(CarYear.ToString(CultureInfo.InvariantCulture));
+        if (CarMileageKm >= 0)
+        {
+            parts.Add(CarMileageKm.ToString("#,0", CultureInfo.GetCultureInfo("nl-NL")) + " km");
+        }
+        if (CarFuel != "") parts.Add(CarFuel);
+        if (CarGearbox != "") parts.Add(CarGearbox);
+        return parts.Count > 0 ? "🚗 " + string.Join(" · ", parts) : "";
+    }
+
+    private bool TryGetAnyAttr(out string value, params string[] keys)
+    {
+        foreach (string k in keys)
+        {
+            if (Attributes.TryGetValue(k, out string? found) && !string.IsNullOrWhiteSpace(found))
+            {
+                value = found;
+                return true;
+            }
+        }
+
+        value = "";
+        return false;
+    }
+
+    private static void LogAttributeKeysOnce(int categoryId, IEnumerable<string> keys)
+    {
+        List<string> keyList = keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToList();
+        if (keyList.Count == 0)
+        {
+            return;
+        }
+
+        string sig = $"{categoryId}:{string.Join(",", keyList)}";
+        lock (LoggedAttrKeysLock)
+        {
+            if (!LoggedAttrKeyCategories.Add(sig))
+            {
+                return;
+            }
+            if (LoggedAttrKeyCategories.Count > 100)
+            {
+                return;
+            }
+        }
+
+        // Only log when interesting attributes beyond basic condition/delivery appear
+        if (keyList.Any(k => !k.Equals("delivery", StringComparison.OrdinalIgnoreCase) &&
+                             !k.Equals("condition", StringComparison.OrdinalIgnoreCase)))
+        {
+            BotLog.Write($"Discovered attribute keys (cat {categoryId}): {string.Join(", ", keyList)}");
+        }
     }
 }

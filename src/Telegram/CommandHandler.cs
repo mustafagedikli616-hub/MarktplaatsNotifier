@@ -325,6 +325,16 @@ public partial class CommandHandler
         {
             await SendFlipsMenu();
         }
+        else if (text == "/budget" || text.StartsWith("/budget "))
+        {
+            await HandleBudgetCommand(text);
+        }
+        else if (text == "/tuneup")
+        {
+            await session.Telegram.SendText("🛠️ Building weekly report & tune-up suggestions...");
+            var (html, markup) = await session.TuneUp.BuildSundayTuneUpAsync(session, markWeekSent: false);
+            await session.Telegram.SendText(html, markup, parseMode: "HTML");
+        }
         else if (text == "/test")
         {
             await SendTestListing();
@@ -477,6 +487,51 @@ public partial class CommandHandler
             return;
         }
 
+        // Weekly tune-up ✅ / ❌ buttons
+        if (action == "tu" && parts.Length >= 3 && int.TryParse(parts[2], out int tuId))
+        {
+            if (parts[1] == "ok")
+            {
+                string msg = session.TuneUp.ApplySuggestion(session, tuId, out bool ok);
+                await session.Telegram.AnswerCallbackQuery(callbackId, ok ? "Applied ✅" : msg);
+                if (ok)
+                {
+                    await session.Telegram.SendText(msg);
+                }
+            }
+            else
+            {
+                string msg = session.TuneUp.DismissSuggestion(tuId);
+                await session.Telegram.AnswerCallbackQuery(callbackId, msg);
+            }
+            return;
+        }
+
+        // Copy-ready Dutch buyer message button under each alert
+        if (action == "msg" && parts.Length >= 2)
+        {
+            string msgItemId = string.Join(":", parts.Skip(1));
+            SentListingRef? recent = session.GetRecentById(msgItemId);
+            HistoryEntry? hist = session.History.GetById(msgItemId);
+            var logged = recent == null && hist == null ? EventLog.FindRecentSent(msgItemId) : null;
+
+            string title = recent?.Title ?? hist?.Title ?? logged?.Title ?? "";
+            double price = recent != null && recent.Price > 0
+                ? recent.Price
+                : (hist != null && hist.Price > 0 ? hist.Price : (logged?.Price ?? 0));
+            double suggestedOffer = price > 0 ? Math.Round(price * 0.85) : 0;
+            bool canShip = recent?.CanShip ?? true;
+            string hintQ = recent?.HintQuestion ?? "";
+            string aiOpener = recent?.AiOpener ?? "";
+
+            string buyMsg = Filters.BuildBuyMessage(title, price, suggestedOffer, canShip, hintQ, aiOpener);
+            await session.Telegram.AnswerCallbackQuery(callbackId, "Tap the message to copy!");
+            await session.Telegram.SendText(
+                $"💬 <b>{L("Tap to copy message:", "Tik om bericht te kopiëren:")}</b>\n\n<code>{Encode(buyMsg)}</code>",
+                parseMode: "HTML");
+            return;
+        }
+
         // Inline 👍 / 👎 deal feedback buttons
         if (action == "fb" && parts.Length >= 3)
         {
@@ -484,16 +539,28 @@ public partial class CommandHandler
             string fbItemId = string.Join(":", parts.Skip(2));
             HistoryEntry? hist = session.History.GetById(fbItemId);
             SentListingRef? recent = session.GetRecentById(fbItemId);
+            var logged = (hist == null && recent == null) || string.IsNullOrEmpty(hist?.Title ?? recent?.Title)
+                ? EventLog.FindRecentSent(fbItemId)
+                : null;
+
+            string fbTitle = !string.IsNullOrEmpty(hist?.Title) ? hist.Title : (!string.IsNullOrEmpty(recent?.Title) ? recent.Title : (logged?.Title ?? ""));
+            string fbSearch = !string.IsNullOrEmpty(hist?.Search) ? hist.Search : (!string.IsNullOrEmpty(recent?.MatchedSearch) ? recent.MatchedSearch : (logged?.Search ?? ""));
+            double fbPrice = hist != null && hist.Price > 0 ? hist.Price : (recent != null && recent.Price > 0 ? recent.Price : (logged?.Price ?? 0));
+            int fbCategory = hist != null && hist.Category > 0 ? hist.Category : (recent != null && recent.CategoryId > 0 ? recent.CategoryId : (logged?.Category ?? 0));
+            string fbSource = !string.IsNullOrEmpty(recent?.Source) ? recent.Source : (logged?.Source ?? (fbItemId.StartsWith("vinted-") ? "Vinted" : "Marktplaats"));
+
             EventLog.Write("feedback", new
             {
                 user = EventLog.HashUser(session.ChatId),
                 id = fbItemId,
+                source = fbSource,
                 vote,
-                title = hist?.Title ?? recent?.Title ?? "",
-                search = hist?.Search ?? recent?.MatchedSearch ?? "",
-                price = hist != null && hist.Price > 0 ? hist.Price : (recent?.Price ?? 0),
-                category = hist != null && hist.Category > 0 ? hist.Category : (recent?.CategoryId ?? 0)
+                title = fbTitle,
+                search = fbSearch,
+                price = fbPrice,
+                category = fbCategory
             });
+            EventLog.InvalidateFeedbackCache();
             string reply = vote == "good"
                 ? L("👍 Logged as good deal", "👍 Opgeslagen als goede deal")
                 : L("👎 Logged as junk", "👎 Opgeslagen als rommel");
@@ -629,12 +696,13 @@ public partial class CommandHandler
             }
 
             lastDeletedRule = rule;
-            session.SearchList.Remove(rule.Query, out string removedKey);
+            session.SearchList.Remove(rule.Key, out string removedKey);
             if (removedKey != "")
             {
                 session.RemoveWatermark(removedKey);
                 session.Scheduler.Remove(removedKey);
                 session.Stats.Remove(removedKey);
+                session.AutoPrices.RemoveOverride(removedKey);
             }
 
             await session.Telegram.AnswerCallbackQuery(callbackId, $"Removed {rule.Query}");

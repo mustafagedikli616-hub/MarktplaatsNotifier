@@ -17,6 +17,7 @@ public class UserProfileData
 public class SentListingRef
 {
     public string Id { get; set; } = "";
+    public string Source { get; set; } = "Marktplaats";
     public string Title { get; set; } = "";
     public string Link { get; set; } = "";
     public double Price { get; set; }
@@ -25,6 +26,10 @@ public class SentListingRef
     public string SellerName { get; set; } = "";
     public string MatchedSearch { get; set; } = "";
     public int CategoryId { get; set; }
+    public bool CanShip { get; set; }
+    public string HintQuestion { get; set; } = "";
+    public string AiOpener { get; set; } = "";
+    public double TypicalPrice { get; set; }
 }
 
 public class UserSession
@@ -34,12 +39,14 @@ public class UserSession
     private static readonly string[] BackupFileNames =
     {
         "searches.txt", "hints.txt", "settings.json", "blocklist.json",
-        "watchlist.json", "flips.json", "stats.json", "history.txt", "profile.json"
+        "watchlist.json", "flips.json", "stats.json", "history.txt", "profile.json",
+        "auto_prices.json", "aliases.json"
     };
 
     private readonly string token;
     private readonly string seenPath;
     private readonly string profilePath;
+    private readonly string recentSentPath;
     private readonly object seenLock = new object();
     private readonly object watermarkLock = new object();
     private readonly object recentLock = new object();
@@ -66,6 +73,9 @@ public class UserSession
     public Watchlist Watchlist { get; }
     public FlipTracker FlipTracker { get; }
     public SearchStats Stats { get; }
+    public AutoPriceStore AutoPrices { get; }
+    public SoldTracker SoldTracker { get; }
+    public WeeklyTuneUp TuneUp { get; }
     public DailyDigest Digest { get; } = new DailyDigest();
     public ActivityFeed Feed { get; } = new ActivityFeed();
     public AiGrader AiGrader { get; }
@@ -109,15 +119,21 @@ public class UserSession
 
         seenPath = Path.Combine(dataDir, "seen.txt");
         profilePath = Path.Combine(dataDir, "profile.json");
+        recentSentPath = Path.Combine(dataDir, "recent_sent.json");
 
         Telegram = new Telegram(telegramClient, token, chatId);
         SearchList = new SearchList(dataDir);
         Settings = BotSettings.Load(dataDir);
+        // PickupKm is now a first-class setting (default 25 km); sync session.PickupKm from Settings.PickupKm
+        PickupKm = Settings.PickupKm;
         History = new ListingHistory(dataDir);
         Blocklist = new Blocklist(dataDir);
         Watchlist = new Watchlist(dataDir);
         FlipTracker = new FlipTracker(dataDir);
         Stats = new SearchStats(dataDir);
+        AutoPrices = new AutoPriceStore(dataDir);
+        SoldTracker = new SoldTracker(dataDir);
+        TuneUp = new WeeklyTuneUp(dataDir);
         AiGrader = new AiGrader(marktplaatsClient, dataDir);
     }
 
@@ -134,6 +150,10 @@ public class UserSession
         Watchlist.Load();
         FlipTracker.Load();
         Stats.Load();
+        AutoPrices.Load();
+        SoldTracker.Load();
+        TuneUp.Load();
+        LoadRecentSent();
 
         lock (seenLock)
         {
@@ -163,13 +183,29 @@ public class UserSession
 
     public void SaveProfile()
     {
+        Settings.PickupKm = PickupKm;
+        Settings.Save();
+
         lock (profileLock)
         {
             if (IsOwner)
             {
                 string secretsPath = Path.Combine(DataDir, "secrets.txt");
+                List<string> lines = new List<string>
+                {
+                    token, ChatId, Postcode, PickupKm.ToString(CultureInfo.InvariantCulture)
+                };
+                // Preserve any extra lines in secrets.txt (e.g. EBAY_CLIENT_ID / EBAY_CLIENT_SECRET)
+                if (File.Exists(secretsPath))
+                {
+                    string[] existing = File.ReadAllLines(secretsPath);
+                    for (int i = 4; i < existing.Length; i++)
+                    {
+                        lines.Add(existing[i]);
+                    }
+                }
                 string tempSecrets = secretsPath + ".tmp";
-                File.WriteAllLines(tempSecrets, new[] { token, ChatId, Postcode, PickupKm.ToString(CultureInfo.InvariantCulture) });
+                File.WriteAllLines(tempSecrets, lines);
                 File.Move(tempSecrets, secretsPath, overwrite: true);
                 return;
             }
@@ -186,6 +222,18 @@ public class UserSession
             File.WriteAllText(tempPath, JsonSerializer.Serialize(profile, JsonOptions));
             File.Move(tempPath, profilePath, overwrite: true);
         }
+    }
+
+    // Automatically updates remaining budget when purchases, parts, or sales are logged in FlipTracker
+    public void AdjustBudget(double deltaEuros)
+    {
+        if (Settings.BudgetEuros <= 0)
+        {
+            return;
+        }
+
+        Settings.BudgetEuros = Math.Max(0, Math.Round(Settings.BudgetEuros + deltaEuros, 2));
+        Settings.Save();
     }
 
     public bool HasSeen(string itemId)
@@ -282,6 +330,7 @@ public class UserSession
         SentListingRef info = new SentListingRef
         {
             Id = ad.Id,
+            Source = ad.Source,
             Title = ad.Title,
             Link = ad.Link.StartsWith("http", StringComparison.OrdinalIgnoreCase)
                 ? ad.Link
@@ -291,7 +340,11 @@ public class UserSession
             BidCount = ad.BidCount,
             SellerName = ad.SellerName,
             MatchedSearch = ad.MatchedSearch,
-            CategoryId = ad.CategoryId
+            CategoryId = ad.CategoryId,
+            CanShip = ad.CanShip,
+            HintQuestion = ad.HintQuestion,
+            AiOpener = ad.AiOpener,
+            TypicalPrice = ad.TypicalPrice
         };
 
         lock (recentLock)
@@ -320,6 +373,60 @@ public class UserSession
                     RecentByMessageId.Remove(oldestMsg);
                 }
             }
+
+            SaveRecentSentUnlocked();
+        }
+    }
+
+    private void LoadRecentSent()
+    {
+        lock (recentLock)
+        {
+            if (!File.Exists(recentSentPath))
+            {
+                return;
+            }
+
+            try
+            {
+                List<SentListingRef>? loaded = JsonSerializer.Deserialize<List<SentListingRef>>(File.ReadAllText(recentSentPath));
+                if (loaded == null)
+                {
+                    return;
+                }
+
+                foreach (SentListingRef item in loaded.TakeLast(500))
+                {
+                    if (!string.IsNullOrWhiteSpace(item.Id))
+                    {
+                        if (!RecentById.ContainsKey(item.Id))
+                        {
+                            recentIdOrder.Enqueue(item.Id);
+                        }
+                        RecentById[item.Id] = item;
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private void SaveRecentSentUnlocked()
+    {
+        try
+        {
+            List<SentListingRef> list = recentIdOrder
+                .Where(id => RecentById.ContainsKey(id))
+                .Select(id => RecentById[id])
+                .ToList();
+            string tmp = recentSentPath + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(list));
+            File.Move(tmp, recentSentPath, overwrite: true);
+        }
+        catch
+        {
         }
     }
 
@@ -438,11 +545,17 @@ public class UserSession
             }
 
             Settings.ReloadFromDisk();
+            PickupKm = Settings.PickupKm;
             Blocklist.Load();
             Watchlist.Load();
             FlipTracker.Load();
             Stats.Load();
             History.Load();
+            AutoPrices.Load();
+            if (IsOwner)
+            {
+                Filters.LoadCustomAliases(DataDir);
+            }
             return true;
         }
         catch (Exception ex)
@@ -458,6 +571,8 @@ public class UserSession
         {
             History.Save();
             Stats.Save();
+            SoldTracker.Save();
+            TuneUp.Save();
         }
         catch
         {

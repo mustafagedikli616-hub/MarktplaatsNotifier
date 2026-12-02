@@ -23,6 +23,8 @@ public class SearchStats
     private readonly object syncLock = new object();
     private readonly Dictionary<string, SearchStatEntry> stats =
         new Dictionary<string, SearchStatEntry>(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, List<double>> speedMinutesBySource =
+        new Dictionary<string, List<double>>(StringComparer.OrdinalIgnoreCase);
     private DateTime lastSave = DateTime.Now;
 
     public SearchStats(string? dataDir = null)
@@ -127,9 +129,66 @@ public class SearchStats
         lock (syncLock) { stats.Remove(query); }
     }
 
+    public void RecordAlertSpeed(string source, double delayMinutes)
+    {
+        if (string.IsNullOrWhiteSpace(source) || delayMinutes < 0 || delayMinutes > 1440)
+        {
+            return;
+        }
+
+        lock (syncLock)
+        {
+            if (!speedMinutesBySource.TryGetValue(source, out List<double>? list))
+            {
+                list = new List<double>();
+                speedMinutesBySource[source] = list;
+            }
+
+            list.Add(Math.Round(delayMinutes, 1));
+            if (list.Count > 200)
+            {
+                list.RemoveRange(0, list.Count - 200);
+            }
+        }
+    }
+
+    public Dictionary<string, (double MedianMin, int Samples)> GetSourceSpeedMedians()
+    {
+        Dictionary<string, (double, int)> res = new Dictionary<string, (double, int)>(StringComparer.OrdinalIgnoreCase);
+        lock (syncLock)
+        {
+            foreach (var kv in speedMinutesBySource)
+            {
+                if (kv.Value.Count == 0)
+                {
+                    continue;
+                }
+
+                List<double> sorted = kv.Value.OrderBy(x => x).ToList();
+                res[kv.Key] = (sorted[sorted.Count / 2], sorted.Count);
+            }
+        }
+
+        return res;
+    }
+
     public SearchStatEntry? GetFor(string query)
     {
-        lock (syncLock) { return stats.GetValueOrDefault(query); }
+        lock (syncLock)
+        {
+            if (stats.TryGetValue(query, out SearchStatEntry? exact))
+            {
+                return exact;
+            }
+
+            if (query.Contains('|'))
+            {
+                string baseQ = query.Substring(0, query.IndexOf('|'));
+                return stats.GetValueOrDefault(baseQ);
+            }
+
+            return null;
+        }
     }
 
     public string BuildReport(IEnumerable<string> activeSearches)
@@ -204,6 +263,16 @@ public class SearchStats
         else if (top.Count == 0 && noisy.Count == 0)
         {
             sb.AppendLine("Not enough data yet. Check back after the bot runs for a bit.");
+        }
+
+        Dictionary<string, (double MedianMin, int Samples)> speeds = GetSourceSpeedMedians();
+        if (speeds.Count > 0)
+        {
+            sb.AppendLine("\n⚡ Median alert speed (post → Telegram):");
+            foreach (var kv in speeds.OrderBy(k => k.Value.MedianMin))
+            {
+                sb.AppendLine($"• {kv.Key}: {kv.Value.MedianMin:0.0} min ({kv.Value.Samples} alerts)");
+            }
         }
 
         return sb.ToString().TrimEnd();

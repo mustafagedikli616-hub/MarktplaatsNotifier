@@ -55,15 +55,16 @@ public class SearchScheduler
             int idx = 0;
             foreach (SearchRule rule in rules)
             {
-                if (rule.Category == "" || nextCheck.ContainsKey(rule.Query))
+                string key = rule.Key;
+                if (rule.Category == "" || nextCheck.ContainsKey(key))
                 {
                     continue;
                 }
 
                 // Spread initial backup checks between ~4 min and ~22 min with jitter
                 double delaySec = ApplyJitter(240 + (idx % 24) * 45);
-                nextCheck[rule.Query] = DateTime.Now.AddSeconds(delaySec);
-                waitSeconds[rule.Query] = FirehoseBackupMinSeconds;
+                nextCheck[key] = DateTime.Now.AddSeconds(delaySec);
+                waitSeconds[key] = FirehoseBackupMinSeconds;
                 idx++;
             }
         }

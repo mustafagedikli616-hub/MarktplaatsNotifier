@@ -7,6 +7,40 @@ namespace MarktplaatsNotifier;
 
 public partial class CommandHandler
 {
+    private async Task HandleBudgetCommand(string text)
+    {
+        string arg = text.Length > 7 ? text.Substring(7).Trim() : "";
+        if (arg == "")
+        {
+            double openInvested = session.FlipTracker.OpenItems.Sum(i => i.TotalCost);
+            string status = session.Settings.BudgetEuros > 0
+                ? $"👛 <b>Available flip budget:</b> <b>{Listing.FormatEuro(session.Settings.BudgetEuros)}</b>\n📦 Currently invested in open inventory: {Listing.FormatEuro(openInvested)}\n\nAlerts priced above your budget get a <code>💸 Over budget</code> tag.\nBudget auto-updates when you log /bought, /parts, and /sold.\n\nSet a new budget with <code>/budget 400</code> or turn off with <code>/budget off</code>."
+                : $"👛 <b>Budget awareness is OFF.</b>\n📦 Open inventory invested: {Listing.FormatEuro(openInvested)}\n\nEnable it with e.g. <code>/budget 500</code> — alerts above your remaining budget will show a <code>💸 Over budget</code> tag.";
+            await session.Telegram.SendText(status, HomeButtonMarkup(), parseMode: "HTML");
+            return;
+        }
+
+        if (arg.Equals("off", StringComparison.OrdinalIgnoreCase) || arg == "0")
+        {
+            session.Settings.BudgetEuros = 0;
+            session.Settings.Save();
+            await session.Telegram.SendText("👛 Budget tagging turned OFF.");
+            return;
+        }
+
+        if (!TryParseEuro(arg, out double amount) || amount < 0)
+        {
+            await session.Telegram.SendText("❌ Use <code>/budget 500</code> or <code>/budget off</code>.", parseMode: "HTML");
+            return;
+        }
+
+        session.Settings.BudgetEuros = Math.Round(amount, 2);
+        session.Settings.Save();
+        await session.Telegram.SendText(
+            $"👛 Budget set to <b>{Listing.FormatEuro(session.Settings.BudgetEuros)}</b>. Alerts above this will be tagged 💸 Over budget, and /bought / /parts / /sold will auto-update it.",
+            parseMode: "HTML");
+    }
+
     private async Task HandleBoughtCommand(string text)
     {
         string rest = text.Length > 7 ? text.Substring(7).Trim() : "";
@@ -27,8 +61,10 @@ public partial class CommandHandler
         }
 
         FlipItem item = session.FlipTracker.AddPurchase(parts[0], price);
+        session.AdjustBudget(-price);
+        string budgetNote = session.Settings.BudgetEuros > 0 ? $"\n👛 Budget left: {Listing.FormatEuro(session.Settings.BudgetEuros)}" : "";
         await session.Telegram.SendText(
-            $"🛒 Logged #{item.Id}: <b>{Encode(item.Name)}</b> bought for {Listing.FormatEuro(item.BuyPrice)}.",
+            $"🛒 Logged #{item.Id}: <b>{Encode(item.Name)}</b> bought for {Listing.FormatEuro(item.BuyPrice)}.{budgetNote}",
             Telegram.InlineKeyboard(new[] { new[] { Telegram.CallbackButton("💰 Open Flips", "flip:home") } }),
             parseMode: "HTML");
     }
@@ -49,6 +85,7 @@ public partial class CommandHandler
             return;
         }
 
+        session.AdjustBudget(-cost);
         await session.Telegram.SendText(
             $"🔧 Added {Listing.FormatEuro(cost)} parts to #{item.Id} <b>{Encode(item.Name)}</b> (total cost: {Listing.FormatEuro(item.TotalCost)}).",
             parseMode: "HTML");
@@ -70,6 +107,7 @@ public partial class CommandHandler
             return;
         }
 
+        session.AdjustBudget(sellPrice);
         await SendSaleCelebration(item);
     }
     private async Task SendSaleCelebration(FlipItem item)

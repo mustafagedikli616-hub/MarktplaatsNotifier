@@ -23,10 +23,29 @@ public class VintedSource
         @",\s*Staat:\s*([^,]+)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
+    private static readonly Regex CountryCodeRegex = new Regex(
+        @"""(?:country_iso_code|country_code)""\s*:\s*""([A-Z]{2})""",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex CountryTitleRegex = new Regex(
+        @"""(?:country_title_local|country_title)""\s*:\s*""([^""]+)""",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    // High-confidence non-NL/BE listing markers so we can skip obvious FR/ES/IT/PT/PL ads without fetching item HTML
+    private static readonly (string Lang, Regex Pattern)[] ForeignLanguageMarkers =
+    {
+        ("FR", new Regex(@"\b(?:comme neuf|tr[eè]s bon [eé]tat|en bon [eé]tat|bon [eé]tat|[eé]tat neuf|fonctionne parfaitement|jamais utilis[eé]|bo[iî]te d['’]origine|pour pi[eè]ces|ne s['’]allume plus|avec chargeur|sans chargeur|manette|vends|vend)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("ES", new Regex(@"\b(?:vendo|en perfecto estado|muy buen estado|buen estado|como nuevo|sin usar|funciona perfectamente|para piezas|con caja|pantalla rota)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("IT", new Regex(@"\b(?:ottime condizioni|buone condizioni|come nuovo|perfettamente funzionante|senza scatola|per pezzi|non si accende)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("PT", new Regex(@"\b(?:como novo|bom estado|a funcionar|sem caixa)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("PL", new Regex(@"\b(?:stan bardzo dobry|stan idealny|w pe[lł]ni sprawny|uszkodzony)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase))
+    };
+
     private DateTime lastFetch = DateTime.MinValue;
     private DateTime blockedUntil = DateTime.MinValue;
     private readonly Dictionary<string, DateTime> lastCheckPerQuery = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, HashSet<string>> seenPerQuery = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> itemCountryCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
     public async Task<(string Query, List<Listing> NewAds)> FetchNextDueAsync(
         HttpClient client,
@@ -205,20 +224,124 @@ public class VintedSource
                 Title = title,
                 Description = string.Join(" · ", descParts),
                 Price = price,
+                EstimatedShipping = totalWithProtection > price ? Math.Round(totalWithProtection - price + 3.99, 2) : 4.50,
                 PriceType = "FIXED",
                 PriceText = price > 0 ? Listing.FormatEuro(price) : "Vinted",
                 Condition = condition,
+                CountryCode = ParseItemCountryFromHtml(chunk),
                 City = "Vinted EU",
                 Delivery = "Verzenden via Vinted",
                 CanShip = true,
                 SellerName = "Vinted seller",
                 SellerType = "CONSUMER",
                 Photo = photo,
+                PhotoCount = photo != "" ? 1 : 0,
                 Link = "https://www.vinted.nl" + href
             });
         }
 
         return ads;
+    }
+
+    public static bool IsNlOrBe(string countryCode)
+    {
+        return countryCode.Equals("NL", StringComparison.OrdinalIgnoreCase) ||
+               countryCode.Equals("BE", StringComparison.OrdinalIgnoreCase);
+    }
+
+    // Cheap pre-filter before fetching Vinted item HTML: flags obvious FR/ES/IT/PT/PL listings by title/description phrasing.
+    public static string DetectNonNlBeLanguage(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return "";
+        }
+
+        foreach (var (lang, pattern) in ForeignLanguageMarkers)
+        {
+            if (pattern.IsMatch(text))
+            {
+                return lang;
+            }
+        }
+
+        return "";
+    }
+
+    public static string ParseItemCountryFromHtml(string html)
+    {
+        if (string.IsNullOrEmpty(html))
+        {
+            return "";
+        }
+
+        Match codeMatch = CountryCodeRegex.Match(html);
+        if (codeMatch.Success)
+        {
+            return codeMatch.Groups[1].Value.ToUpperInvariant();
+        }
+
+        Match titleMatch = CountryTitleRegex.Match(html);
+        if (titleMatch.Success)
+        {
+            string title = titleMatch.Groups[1].Value.Trim().ToLowerInvariant();
+            if (title.Contains("nederland") || title.Contains("netherlands")) return "NL";
+            if (title.Contains("belgi")) return "BE";
+            if (title.Contains("france") || title.Contains("frankrijk")) return "FR";
+            if (title.Contains("ital")) return "IT";
+            if (title.Contains("esp") || title.Contains("spanje") || title.Contains("spain")) return "ES";
+            if (title.Contains("portug")) return "PT";
+            if (title.Contains("deutsch") || title.Contains("duits") || title.Contains("germany")) return "DE";
+            if (title.Contains("pol")) return "PL";
+        }
+
+        return "";
+    }
+
+    public async Task<string> FetchItemCountryAsync(HttpClient client, string itemId, string itemUrl)
+    {
+        if (itemCountryCache.TryGetValue(itemId, out string? cached))
+        {
+            return cached;
+        }
+
+        if (DateTime.Now < blockedUntil || string.IsNullOrWhiteSpace(itemUrl))
+        {
+            return "";
+        }
+
+        try
+        {
+            using HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Get, itemUrl);
+            req.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+            req.Headers.TryAddWithoutValidation("Accept-Language", "nl-NL,nl;q=0.9,en;q=0.8");
+            req.Headers.TryAddWithoutValidation("Referer", "https://www.vinted.nl/");
+
+            using HttpResponseMessage resp = await client.SendAsync(req);
+            if (resp.StatusCode == HttpStatusCode.Forbidden || resp.StatusCode == HttpStatusCode.TooManyRequests)
+            {
+                blockedUntil = DateTime.Now.AddMinutes(30);
+                return "";
+            }
+
+            if (!resp.IsSuccessStatusCode)
+            {
+                return "";
+            }
+
+            string html = await resp.Content.ReadAsStringAsync();
+            string country = ParseItemCountryFromHtml(html);
+            if (itemCountryCache.Count > 2000)
+            {
+                itemCountryCache.Clear();
+            }
+            itemCountryCache[itemId] = country;
+            return country;
+        }
+        catch
+        {
+            return "";
+        }
     }
 
     private SearchRule? PickDueRule(IReadOnlyList<SearchRule> rules, TimeSpan perQueryInterval)
