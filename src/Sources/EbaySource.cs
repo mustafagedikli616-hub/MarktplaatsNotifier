@@ -6,14 +6,35 @@ using System.Text.Json;
 
 namespace MarktplaatsNotifier;
 
+public class EbayQuotaState
+{
+    public string QuotaDay { get; set; } = "";
+    public int CallsToday { get; set; }
+    public int ApiLimit { get; set; }
+    public int ApiRemaining { get; set; } = -1;
+    public DateTime ApiResetUtc { get; set; } = DateTime.MinValue;
+    public DateTime LastSyncedUtc { get; set; } = DateTime.MinValue;
+}
+
 // Polls eBay.de via the official eBay Browse API (Buy It Now, shipping to NL, newest first).
 // Designed for parts/components searches flagged with 'ebay'; shipping cost is counted into ad.Price.
-public class EbaySource
+public class EbaySource : IListingSource
 {
+    public string Name => "eBay.de";
+    public bool IsEnabledFor(BotSettings settings) => settings.EnableEbay && IsConfigured;
+    public string HealthSummary => !IsConfigured
+        ? "unconfigured"
+        : (DateTime.Now < blockedUntil
+            ? $"paused until {blockedUntil:HH:mm}"
+            : $"{CallsToday}/{maxDailyCalls} safe ({SafeCallsRemaining} left)");
     private const string TokenEndpoint = "https://api.ebay.com/identity/v1/oauth2/token";
     private const string SearchEndpoint = "https://api.ebay.com/buy/browse/v1/item_summary/search";
+    private const string AnalyticsRateLimitEndpoint = "https://api.ebay.com/developer/analytics/v1_beta/rate_limit?api_name=browse";
     private const string BrowseScope = "https://api.ebay.com/oauth/api_scope";
-    private const int DefaultMaxDailyCalls = 4500; // Safety cap under eBay's 5,000/day free Browse API quota (25s gap = max ~3,456/day)
+    // Hard safety cap: leaves a 600-call buffer under eBay's 5,000/day free Browse API limit so we NEVER hit 5,000.
+    public const int DefaultMaxDailyCalls = 4400;
+    public const int HardApiRemainingFloor = 600;
+    private static readonly TimeZoneInfo EbayQuotaTimeZone = ResolvePacificTimeZone();
 
     private string clientId;
     private string clientSecret;
@@ -24,18 +45,36 @@ public class EbaySource
     private DateTime tokenExpiresAt = DateTime.MinValue;
     private DateTime lastFetch = DateTime.MinValue;
     private DateTime blockedUntil = DateTime.MinValue;
-    private DateOnly callsDate = DateOnly.FromDateTime(DateTime.Now);
+    private DateOnly callsDate = CurrentEbayQuotaDayUtc(DateTime.UtcNow);
     private int callsToday = 0;
+    private int apiLimit = 5000;
+    private int apiRemaining = -1;
+    private DateTime apiResetUtc = DateTime.MinValue;
+    private DateTime lastAnalyticsSyncUtc = DateTime.MinValue;
+    private bool quotaCapLogged = false;
+    private string quotaFilePath = "";
+
+    private int lastSlotCount = 0;
+    private int lastCategorySlotCount = 0;
+    private int lastUnmappedSlotCount = 0;
 
     private readonly Dictionary<string, DateTime> lastCheckPerQuery =
         new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> emptyStreakPerSlot =
+        new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
     // Per-search memory of returned IDs; persisted by Program so restarts don't go quiet.
     public QuerySeenCache Seen { get; } = new QuerySeenCache();
 
-    public bool IsConfigured => clientId != "" && clientSecret != "";
+    public bool IsConfigured
+    {
+        get { lock (stateLock) { return clientId != "" && clientSecret != ""; } }
+    }
 
     // Masked App ID for status messages, e.g. "Mustafa-Mar…-PRD-1a2b".
-    public string MaskedClientId => MaskKey(clientId);
+    public string MaskedClientId
+    {
+        get { lock (stateLock) { return MaskKey(clientId); } }
+    }
 
     public static string MaskKey(string key)
     {
@@ -54,7 +93,7 @@ public class EbaySource
         {
             lock (stateLock)
             {
-                RolloverDayUnlocked();
+                RolloverDayUnlocked(DateTime.UtcNow);
                 return callsToday;
             }
         }
@@ -62,11 +101,410 @@ public class EbaySource
 
     public int MaxDailyCalls => maxDailyCalls;
 
+    public int SafeCallsRemaining
+    {
+        get
+        {
+            lock (stateLock)
+            {
+                DateTime utcNow = DateTime.UtcNow;
+                RolloverDayUnlocked(utcNow);
+                int localLeft = Math.Max(0, maxDailyCalls - callsToday);
+                if (apiRemaining >= 0 && (apiResetUtc == DateTime.MinValue || utcNow < apiResetUtc))
+                {
+                    int apiLeft = Math.Max(0, apiRemaining - HardApiRemainingFloor);
+                    return Math.Min(localLeft, apiLeft);
+                }
+                return localLeft;
+            }
+        }
+    }
+
+    public int ApiRemaining
+    {
+        get { lock (stateLock) { RolloverDayUnlocked(DateTime.UtcNow); return apiRemaining; } }
+    }
+
+    public int ApiLimit
+    {
+        get { lock (stateLock) { return apiLimit; } }
+    }
+
+    public DateTime ResetAtUtc
+    {
+        get
+        {
+            lock (stateLock)
+            {
+                DateTime utcNow = DateTime.UtcNow;
+                RolloverDayUnlocked(utcNow);
+                return apiResetUtc > utcNow ? apiResetUtc : NextEbayResetUtc(utcNow);
+            }
+        }
+    }
+
+    public int LastSlotCount { get { lock (stateLock) { return lastSlotCount; } } }
+    public int LastCategorySlotCount { get { lock (stateLock) { return lastCategorySlotCount; } } }
+    public int LastUnmappedSlotCount { get { lock (stateLock) { return lastUnmappedSlotCount; } } }
+
     public EbaySource(string clientId, string clientSecret, int maxDailyCalls = DefaultMaxDailyCalls)
     {
         this.clientId = (clientId ?? "").Trim();
         this.clientSecret = (clientSecret ?? "").Trim();
-        this.maxDailyCalls = Math.Max(100, maxDailyCalls);
+        this.maxDailyCalls = Math.Clamp(maxDailyCalls, 100, DefaultMaxDailyCalls);
+    }
+
+    // eBay Browse API daily quotas reset at midnight US Pacific Time (America/Los_Angeles = 08:00 UTC PST / 07:00 UTC PDT).
+    public static DateOnly CurrentEbayQuotaDayUtc(DateTime utcNow)
+    {
+        DateTime utc = utcNow.Kind == DateTimeKind.Utc ? utcNow : utcNow.ToUniversalTime();
+        DateTime pacific = TimeZoneInfo.ConvertTimeFromUtc(utc, EbayQuotaTimeZone);
+        return DateOnly.FromDateTime(pacific);
+    }
+
+    public static DateTime NextEbayResetUtc(DateTime utcNow)
+    {
+        DateTime utc = utcNow.Kind == DateTimeKind.Utc ? utcNow : utcNow.ToUniversalTime();
+        DateTime pacific = TimeZoneInfo.ConvertTimeFromUtc(utc, EbayQuotaTimeZone);
+        DateTime nextMidnightLocal = pacific.Date.AddDays(1);
+        return TimeZoneInfo.ConvertTimeToUtc(nextMidnightLocal, EbayQuotaTimeZone);
+    }
+
+    public void LoadQuota(string path)
+    {
+        lock (stateLock)
+        {
+            quotaFilePath = path;
+            if (!File.Exists(path))
+            {
+                return;
+            }
+
+            try
+            {
+                EbayQuotaState? saved = JsonSerializer.Deserialize<EbayQuotaState>(File.ReadAllText(path));
+                if (saved == null)
+                {
+                    return;
+                }
+
+                DateTime utcNow = DateTime.UtcNow;
+                DateOnly currentDay = CurrentEbayQuotaDayUtc(utcNow);
+                if (DateOnly.TryParse(saved.QuotaDay, CultureInfo.InvariantCulture, DateTimeStyles.None, out DateOnly savedDay) &&
+                    savedDay == currentDay)
+                {
+                    callsDate = savedDay;
+                    callsToday = Math.Max(0, saved.CallsToday);
+                    if (saved.ApiLimit > 0) apiLimit = saved.ApiLimit;
+                    if (saved.ApiResetUtc > utcNow && saved.ApiRemaining >= 0)
+                    {
+                        apiRemaining = saved.ApiRemaining;
+                        apiResetUtc = saved.ApiResetUtc;
+                        lastAnalyticsSyncUtc = saved.LastSyncedUtc;
+                    }
+                    BotLog.Write($"Restored eBay quota state: {callsToday}/{maxDailyCalls} safe cap (resets {ResetAtUtc.ToLocalTime():HH:mm}).");
+                }
+            }
+            catch (Exception ex)
+            {
+                BotLog.Write($"Couldn't read ebay_quota.json: {ex.Message}");
+            }
+        }
+    }
+
+    public void SaveQuota(string? path = null)
+    {
+        EbayQuotaState snapshot;
+        string targetPath;
+        lock (stateLock)
+        {
+            targetPath = !string.IsNullOrEmpty(path) ? path : quotaFilePath;
+            if (string.IsNullOrEmpty(targetPath))
+            {
+                return;
+            }
+
+            DateTime utcNow = DateTime.UtcNow;
+            RolloverDayUnlocked(utcNow);
+            snapshot = new EbayQuotaState
+            {
+                QuotaDay = callsDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                CallsToday = callsToday,
+                ApiLimit = apiLimit,
+                ApiRemaining = apiRemaining,
+                ApiResetUtc = apiResetUtc,
+                LastSyncedUtc = lastAnalyticsSyncUtc
+            };
+        }
+
+        try
+        {
+            string? dir = Path.GetDirectoryName(targetPath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+            string tmp = targetPath + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(snapshot));
+            File.Move(tmp, targetPath, overwrite: true);
+        }
+        catch
+        {
+        }
+    }
+
+    // Queries eBay's Developer Analytics API (separate quota from Browse API) to sync the real remaining count & reset timestamp.
+    public async Task<bool> SyncRateLimitAsync(HttpClient client, bool force = false)
+    {
+        if (!IsConfigured)
+        {
+            return false;
+        }
+
+        lock (stateLock)
+        {
+            if (!force && DateTime.UtcNow - lastAnalyticsSyncUtc < TimeSpan.FromMinutes(30))
+            {
+                return false;
+            }
+        }
+
+        try
+        {
+            string? token = await GetAccessTokenAsync(client);
+            if (string.IsNullOrEmpty(token))
+            {
+                return false;
+            }
+
+            using HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Get, AnalyticsRateLimitEndpoint);
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            req.Headers.TryAddWithoutValidation("Accept", "application/json");
+
+            using HttpResponseMessage resp = await client.SendAsync(req);
+            if (!resp.IsSuccessStatusCode)
+            {
+                lock (stateLock)
+                {
+                    lastAnalyticsSyncUtc = DateTime.UtcNow;
+                }
+                return false;
+            }
+
+            string json = await resp.Content.ReadAsStringAsync();
+            if (!ParseAnalyticsRateLimitJson(json, out int limit, out int remaining, out DateTime resetUtc))
+            {
+                lock (stateLock)
+                {
+                    lastAnalyticsSyncUtc = DateTime.UtcNow;
+                }
+                return false;
+            }
+
+            lock (stateLock)
+            {
+                DateTime utcNow = DateTime.UtcNow;
+                RolloverDayUnlocked(utcNow);
+                apiLimit = limit;
+                apiRemaining = remaining;
+                apiResetUtc = resetUtc;
+                lastAnalyticsSyncUtc = utcNow;
+                int usedOnEbay = Math.Max(0, limit - remaining);
+                if (usedOnEbay > callsToday)
+                {
+                    callsToday = usedOnEbay;
+                }
+            }
+
+            SaveQuota();
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static bool ParseAnalyticsRateLimitJson(string json, out int limit, out int remaining, out DateTime resetUtc)
+    {
+        limit = 0;
+        remaining = -1;
+        resetUtc = DateTime.MinValue;
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(json);
+            if (!doc.RootElement.TryGetProperty("rateLimits", out JsonElement rateLimits) ||
+                rateLimits.ValueKind != JsonValueKind.Array)
+            {
+                return false;
+            }
+
+            int bestRemaining = int.MaxValue;
+            int bestLimit = 0;
+            DateTime bestReset = DateTime.MinValue;
+
+            foreach (JsonElement api in rateLimits.EnumerateArray())
+            {
+                string apiName = ReadStr(api, "apiName");
+                if (apiName != "" && !apiName.Contains("browse", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (!api.TryGetProperty("resources", out JsonElement resources) ||
+                    resources.ValueKind != JsonValueKind.Array)
+                {
+                    continue;
+                }
+
+                foreach (JsonElement res in resources.EnumerateArray())
+                {
+                    if (!res.TryGetProperty("rates", out JsonElement rates) ||
+                        rates.ValueKind != JsonValueKind.Array)
+                    {
+                        continue;
+                    }
+
+                    foreach (JsonElement rate in rates.EnumerateArray())
+                    {
+                        if (!rate.TryGetProperty("limit", out JsonElement limEl) || !limEl.TryGetInt32(out int lim) || lim <= 0)
+                        {
+                            continue;
+                        }
+                        if (!rate.TryGetProperty("remaining", out JsonElement remEl) || !remEl.TryGetInt32(out int rem) || rem < 0)
+                        {
+                            continue;
+                        }
+
+                        DateTime parsedReset = DateTime.MinValue;
+                        string resetStr = ReadStr(rate, "reset");
+                        if (resetStr != "" &&
+                            DateTimeOffset.TryParse(resetStr, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out DateTimeOffset dto))
+                        {
+                            parsedReset = dto.UtcDateTime;
+                        }
+
+                        // Prefer the strictest daily quota bucket (lowest remaining)
+                        if (rem < bestRemaining)
+                        {
+                            bestRemaining = rem;
+                            bestLimit = lim;
+                            bestReset = parsedReset;
+                        }
+                    }
+                }
+            }
+
+            if (bestLimit > 0 && bestRemaining < int.MaxValue)
+            {
+                limit = bestLimit;
+                remaining = bestRemaining;
+                resetUtc = bestReset;
+                return true;
+            }
+        }
+        catch
+        {
+        }
+
+        return false;
+    }
+
+    // Smart day/night + dynamic budget glide pacing:
+    // Daytime (16h): 16s = max 3,600 calls · Nighttime (8h): 60s = max 480 calls -> ~4,080/day total (well under 5,000!).
+    // If safe calls remaining drops low relative to hours left until reset, smoothly slows down so eBay never runs dry early.
+    public static int GetNightHours(BotSettings settings)
+    {
+        if (!settings.QuietNightsEnabled || settings.NightStartHour == settings.NightEndHour)
+        {
+            return 0;
+        }
+
+        return (settings.NightEndHour - settings.NightStartHour + 24) % 24;
+    }
+
+    // Computes a sustainable daytime polling gap from the configured night window so total planned calls/day
+    // stay around ~4,100 (well under the 4,400 safe cap and 5,000 hard eBay limit) even if night hours are shortened or disabled.
+    public double RecommendedDaytimeGapSeconds(BotSettings settings)
+    {
+        int nightHours = GetNightHours(settings);
+        int dayHours = Math.Max(1, 24 - nightHours);
+        double targetDaily = Math.Min(maxDailyCalls, 4100);
+        double nightCalls = nightHours * (3600.0 / 60.0);
+        double remainingDayCalls = Math.Max(100.0, targetDaily - nightCalls);
+        double gapSec = Math.Ceiling((dayHours * 3600.0) / remainingDayCalls);
+        return Math.Clamp(gapSec, 15.0, 60.0);
+    }
+
+    public TimeSpan RecommendedGlobalGap(BotSettings settings, DateTime? utcNowOverride = null)
+    {
+        bool night = Filters.IsNight(settings);
+        double baseSec = night ? 60.0 : RecommendedDaytimeGapSeconds(settings);
+
+        DateTime utcNow = utcNowOverride ?? DateTime.UtcNow;
+        int safeLeft;
+        DateTime resetUtc;
+        lock (stateLock)
+        {
+            RolloverDayUnlocked(utcNow);
+            int localLeft = Math.Max(0, maxDailyCalls - callsToday);
+            safeLeft = apiRemaining >= 0 && (apiResetUtc == DateTime.MinValue || utcNow < apiResetUtc)
+                ? Math.Min(localLeft, Math.Max(0, apiRemaining - HardApiRemainingFloor))
+                : localLeft;
+            resetUtc = apiResetUtc > utcNow ? apiResetUtc : NextEbayResetUtc(utcNow);
+        }
+
+        if (safeLeft <= 0)
+        {
+            return TimeSpan.FromMinutes(5);
+        }
+
+        double secondsLeft = Math.Max(60.0, (resetUtc - utcNow).TotalSeconds);
+        // Only engage glide pacing if continuing at baseSec would risk finishing the safe budget before reset
+        if (safeLeft < 700 || (secondsLeft / baseSec) > safeLeft * 1.05)
+        {
+            double glideSec = Math.Clamp(secondsLeft / safeLeft, baseSec, 180.0);
+            return TimeSpan.FromSeconds(Math.Ceiling(glideSec));
+        }
+
+        return TimeSpan.FromSeconds(baseSec);
+    }
+
+    public string FormatStatusSummary(BotSettings settings)
+    {
+        int slots;
+        int unmapped;
+        int used;
+        int safeLeft;
+        int liveRem;
+        int liveLim;
+        DateTime resetLocal;
+        lock (stateLock)
+        {
+            DateTime utcNow = DateTime.UtcNow;
+            RolloverDayUnlocked(utcNow);
+            slots = lastSlotCount;
+            unmapped = lastUnmappedSlotCount;
+            used = callsToday;
+            liveRem = apiRemaining;
+            liveLim = apiLimit;
+            int localLeft = Math.Max(0, maxDailyCalls - callsToday);
+            safeLeft = apiRemaining >= 0 && (apiResetUtc == DateTime.MinValue || utcNow < apiResetUtc)
+                ? Math.Min(localLeft, Math.Max(0, apiRemaining - HardApiRemainingFloor))
+                : localLeft;
+            DateTime rUtc = apiResetUtc > utcNow ? apiResetUtc : NextEbayResetUtc(utcNow);
+            resetLocal = rUtc.ToLocalTime();
+        }
+
+        TimeSpan gap = RecommendedGlobalGap(settings);
+        string slotPart = slots > 0
+            ? $"{slots} slots (~{slots * gap.TotalSeconds / 60.0:0.0}m cycle" + (unmapped > 0 ? $", {unmapped} unmapped" : "") + ") · "
+            : "";
+        string quotaPart = liveRem >= 0
+            ? $"{used}/{maxDailyCalls} safe ({liveRem}/{liveLim} left on eBay, resets {resetLocal:HH:mm})"
+            : $"{used}/{maxDailyCalls} safe ({safeLeft} buffer left, resets {resetLocal:HH:mm})";
+        return $"🇩🇪 eBay.de: {slotPart}{quotaPart}";
     }
 
     // Loads EBAY_CLIENT_ID and EBAY_CLIENT_SECRET from environment variables or secrets.txt
@@ -140,16 +578,48 @@ public class EbaySource
             return ("", empty);
         }
 
+        List<SearchRule> slots = BuildFetchSlots(rules);
+        int catSlots = slots.Count(s => TryGetSlotCategory(s.Query, out _));
+        int unmappedSlots = slots.Count - catSlots;
+        bool quotaBlocked = false;
+        bool shouldLogCap = false;
+        DateTime resetLocalForLog = DateTime.Now;
+        int usedForLog = 0;
+
         lock (stateLock)
         {
-            RolloverDayUnlocked();
-            if (callsToday >= maxDailyCalls)
+            lastSlotCount = slots.Count;
+            lastCategorySlotCount = catSlots;
+            lastUnmappedSlotCount = unmappedSlots;
+
+            DateTime utcNow = DateTime.UtcNow;
+            RolloverDayUnlocked(utcNow);
+            bool hitLocalCap = callsToday >= maxDailyCalls;
+            bool hitApiFloor = apiRemaining >= 0 && (apiResetUtc == DateTime.MinValue || utcNow < apiResetUtc) && apiRemaining <= HardApiRemainingFloor;
+            if (hitLocalCap || hitApiFloor)
             {
-                return ("", empty);
+                quotaBlocked = true;
+                if (!quotaCapLogged)
+                {
+                    quotaCapLogged = true;
+                    shouldLogCap = true;
+                    usedForLog = callsToday;
+                    DateTime rUtc = apiResetUtc > utcNow ? apiResetUtc : NextEbayResetUtc(utcNow);
+                    resetLocalForLog = rUtc.ToLocalTime();
+                }
             }
         }
 
-        SearchRule? picked = PickDueRule(rules, perQueryInterval);
+        if (quotaBlocked)
+        {
+            if (shouldLogCap)
+            {
+                BotLog.Write($"eBay.de safety cap reached ({usedForLog}/{maxDailyCalls}, 600-call buffer protected) — pausing until eBay reset at {resetLocalForLog:HH:mm}.");
+            }
+            return ("", empty);
+        }
+
+        SearchRule? picked = PickDueRule(slots, perQueryInterval);
         if (picked == null)
         {
             return ("", empty);
@@ -157,6 +627,13 @@ public class EbaySource
 
         lastFetch = DateTime.Now;
         lastCheckPerQuery[picked.Query] = DateTime.Now;
+
+        // Periodically sync real remaining quota & reset time from eBay Developer Analytics API (every 30 min, separate quota)
+        await SyncRateLimitAsync(client, force: false);
+        if (SafeCallsRemaining <= 0)
+        {
+            return ("", empty);
+        }
 
         try
         {
@@ -172,12 +649,16 @@ public class EbaySource
                 filter += $",price:[..{picked.MaxPrice}],priceCurrency:EUR";
             }
 
-            string url =
-                $"{SearchEndpoint}?q={Uri.EscapeDataString(picked.Query)}&filter={Uri.EscapeDataString(filter)}&sort=newlyListed&limit=20";
-            string ebayCategory = EbayCategoryFor(picked);
-            if (ebayCategory != "")
+            string url;
+            if (TryGetSlotCategory(picked.Query, out string slotCategory))
             {
-                url += $"&category_ids={ebayCategory}";
+                // Category firehose: the newest 200 listings of the whole category in one call,
+                // matched to your searches afterwards. One call covers every search in that category.
+                url = $"{SearchEndpoint}?category_ids={slotCategory}&filter={Uri.EscapeDataString(filter)}&sort=newlyListed&limit=200";
+            }
+            else
+            {
+                url = $"{SearchEndpoint}?q={Uri.EscapeDataString(picked.Query)}&filter={Uri.EscapeDataString(filter)}&sort=newlyListed&limit=20";
             }
 
             using HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Get, url);
@@ -187,9 +668,14 @@ public class EbaySource
 
             lock (stateLock)
             {
-                RolloverDayUnlocked();
+                RolloverDayUnlocked(DateTime.UtcNow);
                 callsToday++;
+                if (apiRemaining > 0)
+                {
+                    apiRemaining--;
+                }
             }
+            SaveQuota();
 
             long reqStart = Environment.TickCount64;
             using HttpResponseMessage resp = await client.SendAsync(req);
@@ -225,7 +711,9 @@ public class EbaySource
             List<Listing> parsed = ParseBrowseJson(json)
                 .Where(ad => IsEuCountry(ad.CountryCode))
                 .ToList();
-            return (picked.Query, FilterNewForQuery(picked.Query, parsed));
+            List<Listing> fresh = FilterNewForQuery(picked.Query, parsed);
+            RecordSlotActivity(picked.Query, fresh.Count > 0);
+            return (picked.Query, fresh);
         }
         catch (Exception ex)
         {
@@ -437,6 +925,10 @@ public class EbaySource
             accessToken = "";
             tokenExpiresAt = DateTime.MinValue;
             blockedUntil = DateTime.MinValue;
+            apiRemaining = -1;
+            apiResetUtc = DateTime.MinValue;
+            lastAnalyticsSyncUtc = DateTime.MinValue;
+            quotaCapLogged = false;
         }
     }
 
@@ -547,7 +1039,31 @@ public class EbaySource
 
     private static readonly Dictionary<string, string> EbayCategoryByCategory = new Dictionary<string, string>
     {
-        ["356"] = "139971" // Spelcomputers (no subcategory, e.g. "nintendo switch") -> Konsolen
+        ["356"] = "139971", // Spelcomputers (no subcategory, e.g. "nintendo switch") -> Konsolen
+        ["820"] = "9355"    // Telecommunicatie -> Handys & Smartphones
+    };
+
+    // Keyword fallback for searches without a mapped Marktplaats subcategory (e.g. "rtx 4070;300;322;;ebay")
+    // so they share existing eBay.de category firehose slots instead of burning individual per-query slots.
+    private static readonly (string CategoryId, string[] Keywords)[] KeywordCategoryHints =
+    {
+        ("27386", new[] { "rtx ", "gtx ", "rx 5", "rx 6", "rx 7", "rx 9", "radeon", "geforce", "videokaart", "gpu", "arc a", "arc b" }),
+        ("164", new[] { "ryzen", "core i3", "core i5", "core i7", "core i9", "core ultra", "5600x", "5700x", "5800x", "5900x", "5950x", "7600x", "7700x", "7800x3d", "7950x", "9800x3d", "12400", "12600", "12700", "12900", "13600", "13700", "13900", "14600", "14700", "14900", "processor" }),
+        ("170083", new[] { "ddr3", "ddr4", "ddr5", "sodimm", "so-dimm", "werkgeheugen" }),
+        ("175669", new[] { "nvme", "m.2", "ssd" }),
+        ("1244", new[] { "moederbord", "mainboard", "motherboard", "b450", "b550", "b650", "x570", "x670", "z690", "z790", "am4", "am5", "lga1700" }),
+        ("42017", new[] { "voeding", "psu", "rm750", "rm850", "rm1000" }),
+        ("80053", new[] { "monitor", "odyssey", "ultragear", "ultrawide", "oled 27", "oled 32", "oled 34" }),
+        ("177", new[] { "laptop", "macbook", "thinkpad", "elitebook", "probook", "xps 13", "xps 15", "zenbook" }),
+        ("179", new[] { "lenovo tiny", "elitedesk", "optiplex", "prodesk", "nuc", "mac mini", "mini pc", "game pc" }),
+        ("9355", new[] { "iphone", "galaxy s2", "galaxy a5", "galaxy a3", "pixel 7", "pixel 8", "pixel 9", "oneplus" }),
+        ("171485", new[] { "ipad", "galaxy tab" }),
+        ("112529", new[] { "koptelefoon", "airpods", "wh-1000", "wf-1000", "bose qc" }),
+        ("42014", new[] { "behuizing", "pc case" }),
+        ("131486", new[] { "noctua", "aio ", "waterkoeling", "cpu koeler" }),
+        ("56083", new[] { "hdd", "harde schijf", "ironwolf", "wd red" }),
+        ("117042", new[] { "dualsense", "joycon", "joy-con", "pro controller", "elite controller" }),
+        ("139971", new[] { "ps5", "ps4", "playstation", "xbox", "nintendo switch", "switch lite", "switch oled", "steam deck", "gameboy", "game boy", "nintendo ds", "3ds", "wii u" })
     };
 
     public static string EbayCategoryFor(SearchRule rule)
@@ -562,39 +1078,221 @@ public class EbaySource
             return byCat;
         }
 
+        return InferEbayCategoryFromQuery(rule.Query);
+    }
+
+    public static string InferEbayCategoryFromQuery(string query)
+    {
+        string q = (query ?? "").Trim().ToLowerInvariant();
+        if (q == "")
+        {
+            return "";
+        }
+
+        foreach (var (catId, keywords) in KeywordCategoryHints)
+        {
+            foreach (string kw in keywords)
+            {
+                if (q.Contains(kw, StringComparison.Ordinal))
+                {
+                    return catId;
+                }
+            }
+        }
+
         return "";
+    }
+
+    public const string CategorySlotPrefix = "ebaycat:";
+
+    // Turns your eBay searches into fetch "slots": one per eBay category (all GPU searches share one call,
+    // all CPU searches another, ...) plus one per search that has no eBay category (e.g. epyc).
+    // ~105 searches become ~10 calls, so each category is checked every few minutes instead of every 45.
+    public static List<SearchRule> BuildFetchSlots(IReadOnlyList<SearchRule> rules)
+    {
+        List<SearchRule> slots = new List<SearchRule>();
+        foreach (var group in rules.GroupBy(EbayCategoryFor))
+        {
+            if (group.Key == "")
+            {
+                foreach (var qGroup in group.GroupBy(r => r.Query, StringComparer.OrdinalIgnoreCase))
+                {
+                    bool anyUnlim = qGroup.Any(r => r.MaxPrice <= 0);
+                    int maxP = anyUnlim ? 0 : (int)Math.Ceiling(qGroup.Max(r => r.MaxPrice) * 1.5);
+                    slots.Add(new SearchRule
+                    {
+                        Query = qGroup.First().Query,
+                        MaxPrice = maxP,
+                        Urgent = qGroup.Any(r => r.Urgent)
+                    });
+                }
+                continue;
+            }
+
+            // Price cap for the whole category: the highest max of its searches, +50% headroom for
+            // auto-pricing. Each alert is still checked against its own search's max price afterwards.
+            bool anyUnlimited = group.Any(r => r.MaxPrice <= 0);
+            int maxPrice = anyUnlimited ? 0 : (int)Math.Ceiling(group.Max(r => r.MaxPrice) * 1.5);
+            slots.Add(new SearchRule
+            {
+                Query = CategorySlotPrefix + group.Key,
+                MaxPrice = maxPrice,
+                Urgent = group.Any(r => r.Urgent)
+            });
+        }
+
+        return slots;
+    }
+
+    public static bool TryGetSlotCategory(string slotQuery, out string category)
+    {
+        if (slotQuery.StartsWith(CategorySlotPrefix, StringComparison.Ordinal))
+        {
+            category = slotQuery.Substring(CategorySlotPrefix.Length);
+            return true;
+        }
+
+        category = "";
+        return false;
+    }
+
+    // Does an ad fetched for this slot belong to this search?
+    public static bool SlotCoversRule(string slotQuery, SearchRule rule)
+    {
+        return TryGetSlotCategory(slotQuery, out string category)
+            ? EbayCategoryFor(rule) == category
+            : string.Equals(rule.Query, slotQuery, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // Urgent searches jump the queue: up to 2 of every 3 eBay calls go to due urgent searches,
+    // so they're checked every few minutes instead of waiting their turn behind ~100 normal ones.
+    // Every 3rd call still goes to the normal searches so those never starve.
+    private const int UrgentCallsPerNormalCall = 2;
+    private int urgentStreak;
+
+    // Adaptive dead-category backoff: quiet slots with repeated 0-new-item polls back off gently
+    // (up to 4 min normal / 2 min urgent) so hot slots (GPUs, CPUs, Consoles) get polled every ~45-60s
+    // within the exact same daily quota.
+    public void RecordSlotActivity(string slotQuery, bool hadNewItems)
+    {
+        lock (stateLock)
+        {
+            if (hadNewItems)
+            {
+                emptyStreakPerSlot[slotQuery] = 0;
+            }
+            else
+            {
+                int prev = emptyStreakPerSlot.GetValueOrDefault(slotQuery, 0);
+                emptyStreakPerSlot[slotQuery] = Math.Min(6, prev + 1);
+            }
+        }
+    }
+
+    public TimeSpan GetAdaptiveSlotInterval(SearchRule rule, TimeSpan baseInterval)
+    {
+        int streak;
+        lock (stateLock)
+        {
+            streak = emptyStreakPerSlot.GetValueOrDefault(rule.Query, 0);
+        }
+
+        double baseSec = rule.Urgent
+            ? Math.Max(30.0, baseInterval.TotalSeconds / 2.0)
+            : Math.Max(45.0, baseInterval.TotalSeconds);
+        double maxSec = rule.Urgent ? 120.0 : 240.0;
+        double mult = streak <= 1 ? 1.0 : Math.Min(4.0, 1.0 + (streak - 1) * 0.65);
+        return TimeSpan.FromSeconds(Math.Min(maxSec, baseSec * mult));
     }
 
     private SearchRule? PickDueRule(IReadOnlyList<SearchRule> rules, TimeSpan perQueryInterval)
     {
         DateTime now = DateTime.Now;
-        SearchRule? best = null;
-        DateTime oldest = DateTime.MaxValue;
+        SearchRule? bestUrgent = null;
+        SearchRule? bestNormal = null;
+        DateTime oldestUrgent = DateTime.MaxValue;
+        DateTime oldestNormal = DateTime.MaxValue;
 
         foreach (SearchRule rule in rules)
         {
             DateTime last = lastCheckPerQuery.GetValueOrDefault(rule.Query, DateTime.MinValue);
-            TimeSpan wait = rule.Urgent ? TimeSpan.FromSeconds(Math.Max(180, perQueryInterval.TotalSeconds / 2)) : perQueryInterval;
-            if (now - last >= wait && last < oldest)
+            TimeSpan slotWait = GetAdaptiveSlotInterval(rule, perQueryInterval);
+            if (rule.Urgent)
             {
-                oldest = last;
-                best = rule;
+                if (now - last >= slotWait && last < oldestUrgent)
+                {
+                    oldestUrgent = last;
+                    bestUrgent = rule;
+                }
+            }
+            else if (now - last >= slotWait && last < oldestNormal)
+            {
+                oldestNormal = last;
+                bestNormal = rule;
             }
         }
 
-        return best;
+        if (bestUrgent != null && (bestNormal == null || urgentStreak < UrgentCallsPerNormalCall))
+        {
+            urgentStreak++;
+            return bestUrgent;
+        }
+
+        if (bestNormal != null)
+        {
+            urgentStreak = 0;
+            return bestNormal;
+        }
+
+        return null;
+    }
+
+    // Test hook: which search would be fetched next, marking it as checked now.
+    public string PickNextQueryForTest(IReadOnlyList<SearchRule> rules, TimeSpan perQueryInterval)
+    {
+        SearchRule? picked = PickDueRule(rules, perQueryInterval);
+        if (picked == null)
+        {
+            return "";
+        }
+
+        lastCheckPerQuery[picked.Query] = DateTime.Now;
+        return picked.Query;
     }
 
     private List<Listing> FilterNewForQuery(string query, List<Listing> parsed) => Seen.FilterNew(query, parsed);
 
-    private void RolloverDayUnlocked()
+    private void RolloverDayUnlocked(DateTime utcNow)
     {
-        DateOnly today = DateOnly.FromDateTime(DateTime.Now);
-        if (today != callsDate)
+        DateOnly today = CurrentEbayQuotaDayUtc(utcNow);
+        bool resetByApi = apiResetUtc != DateTime.MinValue && utcNow >= apiResetUtc;
+        if (today != callsDate || resetByApi)
         {
             callsDate = today;
             callsToday = 0;
+            quotaCapLogged = false;
+            if (resetByApi)
+            {
+                apiRemaining = -1;
+                apiResetUtc = DateTime.MinValue;
+            }
         }
+    }
+
+    private static TimeZoneInfo ResolvePacificTimeZone()
+    {
+        foreach (string id in new[] { "America/Los_Angeles", "Pacific Standard Time" })
+        {
+            try
+            {
+                return TimeZoneInfo.FindSystemTimeZoneById(id);
+            }
+            catch
+            {
+            }
+        }
+
+        return TimeZoneInfo.CreateCustomTimeZone("PST", TimeSpan.FromHours(-8), "Pacific Standard Time", "PST");
     }
 
     private static string ReadStr(JsonElement obj, string prop)

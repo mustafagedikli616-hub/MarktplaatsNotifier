@@ -9,7 +9,7 @@ public class QuerySeenCache
 {
     private const int MaxPerQuery = 2000;
     private const int KeepAfterTrim = 1000;
-    private const int PersistPerQuery = 300;
+    private const int PersistPerQuery = 600;
 
     private readonly object cacheLock = new object();
     private readonly Dictionary<string, (HashSet<string> Set, Queue<string> Order)> perQuery =

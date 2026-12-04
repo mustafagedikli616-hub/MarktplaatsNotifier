@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Security.Cryptography;
@@ -8,8 +9,16 @@ using System.Xml.Linq;
 namespace MarktplaatsNotifier;
 
 // Polls Tweakers Vraag & Aanbod RSS feed as a second listing source for PC hardware, monitors, and consoles.
-public class TweakersSource
+public class TweakersSource : IListingSource
 {
+    public string Name => "Tweakers";
+    public bool IsEnabledFor(BotSettings settings) => settings.EnableTweakers;
+    public string HealthSummary => DateTime.Now < blockedUntil
+        ? $"paused until {blockedUntil:HH:mm}"
+        : (Throttler?.IsCoolingDown(Name) == true ? "throttled" : "OK");
+
+    public ParserHealthMonitor? Health { get; set; }
+    public DomainThrottler? Throttler { get; set; }
     private static readonly string[] FeedUrls =
     {
         "https://tweakers.net/feeds/va/aanbod.xml",
@@ -42,7 +51,10 @@ public class TweakersSource
     public async Task<List<Listing>> FetchNewIfDueAsync(HttpClient client, TimeSpan interval)
     {
         List<Listing> result = new List<Listing>();
-        if (DateTime.Now < blockedUntil || DateTime.Now - lastFetch < interval)
+        TimeSpan effectiveInterval = Throttler != null
+            ? TimeSpan.FromMilliseconds(Math.Max(interval.TotalMilliseconds, Throttler.GetDelayMs(Name)))
+            : interval;
+        if (DateTime.Now < blockedUntil || Throttler?.IsCoolingDown(Name) == true || DateTime.Now - lastFetch < effectiveInterval)
         {
             return result;
         }
@@ -54,11 +66,14 @@ public class TweakersSource
         {
             try
             {
+                Stopwatch sw = Stopwatch.StartNew();
                 using HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Get, url);
                 req.Headers.TryAddWithoutValidation("Accept", "application/rss+xml, application/xml, text/xml, */*");
                 using HttpResponseMessage resp = await client.SendAsync(req);
+                sw.Stop();
                 if (resp.StatusCode == HttpStatusCode.Forbidden || resp.StatusCode == HttpStatusCode.TooManyRequests)
                 {
+                    Throttler?.RecordFailure(Name, (int)resp.StatusCode);
                     if (resp.StatusCode == HttpStatusCode.Forbidden)
                     {
                         Consecutive403s++;
@@ -70,6 +85,7 @@ public class TweakersSource
 
                 if (resp.IsSuccessStatusCode)
                 {
+                    Throttler?.RecordSuccess(Name, sw.ElapsedMilliseconds);
                     string body = await resp.Content.ReadAsStringAsync();
                     if (body.Contains("<rss", StringComparison.OrdinalIgnoreCase) ||
                         body.Contains("<feed", StringComparison.OrdinalIgnoreCase))
@@ -78,6 +94,10 @@ public class TweakersSource
                         xml = body;
                         break;
                     }
+                }
+                else
+                {
+                    Throttler?.RecordFailure(Name, (int)resp.StatusCode);
                 }
             }
             catch (Exception ex)
@@ -92,6 +112,7 @@ public class TweakersSource
         }
 
         List<Listing> parsed = ParseRss(xml);
+        Health?.RecordParse(Name, 200, xml.Length, parsed.Count, xml);
         if (!firstRunDone)
         {
             // Quiet first pass so startup doesn't flood with old Tweakers ads

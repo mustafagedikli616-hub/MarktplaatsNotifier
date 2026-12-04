@@ -81,6 +81,8 @@ public class Listing
     public string AiPlate { get; set; } = "";
     public string AiOpener { get; set; } = "";
     public bool PageDetailsLoaded { get; set; } = false;
+    public bool UsedFallbackParse { get; set; } = false;
+    public string FallbackParseNote { get; set; } = "";
 
     // All Marktplaats attributes stored raw for cars and future category filters
     public Dictionary<string, string> Attributes { get; set; } =
@@ -418,5 +420,39 @@ public class Listing
         {
             BotLog.Write($"Discovered attribute keys (cat {categoryId}): {string.Join(", ", keyList)}");
         }
+    }
+
+    // Cached tokenized Title+Description so matching 150 searches against 1 listing doesn't re-split 150 times
+    private string? cachedTokensTitle;
+    private string? cachedTokensDesc;
+    private string[]? cachedTextWords;
+    private string? cachedSquashedText;
+
+    public (string[] Words, string Squashed) GetSearchTokens(char[] separators)
+    {
+        if (cachedTextWords != null && cachedSquashedText != null &&
+            ReferenceEquals(cachedTokensTitle, Title) && ReferenceEquals(cachedTokensDesc, Description))
+        {
+            return (cachedTextWords, cachedSquashedText);
+        }
+
+        string[] words = (Title + " " + Description)
+            .ToLowerInvariant()
+            .Split(separators, StringSplitOptions.RemoveEmptyEntries);
+        string squashed = string.Concat(words);
+        cachedTokensTitle = Title;
+        cachedTokensDesc = Description;
+        cachedTextWords = words;
+        cachedSquashedText = squashed;
+        return (words, squashed);
+    }
+
+    // Creates an isolated copy for async multi-user/parallel alert workers so per-evaluation fields never race.
+    public Listing Clone()
+    {
+        Listing copy = (Listing)MemberwiseClone();
+        copy.PhotoUrls = new List<string>(PhotoUrls);
+        copy.Attributes = new Dictionary<string, string>(Attributes, StringComparer.OrdinalIgnoreCase);
+        return copy;
     }
 }

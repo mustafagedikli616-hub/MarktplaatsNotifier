@@ -98,12 +98,17 @@ public class Telegram
         });
     }
 
-    public async Task<string> GetUpdatesJson(long offset)
+    public async Task<string> GetUpdatesJson(long offset, int timeoutSeconds = 0)
     {
-        return await PostAsync("getUpdates", new Dictionary<string, string>
+        Dictionary<string, string> fields = new Dictionary<string, string>
         {
             ["offset"] = offset.ToString()
-        });
+        };
+        if (timeoutSeconds > 0)
+        {
+            fields["timeout"] = timeoutSeconds.ToString();
+        }
+        return await PostAsync("getUpdates", fields);
     }
 
     public async Task SendText(string text, string replyMarkup = "", string parseMode = "", bool silent = false)
@@ -204,6 +209,34 @@ public class Telegram
         }
     }
 
+    public async Task EditMessageCaption(long messageId, string caption, string replyMarkup = "", string parseMode = "")
+    {
+        Dictionary<string, string> fields = new Dictionary<string, string>
+        {
+            ["chat_id"] = chatId,
+            ["message_id"] = messageId.ToString(),
+            ["caption"] = caption
+        };
+
+        if (parseMode != "")
+        {
+            fields["parse_mode"] = parseMode;
+        }
+
+        if (replyMarkup != "")
+        {
+            fields["reply_markup"] = replyMarkup;
+        }
+
+        try
+        {
+            await PostAsync("editMessageCaption", fields);
+        }
+        catch (HttpRequestException)
+        {
+        }
+    }
+
     // Returns false if Telegram refused (e.g. message older than 48h).
     public async Task<bool> DeleteMessage(long messageId)
     {
@@ -262,6 +295,115 @@ public class Telegram
 
     public async Task<long> SendListing(Listing ad, bool night, string alert, bool isWatched = false, bool dutch = false)
     {
+        var result = await SendListingDetailed(ad, night, alert, isWatched, dutch, aiPending: false);
+        return result.MessageId;
+    }
+
+    public async Task<(long MessageId, bool IsPhoto)> SendListingDetailed(
+        Listing ad,
+        bool night,
+        string alert,
+        bool isWatched = false,
+        bool dutch = false,
+        bool aiPending = false)
+    {
+        string message = BuildListingMessageBody(ad, alert, dutch, aiPending);
+        string fullUrl = FullListingUrl(ad);
+        string replyMarkup = ListingButtons(fullUrl, ad.Id, isWatched, dutch, ad.Source);
+
+        bool silent = night && alert == "";
+        int plainLength = PlainTextLength(message);
+
+        if (ad.Photo != "" && plainLength <= MaxCaptionLength)
+        {
+            try
+            {
+                Dictionary<string, string> photoFields = new Dictionary<string, string>
+                {
+                    ["chat_id"] = chatId,
+                    ["photo"] = ad.Photo,
+                    ["caption"] = message,
+                    ["parse_mode"] = "HTML",
+                    ["reply_markup"] = replyMarkup
+                };
+                if (silent)
+                {
+                    photoFields["disable_notification"] = "true";
+                }
+
+                string photoJson = await PostAsync("sendPhoto", photoFields);
+                return (ExtractMessageId(photoJson), true);
+            }
+            catch (Exception ex) when (ex is HttpRequestException || ex is TaskCanceledException)
+            {
+                BotLog.Write($"Photo message failed ({ex.Message}), sending as text instead.");
+            }
+        }
+
+        Dictionary<string, string> textFields = new Dictionary<string, string>
+        {
+            ["chat_id"] = chatId,
+            ["text"] = message,
+            ["parse_mode"] = "HTML",
+            ["reply_markup"] = replyMarkup
+        };
+        if (silent)
+        {
+            textFields["disable_notification"] = "true";
+        }
+
+        string textJson = await PostAsync("sendMessage", textFields);
+        return (ExtractMessageId(textJson), false);
+    }
+
+    public async Task EditListingMessage(
+        long messageId,
+        bool isPhotoMessage,
+        Listing ad,
+        string alert,
+        bool isWatched = false,
+        bool dutch = false)
+    {
+        if (messageId <= 0)
+        {
+            return;
+        }
+
+        string fullUrl = FullListingUrl(ad);
+        string replyMarkup = ListingButtons(fullUrl, ad.Id, isWatched, dutch, ad.Source);
+        string message = BuildListingMessageBody(ad, alert, dutch, aiPending: false);
+
+        if (isPhotoMessage)
+        {
+            string parseMode = "HTML";
+            if (PlainTextLength(message) > MaxCaptionLength)
+            {
+                message = BuildListingMessageBody(ad, alert, dutch, aiPending: false, maxDescriptionLength: 60);
+            }
+            if (PlainTextLength(message) > MaxCaptionLength)
+            {
+                message = BuildListingMessageBody(ad, alert, dutch, aiPending: false, maxDescriptionLength: 0);
+            }
+            if (PlainTextLength(message) > MaxCaptionLength)
+            {
+                message = SafeTruncate(WebUtility.HtmlDecode(HtmlTags.Replace(message, "")), MaxCaptionLength - 4);
+                parseMode = "";
+            }
+            await EditMessageCaption(messageId, message, replyMarkup, parseMode);
+        }
+        else
+        {
+            await EditMessage(messageId, message, replyMarkup, parseMode: "HTML");
+        }
+    }
+
+    public static string BuildListingMessageBody(
+        Listing ad,
+        string alert,
+        bool dutch,
+        bool aiPending = false,
+        int maxDescriptionLength = 150)
+    {
         string place = ad.City;
         if (ad.DistanceKm >= 0)
         {
@@ -302,7 +444,15 @@ public class Telegram
                 : "🚨 <b>NEW UNVERIFIED ACCOUNT</b> (0 yr · 0 reviews) — verify seller!\n");
         }
 
-        if (ad.Price > 0 && ad.TypicalPrice > 0 && !ad.LikelyBusiness && ad.SellerType != "TRADER" && !Filters.IsRiskyNewAccount(ad) && !ad.CrossSellerRepost)
+        if (ad.UsedFallbackParse)
+        {
+            string note = ad.FallbackParseNote != "" ? $" ({Encode(ad.FallbackParseNote)})" : "";
+            sb.Append(dutch
+                ? $"⚠️ <b>Fallback-parse{note}</b> — controleer prijs op de site\n"
+                : $"⚠️ <b>Fallback parse{note}</b> — verify price on site\n");
+        }
+
+        if (ad.Price > 0 && ad.TypicalPrice > 0 && !ad.UsedFallbackParse && !ad.LikelyBusiness && ad.SellerType != "TRADER" && !Filters.IsRiskyNewAccount(ad) && !ad.CrossSellerRepost)
         {
             int pctUnder = (int)Math.Round((ad.TypicalPrice - ad.Price) / ad.TypicalPrice * 100);
             if (pctUnder >= 30)
@@ -467,9 +617,9 @@ public class Telegram
             }
         }
 
-        if (ad.Description != "")
+        if (ad.Description != "" && maxDescriptionLength > 0)
         {
-            string snippet = SafeTruncate(ad.Description, 150);
+            string snippet = SafeTruncate(ad.Description, maxDescriptionLength);
             sb.Append($"📝 <i>{Encode(snippet)}</i>\n");
         }
 
@@ -480,6 +630,7 @@ public class Telegram
                 "BUY" => "🟢 BUY",
                 "MAYBE" => "🟡 MAYBE",
                 "SKIP" => "🔴 SKIP",
+                "MISMATCH" => "⚠️ AI MISMATCH",
                 _ => Encode(ad.AiVerdict)
             };
             sb.Append($"🤖 <b>AI: {icon}</b>");
@@ -496,6 +647,10 @@ public class Telegram
                 sb.Append($" (max {Encode(ad.AiMaxBid)})");
             }
             sb.Append('\n');
+        }
+        else if (aiPending)
+        {
+            sb.Append(dutch ? "🤖 <i>⚡ AI beoordeelt...</i>\n" : "🤖 <i>⚡ Grading with AI...</i>\n");
         }
 
         if (ad.Hint != "")
@@ -523,57 +678,16 @@ public class Telegram
             sb.Append("🏢 Probably a business\n");
         }
 
-        string fullUrl = ad.Link.StartsWith("http", StringComparison.OrdinalIgnoreCase)
+        return sb.ToString().TrimEnd();
+    }
+
+    private static string FullListingUrl(Listing ad) =>
+        ad.Link.StartsWith("http", StringComparison.OrdinalIgnoreCase)
             ? ad.Link
             : "https://www.marktplaats.nl" + ad.Link;
 
-        string replyMarkup = ListingButtons(fullUrl, ad.Id, isWatched, dutch, ad.Source);
-
-        string message = sb.ToString().TrimEnd();
-        bool silent = night && alert == "";
-        int plainLength = WebUtility.HtmlDecode(HtmlTags.Replace(message, "")).Length;
-
-        if (ad.Photo != "" && plainLength <= MaxCaptionLength)
-        {
-            try
-            {
-                Dictionary<string, string> photoFields = new Dictionary<string, string>
-                {
-                    ["chat_id"] = chatId,
-                    ["photo"] = ad.Photo,
-                    ["caption"] = message,
-                    ["parse_mode"] = "HTML",
-                    ["reply_markup"] = replyMarkup
-                };
-                if (silent)
-                {
-                    photoFields["disable_notification"] = "true";
-                }
-
-                string photoJson = await PostAsync("sendPhoto", photoFields);
-                return ExtractMessageId(photoJson);
-            }
-            catch (Exception ex) when (ex is HttpRequestException || ex is TaskCanceledException)
-            {
-                BotLog.Write($"Photo message failed ({ex.Message}), sending as text instead.");
-            }
-        }
-
-        Dictionary<string, string> textFields = new Dictionary<string, string>
-        {
-            ["chat_id"] = chatId,
-            ["text"] = message,
-            ["parse_mode"] = "HTML",
-            ["reply_markup"] = replyMarkup
-        };
-        if (silent)
-        {
-            textFields["disable_notification"] = "true";
-        }
-
-        string textJson = await PostAsync("sendMessage", textFields);
-        return ExtractMessageId(textJson);
-    }
+    private static int PlainTextLength(string html) =>
+        WebUtility.HtmlDecode(HtmlTags.Replace(html, "")).Length;
 
     private static long ExtractMessageId(string responseJson)
     {

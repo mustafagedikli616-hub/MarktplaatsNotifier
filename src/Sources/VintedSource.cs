@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Text.RegularExpressions;
@@ -5,11 +6,25 @@ using System.Text.RegularExpressions;
 namespace MarktplaatsNotifier;
 
 // Polls Vinted.nl SSR catalog sorted by newest first in slow round-robin across active searches.
-public class VintedSource
+public class VintedSource : IListingSource
 {
+    public string Name => "Vinted";
+    public bool IsEnabledFor(BotSettings settings) => settings.EnableVinted;
+    public string HealthSummary => DateTime.Now < blockedUntil
+        ? $"paused until {blockedUntil:HH:mm}"
+        : (Throttler?.IsCoolingDown(Name) == true ? "throttled" : "OK");
+
+    public ParserHealthMonitor? Health { get; set; }
+    public DomainThrottler? Throttler { get; set; }
+
     private static readonly Regex CardIdRegex = new Regex(
         @"data-testid=""product-item-id-(\d+)""",
         RegexOptions.Compiled);
+
+    // Adaptive fallback when Vinted renames data-testid attributes: recovers items from embedded SSR JSON blocks
+    private static readonly Regex EmbeddedJsonItemRegex = new Regex(
+        @"""id""\s*:\s*(\d{7,14})\s*,[^{}]{0,600}?""title""\s*:\s*""([^""\\]*(?:\\.[^""\\]*)*)""[^{}]{0,600}?""price""\s*:\s*(?:\{\s*""amount""\s*:\s*""([\d.,]+)""|""([\d.,]+)""|(\d+(?:\.\d+)?))",
+        RegexOptions.Compiled | RegexOptions.Singleline);
 
     private static readonly Regex EuroPriceRegex = new Regex(
         @"(?<![\d.,])(\d{1,3}(?:[.,]\d{3})+|\d{1,5})(?:[.,](\d{2}))?\s*€",
@@ -46,6 +61,7 @@ public class VintedSource
     private readonly Dictionary<string, DateTime> lastCheckPerQuery = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
     // Per-search memory of returned IDs; persisted by Program so restarts don't go quiet.
     public QuerySeenCache Seen { get; } = new QuerySeenCache();
+    private readonly object countryCacheLock = new object();
     private readonly Dictionary<string, string> itemCountryCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
     public async Task<(string Query, List<Listing> NewAds)> FetchNextDueAsync(
@@ -55,7 +71,10 @@ public class VintedSource
         TimeSpan perQueryInterval)
     {
         List<Listing> empty = new List<Listing>();
-        if (rules.Count == 0 || DateTime.Now < blockedUntil || DateTime.Now - lastFetch < minGlobalGap)
+        TimeSpan effectiveGap = Throttler != null
+            ? TimeSpan.FromMilliseconds(Math.Max(minGlobalGap.TotalMilliseconds, Throttler.GetDelayMs(Name)))
+            : minGlobalGap;
+        if (rules.Count == 0 || DateTime.Now < blockedUntil || Throttler?.IsCoolingDown(Name) == true || DateTime.Now - lastFetch < effectiveGap)
         {
             return ("", empty);
         }
@@ -78,14 +97,17 @@ public class VintedSource
 
         try
         {
+            Stopwatch sw = Stopwatch.StartNew();
             using HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Get, url);
             req.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
             req.Headers.TryAddWithoutValidation("Accept-Language", "nl-NL,nl;q=0.9,en;q=0.8");
             req.Headers.TryAddWithoutValidation("Referer", "https://www.vinted.nl/");
 
             using HttpResponseMessage resp = await client.SendAsync(req);
+            sw.Stop();
             if (resp.StatusCode == HttpStatusCode.Forbidden || resp.StatusCode == HttpStatusCode.TooManyRequests)
             {
+                Throttler?.RecordFailure(Name, (int)resp.StatusCode);
                 blockedUntil = DateTime.Now.AddMinutes(30);
                 BotLog.Write($"Vinted.nl returned {(int)resp.StatusCode}: pausing Vinted checks for 30 min.");
                 return (picked.Query, empty);
@@ -93,11 +115,14 @@ public class VintedSource
 
             if (!resp.IsSuccessStatusCode)
             {
+                Throttler?.RecordFailure(Name, (int)resp.StatusCode);
                 return (picked.Query, empty);
             }
 
+            Throttler?.RecordSuccess(Name, sw.ElapsedMilliseconds);
             string html = await resp.Content.ReadAsStringAsync();
             List<Listing> parsed = ParseHtml(html);
+            Health?.RecordParse(Name, (int)resp.StatusCode, html.Length, parsed.Count, html);
             return (picked.Query, FilterNewForQuery(picked.Query, parsed));
         }
         catch (Exception ex)
@@ -241,6 +266,66 @@ public class VintedSource
             });
         }
 
+        // Adaptive fallback: if Vinted renamed data-testid="product-item-id-..." attributes,
+        // recover items from embedded SSR JSON blocks without external dependencies.
+        if (ads.Count == 0 && !string.IsNullOrEmpty(html))
+        {
+            string normalized = html.Replace("\\\"", "\"");
+            foreach (Match m in EmbeddedJsonItemRegex.Matches(normalized))
+            {
+                string itemId = m.Groups[1].Value;
+                if (!batchIds.Add(itemId))
+                {
+                    continue;
+                }
+
+                string title = WebUtility.HtmlDecode(Regex.Unescape(m.Groups[2].Value)).Trim();
+                if (title.Length < 2)
+                {
+                    continue;
+                }
+
+                string priceStr = m.Groups[3].Success ? m.Groups[3].Value
+                    : m.Groups[4].Success ? m.Groups[4].Value
+                    : m.Groups[5].Value;
+                double.TryParse(priceStr.Replace(",", "."), NumberStyles.Float, CultureInfo.InvariantCulture, out double price);
+                if (price <= 0)
+                {
+                    continue;
+                }
+
+                int ctxStart = m.Index;
+                string ctx = normalized.Substring(ctxStart, Math.Min(1200, normalized.Length - ctxStart));
+                string country = ParseItemCountryFromHtml(ctx);
+
+                ads.Add(new Listing
+                {
+                    Id = "vinted-" + itemId,
+                    Source = "Vinted",
+                    Title = title,
+                    Description = "Vinted (adaptive SSR JSON fallback)",
+                    Price = price,
+                    EstimatedShipping = 4.50,
+                    PriceType = "FIXED",
+                    PriceText = Listing.FormatEuro(price),
+                    CountryCode = country,
+                    City = "Vinted EU",
+                    Delivery = "Verzenden via Vinted",
+                    CanShip = true,
+                    SellerName = "Vinted seller",
+                    SellerType = "CONSUMER",
+                    Link = $"https://www.vinted.nl/items/{itemId}",
+                    UsedFallbackParse = true,
+                    FallbackParseNote = "SSR JSON fallback"
+                });
+            }
+
+            if (ads.Count > 0)
+            {
+                AdaptiveHtmlExtractor.NotifyFallbackUsed("Vinted", "embedded SSR JSON");
+            }
+        }
+
         return ads;
     }
 
@@ -301,9 +386,12 @@ public class VintedSource
 
     public async Task<string> FetchItemCountryAsync(HttpClient client, string itemId, string itemUrl)
     {
-        if (itemCountryCache.TryGetValue(itemId, out string? cached))
+        lock (countryCacheLock)
         {
-            return cached;
+            if (itemCountryCache.TryGetValue(itemId, out string? cached))
+            {
+                return cached;
+            }
         }
 
         if (DateTime.Now < blockedUntil || string.IsNullOrWhiteSpace(itemUrl))
@@ -332,11 +420,14 @@ public class VintedSource
 
             string html = await resp.Content.ReadAsStringAsync();
             string country = ParseItemCountryFromHtml(html);
-            if (itemCountryCache.Count > 2000)
+            lock (countryCacheLock)
             {
-                itemCountryCache.Clear();
+                if (itemCountryCache.Count > 2000)
+                {
+                    itemCountryCache.Clear();
+                }
+                itemCountryCache[itemId] = country;
             }
-            itemCountryCache[itemId] = country;
             return country;
         }
         catch

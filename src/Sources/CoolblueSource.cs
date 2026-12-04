@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Text.Json;
@@ -6,8 +7,16 @@ using System.Text.RegularExpressions;
 namespace MarktplaatsNotifier;
 
 // Polls Coolblue Tweedekans tech categories (returned/open-box deals with warranty) in slow rotation.
-public class CoolblueSource
+public class CoolblueSource : IListingSource
 {
+    public string Name => "Coolblue Tweedekans";
+    public bool IsEnabledFor(BotSettings settings) => settings.EnableCoolblue;
+    public string HealthSummary => DateTime.Now < blockedUntil
+        ? $"paused until {blockedUntil:HH:mm}"
+        : (Throttler?.IsCoolingDown(Name) == true ? "throttled" : "OK");
+
+    public ParserHealthMonitor? Health { get; set; }
+    public DomainThrottler? Throttler { get; set; }
     private static readonly string[] CategoryUrls =
     {
         "https://www.coolblue.nl/tweedekans/monitoren",
@@ -49,7 +58,10 @@ public class CoolblueSource
     public async Task<List<Listing>> FetchNextCategoryIfDueAsync(HttpClient client, TimeSpan interval)
     {
         List<Listing> empty = new List<Listing>();
-        if (DateTime.Now < blockedUntil || DateTime.Now - lastFetch < interval)
+        TimeSpan effectiveInterval = Throttler != null
+            ? TimeSpan.FromMilliseconds(Math.Max(interval.TotalMilliseconds, Throttler.GetDelayMs(Name)))
+            : interval;
+        if (DateTime.Now < blockedUntil || Throttler?.IsCoolingDown(Name) == true || DateTime.Now - lastFetch < effectiveInterval)
         {
             return empty;
         }
@@ -60,14 +72,17 @@ public class CoolblueSource
 
         try
         {
+            Stopwatch sw = Stopwatch.StartNew();
             using HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Get, url);
             req.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
             req.Headers.TryAddWithoutValidation("Accept-Language", "nl-NL,nl;q=0.9,en;q=0.8");
             req.Headers.TryAddWithoutValidation("Referer", "https://www.coolblue.nl/tweedekans");
 
             using HttpResponseMessage resp = await client.SendAsync(req);
+            sw.Stop();
             if (resp.StatusCode == HttpStatusCode.Forbidden || resp.StatusCode == HttpStatusCode.TooManyRequests)
             {
+                Throttler?.RecordFailure(Name, (int)resp.StatusCode);
                 blockedUntil = DateTime.Now.AddMinutes(30);
                 BotLog.Write($"Coolblue Tweedekans returned {(int)resp.StatusCode}: pausing Coolblue checks for 30 min.");
                 return empty;
@@ -75,11 +90,14 @@ public class CoolblueSource
 
             if (!resp.IsSuccessStatusCode)
             {
+                Throttler?.RecordFailure(Name, (int)resp.StatusCode);
                 return empty;
             }
 
+            Throttler?.RecordSuccess(Name, sw.ElapsedMilliseconds);
             string html = await resp.Content.ReadAsStringAsync();
             List<Listing> parsed = ParseHtml(html);
+            Health?.RecordParse(Name, (int)resp.StatusCode, html.Length, parsed.Count, html);
 
             if (!seenPerCategory.TryGetValue(url, out HashSet<string>? seen))
             {
@@ -120,9 +138,9 @@ public class CoolblueSource
     {
         List<Listing> ads = new List<Listing>();
 
-        // 1. Read JSON-LD ItemList for product names, images, and retail prices keyed by productID
-        Dictionary<string, (string Name, string Image, double RetailPrice)> products =
-            new Dictionary<string, (string, string, double)>();
+        // 1. Read JSON-LD ItemList for product names, images, URLs, and prices keyed by productID
+        Dictionary<string, (string Name, string Image, double RetailPrice, string Url)> products =
+            new Dictionary<string, (string, string, double, string)>();
 
         foreach (Match ld in JsonLdRegex.Matches(html))
         {
@@ -156,6 +174,7 @@ public class CoolblueSource
                     }
 
                     string name = item.TryGetProperty("name", out JsonElement nEl) ? (nEl.GetString() ?? "").Trim() : "";
+                    string itemUrl = item.TryGetProperty("url", out JsonElement uEl) ? (uEl.GetString() ?? "").Trim() : "";
                     string img = "";
                     if (item.TryGetProperty("image", out JsonElement imgEl))
                     {
@@ -170,22 +189,28 @@ public class CoolblueSource
                     }
 
                     double retailPrice = 0;
-                    if (item.TryGetProperty("offers", out JsonElement offersEl) &&
-                        offersEl.TryGetProperty("price", out JsonElement pEl))
+                    if (item.TryGetProperty("offers", out JsonElement offersEl))
                     {
-                        if (pEl.ValueKind == JsonValueKind.Number)
+                        if (offersEl.TryGetProperty("price", out JsonElement pEl))
                         {
-                            retailPrice = pEl.GetDouble();
+                            if (pEl.ValueKind == JsonValueKind.Number)
+                            {
+                                retailPrice = pEl.GetDouble();
+                            }
+                            else if (pEl.ValueKind == JsonValueKind.String)
+                            {
+                                double.TryParse(pEl.GetString(), NumberStyles.Any, CultureInfo.InvariantCulture, out retailPrice);
+                            }
                         }
-                        else if (pEl.ValueKind == JsonValueKind.String)
+                        if (itemUrl == "" && offersEl.TryGetProperty("url", out JsonElement ouEl))
                         {
-                            double.TryParse(pEl.GetString(), NumberStyles.Any, CultureInfo.InvariantCulture, out retailPrice);
+                            itemUrl = (ouEl.GetString() ?? "").Trim();
                         }
                     }
 
                     if (name != "")
                     {
-                        products[pid] = (WebUtility.HtmlDecode(name), img, retailPrice);
+                        products[pid] = (WebUtility.HtmlDecode(name), img, retailPrice, itemUrl);
                     }
                 }
             }
@@ -281,6 +306,47 @@ public class CoolblueSource
             });
         }
 
+        // Adaptive fallback: if Coolblue changed card URL structure so TweedekansLinkRegex matched 0 items,
+        // recover listings cleanly from the structured JSON-LD ItemList.
+        if (ads.Count == 0 && products.Count > 0)
+        {
+            foreach (var (pid, meta) in products)
+            {
+                if (meta.RetailPrice <= 0)
+                {
+                    continue;
+                }
+                string fallbackUrl = !string.IsNullOrWhiteSpace(meta.Url)
+                    ? meta.Url
+                    : $"https://www.coolblue.nl/product/{pid}";
+                ads.Add(new Listing
+                {
+                    Id = "cb-ld-" + pid,
+                    Source = "Coolblue Tweedekans",
+                    Title = meta.Name,
+                    Description = "Coolblue Tweedekans (JSON-LD fallback) met Coolblue garantie.",
+                    Price = meta.RetailPrice,
+                    PriceType = "FIXED",
+                    PriceText = Listing.FormatEuro(meta.RetailPrice),
+                    Condition = "Tweedekans",
+                    City = "Coolblue NL",
+                    Delivery = "Gratis verzending (morgen in huis)",
+                    CanShip = true,
+                    SellerName = "Coolblue Tweedekans",
+                    SellerType = "COOLBLUE",
+                    Photo = meta.Image ?? "",
+                    Link = fallbackUrl,
+                    UsedFallbackParse = true,
+                    FallbackParseNote = "JSON-LD fallback"
+                });
+            }
+
+            if (ads.Count > 0)
+            {
+                AdaptiveHtmlExtractor.NotifyFallbackUsed("Coolblue Tweedekans", "JSON-LD ItemList");
+            }
+        }
+
         return ads;
     }
 
@@ -288,7 +354,7 @@ public class CoolblueSource
     // at least 40% below Nieuwprijs, and not an obvious parse glitch (<10% of retail, or <€20 on >€200 items).
     public static bool IsPriceErrorDeal(Listing ad, int ruleMaxPrice)
     {
-        if (ad.Price <= 0 || ruleMaxPrice <= 0)
+        if (ad.UsedFallbackParse || ad.Price <= 0 || ruleMaxPrice <= 0)
         {
             return false;
         }

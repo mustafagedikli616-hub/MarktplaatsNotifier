@@ -1,5 +1,23 @@
 namespace MarktplaatsNotifier;
 
+public record FirehoseBucket(string FeedKey, string L1Category, int L2SubCategory, bool IsHotSubCategory)
+{
+    public bool MatchesRule(SearchRule rule, HashSet<string> hotFeedKeys)
+    {
+        if (!rule.Category.Equals(L1Category, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (L2SubCategory > 0)
+        {
+            return rule.SubCategory == L2SubCategory;
+        }
+
+        return rule.SubCategory == 0 || !hotFeedKeys.Contains($"{rule.Category}/{rule.SubCategory}");
+    }
+}
+
 public class SearchScheduler
 {
     private const double StartSeconds = 180;
@@ -7,8 +25,8 @@ public class SearchScheduler
     private const double MaxSeconds = 900;
     private const double UrgentMaxSeconds = 120;
     private const double NightMinSeconds = 600;
-    private const double FirehoseBackupMinSeconds = 900;  // 15 min
-    private const double FirehoseBackupMaxSeconds = 1800; // 30 min
+    private const double FirehoseBackupMinSeconds = 3600; // 60 min (firehose catches new ads in ~30s; backup only catches price drops & overflow)
+    private const double FirehoseBackupMaxSeconds = 7200; // 120 min
 
     private readonly object syncLock = new object();
     private readonly Dictionary<string, DateTime> nextCheck =
@@ -61,8 +79,8 @@ public class SearchScheduler
                     continue;
                 }
 
-                // Spread initial backup checks between ~4 min and ~22 min with jitter
-                double delaySec = ApplyJitter(240 + (idx % 24) * 45);
+                // Spread initial backup checks across ~10 min to ~55 min so 150 searches don't hammer Marktplaats after restart
+                double delaySec = ApplyJitter(600 + (idx % 45) * 60);
                 nextCheck[key] = DateTime.Now.AddSeconds(delaySec);
                 waitSeconds[key] = FirehoseBackupMinSeconds;
                 idx++;
@@ -159,5 +177,47 @@ public class SearchScheduler
     {
         double factor = 0.8 + Random.Shared.NextDouble() * 0.4;
         return Math.Max(1.0, seconds * factor);
+    }
+
+    // Plans Marktplaats firehose buckets:
+    // - Any L2 subcategory with >= hotSubCategoryThreshold rules gets its own dedicated L2 firehose ("cat/sub")
+    //   so busy subcategories (GPUs, CPUs, monitors) never scroll off the top-100 L1 page.
+    // - Remaining rules in an L1 category share the L1 bucket ("cat").
+    // - If all rules in an L1 category are covered by hot L2 buckets, the L1 bucket is skipped entirely.
+    public static List<FirehoseBucket> PlanFirehoseBuckets(IEnumerable<SearchRule> allRules, int hotSubCategoryThreshold = 3)
+    {
+        List<FirehoseBucket> buckets = new List<FirehoseBucket>();
+        int threshold = Math.Max(1, hotSubCategoryThreshold);
+
+        foreach (var l1Group in allRules
+            .Where(r => r.Category != "")
+            .GroupBy(r => r.Category, StringComparer.OrdinalIgnoreCase))
+        {
+            string l1 = l1Group.Key;
+            List<SearchRule> rulesInL1 = l1Group.ToList();
+
+            var hotSubs = rulesInL1
+                .Where(r => r.SubCategory > 0)
+                .GroupBy(r => r.SubCategory)
+                .Where(g => g.Count() >= threshold)
+                .OrderByDescending(g => g.Count())
+                .ThenBy(g => g.Key)
+                .ToList();
+
+            HashSet<int> hotSubSet = new HashSet<int>();
+            foreach (var subGroup in hotSubs)
+            {
+                hotSubSet.Add(subGroup.Key);
+                buckets.Add(new FirehoseBucket($"{l1}/{subGroup.Key}", l1, subGroup.Key, IsHotSubCategory: true));
+            }
+
+            bool hasRemaining = rulesInL1.Any(r => r.SubCategory == 0 || !hotSubSet.Contains(r.SubCategory));
+            if (hasRemaining)
+            {
+                buckets.Add(new FirehoseBucket(l1, l1, 0, IsHotSubCategory: false));
+            }
+        }
+
+        return buckets;
     }
 }

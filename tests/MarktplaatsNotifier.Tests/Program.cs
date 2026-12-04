@@ -272,8 +272,8 @@ try
     SearchScheduler sched = new SearchScheduler();
     sched.Done("ddr5 32gb", foundNew: false, urgent: true, night: false, quiet: false, coveredByFirehose: true);
     int backupSec = sched.SecondsUntil("ddr5 32gb");
-    Check("SearchScheduler spaces firehose-covered searches to ~15 min backup (±20% jitter)",
-        backupSec >= 700 && backupSec <= 1100);
+    Check("SearchScheduler spaces firehose-covered searches to ~60 min backup (±20% jitter)",
+        backupSec >= 2800 && backupSec <= 4400);
 
     ListingHistory hist = new ListingHistory(simDir);
     Listing dropAd = new Listing { Id = "m1001", Title = "Odyssey", SellerName = "Jan", CategoryId = 322, Price = 80 };
@@ -782,8 +782,9 @@ try
         EbaySource.EbayCategoryFor(new SearchRule { Query = "5800x3d", Category = "322", SubCategory = 343 }) == "164" &&
         EbaySource.EbayCategoryFor(new SearchRule { Query = "ddr4 sodimm", Category = "322", SubCategory = 344 }) == "170083" &&
         EbaySource.EbayCategoryFor(new SearchRule { Query = "m720q", Category = "322", SubCategory = 328 }) == "179" &&
+        EbaySource.EbayCategoryFor(new SearchRule { Query = "airpods pro", Category = "" }) == "112529" &&
         EbaySource.EbayCategoryFor(new SearchRule { Query = "epyc", Category = "322" }) == "" &&
-        EbaySource.EbayCategoryFor(new SearchRule { Query = "airpods pro", Category = "" }) == "");
+        EbaySource.EbayCategoryFor(new SearchRule { Query = "makita boor", Category = "" }) == "");
 
     QuerySeenCache seenCache = new QuerySeenCache();
     List<Listing> firstPage = new List<Listing> { new Listing { Id = "ebay-1" }, new Listing { Id = "ebay-2" } };
@@ -809,6 +810,50 @@ try
     }
     Check("QuerySeenCache trims oldest IDs instead of clearing, so recent ads don't come back as new",
         bigCache.FilterNew("ddr4", new List<Listing> { new Listing { Id = "old-2100" }, new Listing { Id = "old-2000" } }).Count == 0);
+
+    EbaySource pickEbay = new EbaySource("", "");
+    List<SearchRule> pickRules = new List<SearchRule>
+    {
+        new SearchRule { Query = "rx 7800 xt", Urgent = true },
+        new SearchRule { Query = "5800x3d", Urgent = true },
+        new SearchRule { Query = "nvme 1tb" },
+        new SearchRule { Query = "nvme 2tb" },
+        new SearchRule { Query = "ddr4 16gb" }
+    };
+    List<string> pickOrder = Enumerable.Range(0, 5).Select(_ => pickEbay.PickNextQueryForTest(pickRules, TimeSpan.FromMinutes(8))).ToList();
+    Check("EbaySource puts urgent searches first but still gives every 3rd call to a normal search",
+        pickOrder[0] == "rx 7800 xt" && pickOrder[1] == "5800x3d" && pickOrder[2] == "nvme 1tb" &&
+        pickOrder[3] == "nvme 2tb" && pickOrder[4] == "ddr4 16gb");
+
+    List<SearchRule> slotRules = new List<SearchRule>
+    {
+        new SearchRule { Query = "rx 7800 xt", MaxPrice = 270, Category = "322", SubCategory = 353, Urgent = true },
+        new SearchRule { Query = "rtx 3070 ti", MaxPrice = 190, Category = "322", SubCategory = 353 },
+        new SearchRule { Query = "5800x3d", MaxPrice = 160, Category = "322", SubCategory = 343 },
+        new SearchRule { Query = "epyc", MaxPrice = 300, Category = "322", Urgent = true },
+        new SearchRule { Query = "epyc", MaxPrice = 400, Category = "322", Urgent = false }
+    };
+    List<SearchRule> slots = EbaySource.BuildFetchSlots(slotRules);
+    SearchRule? gpuSlot = slots.FirstOrDefault(s => s.Query == "ebaycat:27386");
+    SearchRule? epycSlot = slots.FirstOrDefault(s => s.Query == "epyc");
+    Check("EbaySource groups searches into one call per eBay category (+ uncategorized with 1.5x headroom & merged Urgent)",
+        slots.Count == 3 && gpuSlot != null && gpuSlot.Urgent && gpuSlot.MaxPrice == 405 &&
+        slots.Any(s => s.Query == "ebaycat:164" && !s.Urgent) &&
+        epycSlot != null && epycSlot.Urgent && epycSlot.MaxPrice == 600);
+    Check("EbaySource.SlotCoversRule routes category results to the right searches only",
+        EbaySource.SlotCoversRule("ebaycat:27386", slotRules[0]) && EbaySource.SlotCoversRule("ebaycat:27386", slotRules[1]) &&
+        !EbaySource.SlotCoversRule("ebaycat:27386", slotRules[2]) && EbaySource.SlotCoversRule("epyc", slotRules[3]) &&
+        !EbaySource.SlotCoversRule("epyc", slotRules[0]));
+
+    // QuerySeenCache persists 600 IDs per slot across restart (safe headroom for limit=200 eBay firehose)
+    QuerySeenCache firehoseCache = new QuerySeenCache();
+    firehoseCache.FilterNew("ebaycat:27386", Enumerable.Range(1, 550).Select(i => new Listing { Id = $"ebay-{i}" }).ToList());
+    string fhCachePath = Path.Combine(simDir, "seen-firehose.json");
+    firehoseCache.Save(fhCachePath);
+    QuerySeenCache firehoseLoaded = new QuerySeenCache();
+    firehoseLoaded.Load(fhCachePath, TimeSpan.FromHours(3));
+    Check("QuerySeenCache persists >500 IDs per slot across restart for limit=200 firehose",
+        firehoseLoaded.FilterNew("ebaycat:27386", new List<Listing> { new Listing { Id = "ebay-1" }, new Listing { Id = "ebay-550" }, new Listing { Id = "ebay-551" } }).Count == 1);
 
     SearchStats speedStats = new SearchStats(tuDir);
     speedStats.RecordAlertSpeed("Marktplaats", 1.5);
@@ -880,6 +925,334 @@ try
         stateWithTu.Contains("\"tuneUp\"") && stateWithTu.Contains("web test|322") &&
         tuRunResp.IsSuccessStatusCode && tuClearResp.IsSuccessStatusCode &&
         owner.AutoPrices.GetOverride("web test|322") == null);
+
+    Console.WriteLine("\n=== 15. Speed Architecture & Bulletproof eBay Quota Protection ===");
+    Check("EbaySource quota day rolls over at US Pacific midnight (08:00 UTC PST), not NL midnight",
+        EbaySource.CurrentEbayQuotaDayUtc(new DateTime(2026, 12, 4, 7, 30, 0, DateTimeKind.Utc)) == new DateOnly(2026, 12, 3) &&
+        EbaySource.CurrentEbayQuotaDayUtc(new DateTime(2026, 12, 4, 8, 30, 0, DateTimeKind.Utc)) == new DateOnly(2026, 12, 4) &&
+        EbaySource.DefaultMaxDailyCalls == 4400);
+
+    string analyticsJson = """
+    {
+      "rateLimits": [
+        {
+          "apiContext": "buy",
+          "apiName": "Browse",
+          "resources": [
+            {
+              "name": "buy.browse",
+              "rates": [
+                { "limit": 5000, "remaining": 580, "reset": "2026-12-05T08:00:00.000Z", "timeWindow": 86400 }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+    """;
+    Check("EbaySource.ParseAnalyticsRateLimitJson extracts live limit, remaining, and UTC reset",
+        EbaySource.ParseAnalyticsRateLimitJson(analyticsJson, out int aLim, out int aRem, out DateTime aReset) &&
+        aLim == 5000 && aRem == 580 && aReset == new DateTime(2026, 12, 5, 8, 0, 0, DateTimeKind.Utc));
+
+    // Mock OAuth + Analytics sync when eBay reports 580 remaining (below 600 hard safety floor) -> SafeCallsRemaining MUST be 0
+    HttpClient ebayQuotaMock = new HttpClient(new MockHandler(req =>
+    {
+        if (req.RequestUri!.AbsolutePath.Contains("oauth2/token"))
+        {
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"access_token":"tok123","expires_in":7200}""", Encoding.UTF8, "application/json")
+            });
+        }
+        string futureReset = DateTime.UtcNow.AddHours(6).ToString("yyyy-MM-ddTHH:mm:ss.000Z");
+        string body = $$"""{"rateLimits":[{"apiName":"Browse","resources":[{"name":"buy.browse","rates":[{"limit":5000,"remaining":580,"reset":"{{futureReset}}","timeWindow":86400}]}]}]}""";
+        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(body, Encoding.UTF8, "application/json")
+        });
+    }));
+    string quotaFile = Path.Combine(simDir, "ebay_quota.json");
+    EbaySource qEbay = new EbaySource("id", "secret");
+    qEbay.LoadQuota(quotaFile);
+    bool synced = await qEbay.SyncRateLimitAsync(ebayQuotaMock, force: true);
+    EbaySource qEbayReloaded = new EbaySource("id", "secret");
+    qEbayReloaded.LoadQuota(quotaFile);
+    Check("EbaySource persists quota across restarts and hard-stops at 600-call buffer before 5,000",
+        synced && qEbay.SafeCallsRemaining == 0 && qEbayReloaded.SafeCallsRemaining == 0 && qEbayReloaded.CallsToday == 4420);
+
+    BotSettings noNightSettings = new BotSettings { QuietNightsEnabled = false };
+    BotSettings eightHourNightSettings = new BotSettings { QuietNightsEnabled = true, NightStartHour = 23, NightEndHour = 7 };
+    BotSettings fiveHourNightSettings = new BotSettings { QuietNightsEnabled = true, NightStartHour = 1, NightEndHour = 6 };
+    int curH = DateTime.Now.Hour;
+    BotSettings activeNightSettings = new BotSettings { QuietNightsEnabled = true, NightStartHour = curH, NightEndHour = (curH + 8) % 24 };
+    EbaySource paceEbay = new EbaySource("id", "secret");
+    Check("EbaySource scales daytime pacing by night window (16s@8h, 18s@5h, 22s@0h) and 60s at night",
+        paceEbay.RecommendedDaytimeGapSeconds(eightHourNightSettings) == 16 &&
+        paceEbay.RecommendedDaytimeGapSeconds(fiveHourNightSettings) == 18 &&
+        paceEbay.RecommendedGlobalGap(noNightSettings).TotalSeconds == 22 &&
+        paceEbay.RecommendedGlobalGap(activeNightSettings).TotalSeconds == 60);
+
+    Check("EbaySource infers verified eBay.de categories for un-subcategorized searches",
+        EbaySource.EbayCategoryFor(new SearchRule { Query = "rtx 4070", Category = "322" }) == "27386" &&
+        EbaySource.EbayCategoryFor(new SearchRule { Query = "ryzen 7 5800x3d", Category = "322" }) == "164" &&
+        EbaySource.EbayCategoryFor(new SearchRule { Query = "ddr5 32gb", Category = "322" }) == "170083" &&
+        EbaySource.EbayCategoryFor(new SearchRule { Query = "b550 moederbord", Category = "322" }) == "1244" &&
+        EbaySource.EbayCategoryFor(new SearchRule { Query = "macbook pro", Category = "322" }) == "177" &&
+        EbaySource.EbayCategoryFor(new SearchRule { Query = "iphone 15", Category = "820" }) == "9355" &&
+        EbaySource.EbayCategoryFor(new SearchRule { Query = "ps5 dualsense", Category = "" }) == "117042");
+
+    Listing origAd = new Listing { Id = "m1", Title = "GPU", PhotoUrls = new List<string> { "a.jpg" }, Attributes = new Dictionary<string, string> { ["k"] = "v" } };
+    Listing clonedAd = origAd.Clone();
+    clonedAd.Title = "Modified";
+    clonedAd.PhotoUrls.Add("b.jpg");
+    clonedAd.Attributes["k"] = "changed";
+    Check("Listing.Clone creates isolated copy for parallel alert workers",
+        origAd.Title == "GPU" && origAd.PhotoUrls.Count == 1 && origAd.Attributes["k"] == "v");
+
+    Console.WriteLine("\n=== 16. Option C: L2 Firehose, Cached Tokens, Telegram Edit/Long-Poll, Adaptive Parser & AutoThrottle ===");
+
+    // 16.1 Marktplaats L2 hot-subcategory firehose bucketing
+    List<SearchRule> fhRules = new List<SearchRule>
+    {
+        new SearchRule { Query = "rtx 3070", Category = "322", SubCategory = 353 },
+        new SearchRule { Query = "rtx 3080", Category = "322", SubCategory = 353 },
+        new SearchRule { Query = "rx 7800 xt", Category = "322", SubCategory = 353 },
+        new SearchRule { Query = "displayport kabel", Category = "322", SubCategory = 330 },
+        new SearchRule { Query = "gaming pc", Category = "322", SubCategory = 0 },
+        new SearchRule { Query = "nintendo ds", Category = "356", SubCategory = 1655 },
+        new SearchRule { Query = "nintendo 3ds", Category = "356", SubCategory = 1655 },
+        new SearchRule { Query = "gameboy advance", Category = "356", SubCategory = 1655 }
+    };
+    List<FirehoseBucket> fhBuckets = SearchScheduler.PlanFirehoseBuckets(fhRules, hotSubCategoryThreshold: 3);
+    HashSet<string> hotKeys = new HashSet<string>(fhBuckets.Where(b => b.IsHotSubCategory).Select(b => b.FeedKey), StringComparer.OrdinalIgnoreCase);
+    bool exactOneBucketEach = fhRules.All(r => fhBuckets.Count(b => b.MatchesRule(r, hotKeys)) == 1);
+    Check("SearchScheduler.PlanFirehoseBuckets promotes 3+ L2 subcategories, keeps L1 for remainder, skips redundant L1",
+        fhBuckets.Count == 3 &&
+        fhBuckets.Any(b => b.FeedKey == "322/353" && b.IsHotSubCategory && b.L2SubCategory == 353) &&
+        fhBuckets.Any(b => b.FeedKey == "322" && !b.IsHotSubCategory && b.L2SubCategory == 0) &&
+        fhBuckets.Any(b => b.FeedKey == "356/1655" && b.IsHotSubCategory) &&
+        !fhBuckets.Any(b => b.FeedKey == "356") &&
+        exactOneBucketEach);
+
+    // 16.2 Cached tokenization + automatic invalidation on Listing change
+    Listing tokAd = new Listing { Title = "Lenovo ThinkCentre M720q", Description = "Met voeding" };
+    bool beforeMut = Filters.MatchesSearch("rtx 4070", tokAd);
+    tokAd.Title = "MSI RTX 4070 Super 12GB";
+    bool afterMut = Filters.MatchesSearch("rtx 4070", tokAd);
+    Check("Listing.GetSearchTokens & Filters.MatchesSearch cache tokens and invalidate when Title changes",
+        !beforeMut && afterMut);
+
+    // 16.3 eBay adaptive dead-category backoff
+    EbaySource backoffEbay = new EbaySource("id", "secret");
+    SearchRule normalSlotRule = new SearchRule { Query = "ebaycat:170083", Urgent = false };
+    SearchRule urgentSlotRule = new SearchRule { Query = "ebaycat:170083", Urgent = true };
+    TimeSpan baseWait = backoffEbay.GetAdaptiveSlotInterval(normalSlotRule, TimeSpan.FromMinutes(1));
+    for (int i = 0; i < 6; i++) backoffEbay.RecordSlotActivity("ebaycat:170083", hadNewItems: false);
+    TimeSpan quietNormalWait = backoffEbay.GetAdaptiveSlotInterval(normalSlotRule, TimeSpan.FromMinutes(1));
+    TimeSpan quietUrgentWait = backoffEbay.GetAdaptiveSlotInterval(urgentSlotRule, TimeSpan.FromMinutes(1));
+    backoffEbay.RecordSlotActivity("ebaycat:170083", hadNewItems: true);
+    TimeSpan resetWait = backoffEbay.GetAdaptiveSlotInterval(normalSlotRule, TimeSpan.FromMinutes(1));
+    Check("EbaySource backs off quiet slots (up to 240s normal / 120s urgent) and resets when new items arrive",
+        baseWait.TotalSeconds == 60 &&
+        quietNormalWait.TotalSeconds == 240 &&
+        quietUrgentWait.TotalSeconds == 120 &&
+        resetWait.TotalSeconds == 60);
+
+    // 16.4 Telegram long-polling timeout=20 & instant urgent alert + caption/text edit
+    List<(string Method, string Body)> tgCalls = new List<(string, string)>();
+    HttpClient tgMockClient = new HttpClient(new MockHandler(async req =>
+    {
+        string method = req.RequestUri!.AbsolutePath.Split('/').Last();
+        string body = req.Content != null ? await req.Content.ReadAsStringAsync() : "";
+        tgCalls.Add((method, body));
+        string respJson = method == "getUpdates"
+            ? """{"ok":true,"result":[]}"""
+            : """{"ok":true,"result":{"message_id":777}}""";
+        return new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(respJson, Encoding.UTF8, "application/json")
+        };
+    }));
+    Telegram mockTg = new Telegram(tgMockClient, "FAKE_TOK", "12345");
+    await mockTg.GetUpdatesJson(100, timeoutSeconds: 20);
+    Listing urgentPhotoAd = new Listing
+    {
+        Id = "m999",
+        Source = "Marktplaats",
+        Title = "RTX 4070 Super",
+        Price = 390,
+        PriceText = "€ 390",
+        City = "Utrecht",
+        Photo = "https://img.example/gpu.jpg",
+        Link = "/v/m999",
+        MatchedSearch = "rtx 4070"
+    };
+    string pendingBody = Telegram.BuildListingMessageBody(urgentPhotoAd, "URGENT", dutch: false, aiPending: true);
+    var sentPhoto = await mockTg.SendListingDetailed(urgentPhotoAd, night: false, "URGENT", isWatched: false, dutch: false, aiPending: true);
+    urgentPhotoAd.AiVerdict = "MISMATCH";
+    urgentPhotoAd.AiReason = "[BOX] Only empty box";
+    string mismatchBody = Telegram.BuildListingMessageBody(urgentPhotoAd, "URGENT", dutch: false, aiPending: false);
+    await mockTg.EditListingMessage(sentPhoto.MessageId, sentPhoto.IsPhoto, urgentPhotoAd, "URGENT", isWatched: false, dutch: false);
+
+    Listing urgentTextAd = new Listing
+    {
+        Id = "m1000",
+        Source = "Marktplaats",
+        Title = "Ryzen 7 5800X3D",
+        Price = 150,
+        PriceText = "€ 150",
+        City = "Utrecht",
+        Photo = "",
+        Link = "/v/m1000",
+        MatchedSearch = "5800x3d"
+    };
+    var sentText = await mockTg.SendListingDetailed(urgentTextAd, night: false, "URGENT", isWatched: false, dutch: false, aiPending: true);
+    urgentTextAd.AiVerdict = "BUY";
+    urgentTextAd.AiReason = "Great price";
+    await mockTg.EditListingMessage(sentText.MessageId, sentText.IsPhoto, urgentTextAd, "URGENT", isWatched: false, dutch: false);
+
+    Check("Telegram long-poll sends timeout=20 and EditListingMessage routes photo->editMessageCaption & text->editMessageText",
+        tgCalls.Any(c => c.Method == "getUpdates" && c.Body.Contains("timeout=20") && c.Body.Contains("offset=100")) &&
+        pendingBody.Contains("Grading with AI") &&
+        mismatchBody.Contains("AI MISMATCH") &&
+        sentPhoto.MessageId == 777 && sentPhoto.IsPhoto &&
+        tgCalls.Any(c => c.Method == "editMessageCaption" && c.Body.Contains("message_id=777")) &&
+        sentText.MessageId == 777 && !sentText.IsPhoto &&
+        tgCalls.Any(c => c.Method == "editMessageText" && c.Body.Contains("message_id=777")));
+
+    // 16.5 AdaptiveHtmlExtractor self-healing across JSON-LD, structural similarity, and meta tags
+    string adaptiveDir = Path.Combine(simDir, "adaptive_test");
+    AdaptiveHtmlExtractor.Init(adaptiveDir);
+    string origHtml = """<html><body><div data-collapsable="description">Prima werkende RTX 3080 met originele doos en bon.</div></body></html>""";
+    string primaryExtracted = AdaptiveHtmlExtractor.ExtractDescriptionAdaptive(
+        "testsite",
+        origHtml,
+        h => h.Contains("data-collapsable=\"description\"") ? "Prima werkende RTX 3080 met originele doos en bon." : "",
+        out bool recPrimary);
+
+    string ldHtml = """<html><head><script type="application/ld+json">{"@type":"Product","description":"Recovered from JSON-LD description cleanly","offers":{"price":"249.50"}}</script></head><body><div class="new-abc">short</div></body></html>""";
+    string ldRecovered = AdaptiveHtmlExtractor.ExtractDescriptionAdaptive("testsite", ldHtml, _ => "", out bool recLd);
+    double ldPrice = AdaptiveHtmlExtractor.ExtractPriceFromJsonLd(ldHtml);
+
+    string simHtml = """<html><body><div class="header-nav">Menu items</div><div class="ad-omschrijving-v2" itemprop="description">Nette Nintendo Switch OLED inclusief dock en twee controllers.</div></body></html>""";
+    string simRecovered = AdaptiveHtmlExtractor.ExtractDescriptionAdaptive("testsite", simHtml, _ => "", out bool recSim);
+
+    string metaHtml = """<html><head><meta property="og:description" content="Fallback description recovered from OpenGraph meta tag."></head><body><span>x</span></body></html>""";
+    string metaRecovered = AdaptiveHtmlExtractor.ExtractDescriptionAdaptive("testsite", metaHtml, _ => "", out bool recMeta);
+
+    Check("AdaptiveHtmlExtractor remembers fingerprints and recovers descriptions via JSON-LD, similarity, and meta tags",
+        !recPrimary && primaryExtracted.Contains("RTX 3080") &&
+        File.Exists(Path.Combine(adaptiveDir, "parser_fingerprints.json")) &&
+        recLd && ldRecovered.Contains("JSON-LD") && Math.Abs(ldPrice - 249.50) < 0.01 &&
+        recSim && simRecovered.Contains("Nintendo Switch OLED") &&
+        recMeta && metaRecovered.Contains("OpenGraph"));
+
+    // 16.6 ParserHealthMonitor silent-breakage detection & 12h rate limit
+    ParserHealthMonitor healthMon = new ParserHealthMonitor(adaptiveDir);
+    string bigBrokenHtml = "<html><div data-testid=\"new-card-v2\">" + new string('x', 12000) + "</div></html>";
+    string? a1 = healthMon.RecordParse("TestSite", 200, 500, 0, "small");
+    string? a2 = healthMon.RecordParse("TestSite", 200, bigBrokenHtml.Length, 0, bigBrokenHtml);
+    string? a3 = healthMon.RecordParse("TestSite", 200, bigBrokenHtml.Length, 0, bigBrokenHtml);
+    string? a4 = healthMon.RecordParse("TestSite", 200, bigBrokenHtml.Length, 0, bigBrokenHtml); // 3rd consecutive >=10KB -> ALARM!
+    string? a5 = healthMon.RecordParse("TestSite", 200, bigBrokenHtml.Length, 0, bigBrokenHtml); // Rate-limited within 12h
+    int degradedBeforeReset = healthMon.GetDegradedSources().Count;
+    healthMon.RecordParse("TestSite", 200, bigBrokenHtml.Length, 12);
+    int degradedAfterReset = healthMon.GetDegradedSources().Count;
+    Check("ParserHealthMonitor alarms on 3rd consecutive >=10KB empty HTTP 200, rate-limits duplicates, and resets on recovery",
+        a1 == null && a2 == null && a3 == null &&
+        a4 != null && a4.Contains("Parser alarm") &&
+        a5 == null &&
+        File.Exists(Path.Combine(adaptiveDir, "parser_alerts", "testsite_latest.txt")) &&
+        degradedBeforeReset == 1 && degradedAfterReset == 0);
+
+    // 16.7 DomainThrottler latency-aware AutoThrottle & per-domain cooldown isolation
+    DomainThrottler throttler = new DomainThrottler();
+    throttler.Configure("SiteA", minDelayMs: 500, maxDelayMs: 10000, initialDelayMs: 1000);
+    throttler.Configure("SiteB", minDelayMs: 500, maxDelayMs: 10000, initialDelayMs: 1000);
+    for (int i = 0; i < 6; i++) throttler.RecordSuccess("SiteA", 120);
+    int fastDelayA = throttler.GetDelayMs("SiteA");
+    for (int i = 0; i < 12; i++) throttler.RecordSuccess("SiteA", 4000);
+    int spikedDelayA = throttler.GetDelayMs("SiteA");
+    throttler.RecordFailure("SiteA", 429);
+    Check("DomainThrottler speeds up when fast, slows on latency spikes, and isolates cooldowns per domain",
+        fastDelayA < 1000 && spikedDelayA > fastDelayA &&
+        throttler.IsCoolingDown("SiteA") && !throttler.IsCoolingDown("SiteB") &&
+        throttler.GetStatusWarnings().Any(w => w.Contains("SiteA")));
+
+    // 16.8 IListingSource plugin interface + Coolblue & Vinted adaptive fallbacks
+    IListingSource[] allSources =
+    {
+        new EbaySource("id", "sec"),
+        new VintedSource(),
+        new CoolblueSource(),
+        new TweedehandsSource(),
+        new TweakersSource()
+    };
+    BotSettings allOnSettings = new BotSettings
+    {
+        EnableEbay = true, EnableVinted = true, EnableCoolblue = true, EnableTweedehands = true, EnableTweakers = true
+    };
+    string cbFallbackHtml = """
+    <html><head><script type="application/ld+json">
+    {"@type":"ItemList","itemListElement":[{"productID":"945123","name":"LG UltraGear 27 OLED","url":"https://www.coolblue.nl/product/945123","offers":{"price":"429.00"}}]}
+    </script></head><body><div class="new-layout-no-old-links"></div></body></html>
+    """;
+    List<Listing> cbFallbackAds = CoolblueSource.ParseHtml(cbFallbackHtml);
+
+    string vintedFallbackHtml = """
+    <html><body><script>window.__DATA__ = {"items":[{"id":5544332211,"title":"Nintendo Switch OLED Wit","price":{"amount":"165.00"},"country_iso_code":"NL"}]};</script></body></html>
+    """;
+    List<Listing> vintedFallbackAds = VintedSource.ParseHtml(vintedFallbackHtml);
+
+    Check("All 5 sources implement IListingSource and Coolblue/Vinted recover via adaptive fallbacks when markup changes",
+        allSources.All(s => !string.IsNullOrWhiteSpace(s.Name) && s.IsEnabledFor(allOnSettings) && !string.IsNullOrWhiteSpace(s.HealthSummary)) &&
+        allSources[0].HealthSummary.Contains("safe") &&
+        cbFallbackAds.Count == 1 && cbFallbackAds[0].Title == "LG UltraGear 27 OLED" && Math.Abs(cbFallbackAds[0].Price - 429.0) < 0.01 &&
+        cbFallbackAds[0].UsedFallbackParse &&
+        vintedFallbackAds.Count == 1 && vintedFallbackAds[0].Id == "vinted-5544332211" &&
+        Math.Abs(vintedFallbackAds[0].Price - 165.0) < 0.01 && vintedFallbackAds[0].CountryCode == "NL" &&
+        vintedFallbackAds[0].UsedFallbackParse);
+
+    // 16.9 Fallback-parse safety: tag alerts, suppress fake SUPER DEAL / PRICE ERROR, notify once per 24h per site
+    Listing fallbackSteal = new Listing
+    {
+        Id = "cb-ld-999",
+        Source = "Coolblue Tweedekans",
+        Title = "RTX 4080 Super",
+        Price = 100,
+        OldPrice = 1000,
+        TypicalPrice = 900,
+        TypicalCount = 15,
+        PriceText = "€100",
+        City = "Coolblue NL",
+        Link = "https://www.coolblue.nl/product/999",
+        MatchedSearch = "rtx 4080",
+        UsedFallbackParse = true,
+        FallbackParseNote = "JSON-LD fallback"
+    };
+    string fbAlertEn = Telegram.BuildListingMessageBody(fallbackSteal, "", dutch: false);
+    string fbAlertNl = Telegram.BuildListingMessageBody(fallbackSteal, "", dutch: true);
+    List<string> notifiedMessages = new List<string>();
+    TaskCompletionSource<bool> firstNotifyTcs = new TaskCompletionSource<bool>();
+    AdaptiveHtmlExtractor.Init(adaptiveDir);
+    AdaptiveHtmlExtractor.OnFallbackUsed = msg =>
+    {
+        lock (notifiedMessages) { notifiedMessages.Add(msg); }
+        firstNotifyTcs.TrySetResult(true);
+        return Task.CompletedTask;
+    };
+    bool firstFire = AdaptiveHtmlExtractor.NotifyFallbackUsed("Coolblue Tweedekans", "JSON-LD ItemList");
+    bool secondFireSameSite = AdaptiveHtmlExtractor.NotifyFallbackUsed("Coolblue Tweedekans", "JSON-LD ItemList");
+    bool firstFireOtherSite = AdaptiveHtmlExtractor.NotifyFallbackUsed("Vinted", "embedded SSR JSON");
+    await Task.WhenAny(firstNotifyTcs.Task, Task.Delay(1000));
+    AdaptiveHtmlExtractor.OnFallbackUsed = null;
+    Check("Fallback-parsed alerts suppress SUPER DEAL / PRICE ERROR, display warning tag, and notify once per site",
+        !Filters.IsSuperDeal(fallbackSteal) &&
+        !CoolblueSource.IsPriceErrorDeal(fallbackSteal, 800) &&
+        fbAlertEn.Contains("Fallback parse") && !fbAlertEn.Contains("Great deal") &&
+        fbAlertNl.Contains("Fallback-parse") &&
+        firstFire && !secondFireSameSite && firstFireOtherSite &&
+        notifiedMessages.Any(m => m.Contains("Coolblue Tweedekans")));
 
     Console.WriteLine($"\n=== RESULT: {passed} passed, {failed} failed ===");
     Environment.Exit(failed == 0 ? 0 : 1);

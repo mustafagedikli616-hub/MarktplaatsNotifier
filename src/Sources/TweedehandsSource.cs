@@ -1,11 +1,20 @@
+using System.Diagnostics;
 using System.Net;
 using System.Text.Json;
 
 namespace MarktplaatsNotifier;
 
 // Polls 2dehands.be (Belgium's Marktplaats sibling, same JSON API) in slow round-robin across active searches.
-public class TweedehandsSource
+public class TweedehandsSource : IListingSource
 {
+    public string Name => "2dehands.be";
+    public bool IsEnabledFor(BotSettings settings) => settings.EnableTweedehands;
+    public string HealthSummary => DateTime.Now < blockedUntil
+        ? $"paused until {blockedUntil:HH:mm}"
+        : (Throttler?.IsCoolingDown(Name) == true ? "throttled" : "OK");
+
+    public ParserHealthMonitor? Health { get; set; }
+    public DomainThrottler? Throttler { get; set; }
     private static readonly string[] AllowedComponentTokens =
     {
         "rtx", "gtx", "rx ", "radeon", "geforce", "videokaart", "gpu",
@@ -73,7 +82,10 @@ public class TweedehandsSource
         TimeSpan perQueryInterval)
     {
         List<Listing> empty = new List<Listing>();
-        if (rules.Count == 0 || DateTime.Now < blockedUntil || DateTime.Now - lastFetch < minGlobalGap)
+        TimeSpan effectiveGap = Throttler != null
+            ? TimeSpan.FromMilliseconds(Math.Max(minGlobalGap.TotalMilliseconds, Throttler.GetDelayMs(Name)))
+            : minGlobalGap;
+        if (rules.Count == 0 || DateTime.Now < blockedUntil || Throttler?.IsCoolingDown(Name) == true || DateTime.Now - lastFetch < effectiveGap)
         {
             return ("", empty);
         }
@@ -92,13 +104,16 @@ public class TweedehandsSource
 
         try
         {
+            Stopwatch sw = Stopwatch.StartNew();
             using HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Get, url);
             req.Headers.TryAddWithoutValidation("Accept", "application/json, text/plain, */*");
             req.Headers.TryAddWithoutValidation("Referer", "https://www.2dehands.be/");
 
             using HttpResponseMessage resp = await client.SendAsync(req);
+            sw.Stop();
             if (resp.StatusCode == HttpStatusCode.Forbidden || resp.StatusCode == HttpStatusCode.TooManyRequests)
             {
+                Throttler?.RecordFailure(Name, (int)resp.StatusCode);
                 blockedUntil = DateTime.Now.AddMinutes(30);
                 BotLog.Write($"2dehands.be returned {(int)resp.StatusCode}: pausing 2dehands checks for 30 min.");
                 return (picked.Query, empty);
@@ -106,11 +121,14 @@ public class TweedehandsSource
 
             if (!resp.IsSuccessStatusCode)
             {
+                Throttler?.RecordFailure(Name, (int)resp.StatusCode);
                 return (picked.Query, empty);
             }
 
+            Throttler?.RecordSuccess(Name, sw.ElapsedMilliseconds);
             string json = await resp.Content.ReadAsStringAsync();
             List<Listing> parsed = ParseJson(json);
+            Health?.RecordParse(Name, (int)resp.StatusCode, json.Length, parsed.Count, json);
             return (picked.Query, FilterNewForQuery(picked.Query, parsed));
         }
         catch (Exception ex)

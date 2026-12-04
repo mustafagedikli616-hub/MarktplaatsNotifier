@@ -25,6 +25,17 @@ flips.json
 stats.json
 watermarks.json
 ai_key.txt
+parser_fingerprints.json
+parser_alerts/
+ebay_quota.json
+seen-*.json
+auto_prices.json
+sold_log.jsonl
+tuneup_state.json
+custom_aliases.json
+crash.log
+pending_crash.json
+pending_crash.txt
 users/
 data/
 events/

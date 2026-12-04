@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Threading.Channels;
 using MarktplaatsNotifier;
 
 bool isHeadless = Console.IsInputRedirected;
@@ -83,7 +84,7 @@ browserOtherClient.DefaultRequestHeaders.Add("Accept-Language", "nl-NL,nl;q=0.9,
 
 HttpClient telegramClient = new HttpClient
 {
-    Timeout = TimeSpan.FromSeconds(25)
+    Timeout = TimeSpan.FromSeconds(35)
 };
 
 string secretsPath = AppFiles.PathFor("secrets.txt");
@@ -257,16 +258,28 @@ RepairHints hints = new RepairHints();
 hints.Load();
 EventLog.Init(AppFiles.DataDirectory);
 Filters.LoadCustomAliases(AppFiles.DataDirectory);
+AdaptiveHtmlExtractor.Init(AppFiles.DataDirectory);
+ParserHealthMonitor parserHealth = new ParserHealthMonitor(AppFiles.DataDirectory);
+DomainThrottler domainThrottler = new DomainThrottler();
+domainThrottler.Configure("Marktplaats", minDelayMs: 600, maxDelayMs: 15000, initialDelayMs: 900);
+domainThrottler.Configure("eBay.de", minDelayMs: 12000, maxDelayMs: 120000, initialDelayMs: 16000);
+domainThrottler.Configure("Vinted", minDelayMs: 18000, maxDelayMs: 120000, initialDelayMs: 25000);
+domainThrottler.Configure("Coolblue Tweedekans", minDelayMs: 120000, maxDelayMs: 600000, initialDelayMs: 180000);
+domainThrottler.Configure("2dehands.be", minDelayMs: 15000, maxDelayMs: 120000, initialDelayMs: 20000);
+domainThrottler.Configure("Tweakers", minDelayMs: 120000, maxDelayMs: 600000, initialDelayMs: 180000);
 
 RequestLimiter limiter = new RequestLimiter();
-TweakersSource tweakersSource = new TweakersSource();
-TweedehandsSource tweedehandsSource = new TweedehandsSource();
-CoolblueSource coolblueSource = new CoolblueSource();
-VintedSource vintedSource = new VintedSource();
+TweakersSource tweakersSource = new TweakersSource { Health = parserHealth, Throttler = domainThrottler };
+TweedehandsSource tweedehandsSource = new TweedehandsSource { Health = parserHealth, Throttler = domainThrottler };
+CoolblueSource coolblueSource = new CoolblueSource { Health = parserHealth, Throttler = domainThrottler };
+VintedSource vintedSource = new VintedSource { Health = parserHealth, Throttler = domainThrottler };
 var (ebayClientId, ebayClientSecret) = EbaySource.LoadCredentials(secretsPath);
 EbaySource ebaySource = new EbaySource(ebayClientId, ebayClientSecret);
 DateTime skipDetailsUntil = DateTime.MinValue;
 DateTime lastDetailsFetch = DateTime.MinValue;
+SemaphoreSlim mpDetailGate = new SemaphoreSlim(1, 1);
+ConcurrentDictionary<string, SemaphoreSlim> tgSendGates = new ConcurrentDictionary<string, SemaphoreSlim>(StringComparer.Ordinal);
+ConcurrentDictionary<string, DateTime> lastTgSendUtc = new ConcurrentDictionary<string, DateTime>(StringComparer.Ordinal);
 DateTime lastWatchFetch = DateTime.MinValue;
 DateTime lastUncappedSurvey = DateTime.MinValue;
 Dictionary<string, DateTime> lastSurveyPerRule = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
@@ -307,6 +320,9 @@ if (ownerLoadError != "")
     StopWithError(ownerLoadError);
 }
 
+parserHealth.OnBreakageAlarm = async alarmHtml => await owner.Telegram.SendText(alarmHtml, parseMode: "HTML");
+AdaptiveHtmlExtractor.OnFallbackUsed = async fallbackHtml => await owner.Telegram.SendText(fallbackHtml, parseMode: "HTML");
+
 string BuildStatusText(UserSession user)
 {
     TimeSpan running = DateTime.Now - startedAt;
@@ -323,10 +339,18 @@ string BuildStatusText(UserSession user)
         ? $"\n👛 Budget: {Listing.FormatEuro(user.Settings.BudgetEuros)}"
         : "";
     string ebayStatus = ebaySource.IsConfigured && user.Settings.EnableEbay
-        ? $"\n🇩🇪 eBay.de: {ebaySource.CallsToday}/{ebaySource.MaxDailyCalls} calls today"
+        ? $"\n{ebaySource.FormatStatusSummary(user.Settings)}"
         : "";
     string pauseNote = DateTime.Now < limiter.PausedUntil
         ? $"\n🛑 Cooling down until {limiter.PausedUntil:HH:mm}"
+        : "";
+    List<string> degradedSources = parserHealth.GetDegradedSources();
+    string parserStatus = degradedSources.Count > 0
+        ? $"\n🚨 Parser alarm: {string.Join(", ", degradedSources)}"
+        : "";
+    List<string> throttleWarnings = domainThrottler.GetStatusWarnings();
+    string throttleStatus = throttleWarnings.Count > 0
+        ? $"\n🐢 AutoThrottle: {string.Join(" · ", throttleWarnings)}"
         : "";
     return
         $"🤖 Status: {state}\n" +
@@ -339,6 +363,8 @@ string BuildStatusText(UserSession user)
         budgetStatus +
         aiStatus +
         ebayStatus +
+        parserStatus +
+        throttleStatus +
         detailsStatus;
 }
 
@@ -559,6 +585,7 @@ async Task<(bool Ok, string Message)> ApplyEbayKeys(string newId, string newSecr
 
     EbaySource.SaveCredentials(secretsPath, newId, newSecret);
     ebaySource.UpdateCredentials(newId, newSecret);
+    _ = ebaySource.SyncRateLimitAsync(browserOtherClient, force: true);
     BotLog.Write($"eBay.de keys updated via Telegram (App ID {EbaySource.MaskKey(newId)}).");
     return (true, envNote);
 }
@@ -571,7 +598,7 @@ string BuildEbayKeyStatus()
     }
 
     return $"Status: ✅ keys set (App ID {System.Net.WebUtility.HtmlEncode(ebaySource.MaskedClientId)})\n" +
-           $"Calls today: {ebaySource.CallsToday}/{ebaySource.MaxDailyCalls}\n" +
+           $"{System.Net.WebUtility.HtmlEncode(ebaySource.FormatStatusSummary(owner.Settings))}\n" +
            $"eBay.de toggle: {(owner.Settings.EnableEbay ? "ON" : "OFF")} · searches need the <code>ebay</code> flag";
 }
 
@@ -693,8 +720,25 @@ void SaveWatermarks(bool force = false)
     }
 }
 
+DateTime lastSourceSeenSave = DateTime.MinValue;
+
 void SaveSourceSeen(bool force)
 {
+    lock (watermarkLock)
+    {
+        if (!force && DateTime.Now - lastSourceSeenSave < TimeSpan.FromMinutes(1))
+        {
+            return;
+        }
+
+        if (!force && !sourceSeenCaches.Any(c => c.Cache.Dirty))
+        {
+            return;
+        }
+
+        lastSourceSeenSave = DateTime.Now;
+    }
+
     foreach (var (name, cache) in sourceSeenCaches)
     {
         if (!force && !cache.Dirty)
@@ -714,6 +758,9 @@ void SaveSourceSeen(bool force)
 }
 
 LoadWatermarks();
+
+string ebayQuotaPath = Path.Combine(AppFiles.DataDirectory, "ebay_quota.json");
+ebaySource.LoadQuota(ebayQuotaPath);
 
 foreach (var (name, cache) in sourceSeenCaches)
 {
@@ -735,10 +782,18 @@ using WebDashboard webDashboard = new WebDashboard(owner, hints, limiter, starte
 webDashboard.Start();
 BotLog.OnWrite += () => webDashboard.BroadcastUpdate();
 
-using PosixSignalRegistration ctrlC = PosixSignalRegistration.Create(PosixSignal.SIGINT, _ => { userManager.SaveAllUsers(); SaveWatermarks(force: true); });
-using PosixSignalRegistration stop = PosixSignalRegistration.Create(PosixSignal.SIGTERM, _ => { userManager.SaveAllUsers(); SaveWatermarks(force: true); });
-using PosixSignalRegistration hangup = PosixSignalRegistration.Create(PosixSignal.SIGHUP, _ => { userManager.SaveAllUsers(); SaveWatermarks(force: true); });
-AppDomain.CurrentDomain.ProcessExit += (_, _) => { userManager.SaveAllUsers(); SaveWatermarks(force: true); };
+void SaveAllShutdownState()
+{
+    userManager.SaveAllUsers();
+    SaveWatermarks(force: true);
+    ebaySource.SaveQuota(ebayQuotaPath);
+    AdaptiveHtmlExtractor.SaveFingerprints();
+}
+
+using PosixSignalRegistration ctrlC = PosixSignalRegistration.Create(PosixSignal.SIGINT, _ => SaveAllShutdownState());
+using PosixSignalRegistration stop = PosixSignalRegistration.Create(PosixSignal.SIGTERM, _ => SaveAllShutdownState());
+using PosixSignalRegistration hangup = PosixSignalRegistration.Create(PosixSignal.SIGHUP, _ => SaveAllShutdownState());
+AppDomain.CurrentDomain.ProcessExit += (_, _) => SaveAllShutdownState();
 
 try
 {
@@ -783,11 +838,11 @@ if (ebaySource.IsConfigured)
     BotLog.Write($"eBay.de Browse API configured (daily cap: {ebaySource.MaxDailyCalls} calls).");
 }
 
-async Task PollTelegramUpdates()
+async Task PollTelegramUpdates(int timeoutSeconds = 0)
 {
     try
     {
-        string updatesJson = await owner.Telegram.GetUpdatesJson(lastUpdateId + 1);
+        string updatesJson = await owner.Telegram.GetUpdatesJson(lastUpdateId + 1, timeoutSeconds);
         using JsonDocument updates = JsonDocument.Parse(updatesJson);
 
         foreach (JsonElement update in updates.RootElement.GetProperty("result").EnumerateArray())
@@ -901,6 +956,10 @@ async Task PollTelegramUpdates()
             }
         }
     }
+    catch (TaskCanceledException)
+    {
+        // Normal long-poll timeout or brief Telegram hiccup; retry smoothly without noise.
+    }
     catch (Exception ex)
     {
         BotLog.Write($"Error while checking commands: {ex}");
@@ -996,21 +1055,6 @@ async Task CheckPeriodicTasks()
     }
 }
 
-async Task DelayWithCommands(int totalMs)
-{
-    int remaining = totalMs;
-    while (remaining > 0)
-    {
-        int slice = Math.Min(remaining, 2000);
-        await Task.Delay(slice);
-        remaining -= slice;
-        if (remaining > 0)
-        {
-            await PollTelegramUpdates();
-        }
-    }
-}
-
 async Task<List<Listing>> FetchListings(string url, string cacheKey, bool bypassCache = false)
 {
     string? cachedJson = null;
@@ -1042,14 +1086,20 @@ async Task<List<Listing>> FetchListings(string url, string cacheKey, bool bypass
         limiter.LogRequest();
         long reqStart = Environment.TickCount64;
         using HttpResponseMessage searchResp = await marktplaatsClient.SendAsync(searchReq);
+        long elapsedMs = Environment.TickCount64 - reqStart;
         EventLog.Write("request", new
         {
             source = "Marktplaats",
             kind = "search",
             status = (int)searchResp.StatusCode,
-            ms = Environment.TickCount64 - reqStart
+            ms = elapsedMs
         });
+        if (!searchResp.IsSuccessStatusCode)
+        {
+            domainThrottler.RecordFailure("Marktplaats", (int)searchResp.StatusCode);
+        }
         searchResp.EnsureSuccessStatusCode();
+        domainThrottler.RecordSuccess("Marktplaats", elapsedMs);
         json = await searchResp.Content.ReadAsStringAsync();
 
         if (errorsInARow >= 5)
@@ -1119,6 +1169,13 @@ async Task<List<Listing>> FetchListings(string url, string cacheKey, bool bypass
             {
             }
         }
+    }
+
+    if (cachedJson == null &&
+        url.Contains("l1CategoryId=", StringComparison.OrdinalIgnoreCase) &&
+        !url.Contains("query=", StringComparison.OrdinalIgnoreCase))
+    {
+        parserHealth.RecordParse("Marktplaats", 200, json.Length, ads.Count, json);
     }
 
     return ads;
@@ -1257,17 +1314,28 @@ async Task<(bool Fetched, bool NotFound, bool Reserved)> AddPageDetails(Listing 
         return (false, false, false);
     }
 
-    TimeSpan sinceLast = DateTime.Now - lastDetailsFetch;
-    int minGapMs = Random.Shared.Next(700, 1300);
-    if (sinceLast < TimeSpan.FromMilliseconds(minGapMs))
-    {
-        await Task.Delay(TimeSpan.FromMilliseconds(minGapMs) - sinceLast);
-    }
-
-    lastDetailsFetch = DateTime.Now;
-
+    await mpDetailGate.WaitAsync();
     try
     {
+        if (!alsoParseTitleAndPrice && ad.PageDetailsLoaded)
+        {
+            return (true, false, false);
+        }
+
+        if (DateTime.Now < skipDetailsUntil)
+        {
+            return (false, false, false);
+        }
+
+        TimeSpan sinceLast = DateTime.Now - lastDetailsFetch;
+        int minGapMs = Random.Shared.Next(700, 1300);
+        if (sinceLast < TimeSpan.FromMilliseconds(minGapMs))
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(minGapMs) - sinceLast);
+        }
+
+        lastDetailsFetch = DateTime.Now;
+
         string pageUrl = ad.Link.StartsWith("http", StringComparison.OrdinalIgnoreCase)
             ? ad.Link
             : "https://www.marktplaats.nl" + ad.Link;
@@ -1283,12 +1351,13 @@ async Task<(bool Fetched, bool NotFound, bool Reserved)> AddPageDetails(Listing 
         limiter.LogRequest();
         long reqStart = Environment.TickCount64;
         using HttpResponseMessage response = await marktplaatsClient.SendAsync(pageReq);
+        long detailMs = Environment.TickCount64 - reqStart;
         EventLog.Write("request", new
         {
             source = "Marktplaats",
             kind = "detail",
             status = (int)response.StatusCode,
-            ms = Environment.TickCount64 - reqStart
+            ms = detailMs
         });
         if (response.StatusCode == HttpStatusCode.NotFound || response.StatusCode == HttpStatusCode.Gone)
         {
@@ -1299,11 +1368,17 @@ async Task<(bool Fetched, bool NotFound, bool Reserved)> AddPageDetails(Listing 
         {
             skipDetailsUntil = DateTime.Now.AddMinutes(30);
             limiter.Blocked((int)response.StatusCode);
+            domainThrottler.RecordFailure("Marktplaats", (int)response.StatusCode);
             BotLog.Write($"Listing pages returned {(int)response.StatusCode}: skipping extra info for 30 minutes.");
             return (false, false, false);
         }
 
+        if (!response.IsSuccessStatusCode)
+        {
+            domainThrottler.RecordFailure("Marktplaats", (int)response.StatusCode);
+        }
         response.EnsureSuccessStatusCode();
+        domainThrottler.RecordSuccess("Marktplaats", detailMs);
         string html = await response.Content.ReadAsStringAsync();
 
         string pagePriceCentsStr = FindInText(html, """priceInfo":\{[^}]*"priceCents":(\d+)""");
@@ -1336,6 +1411,17 @@ async Task<(bool Fetched, bool NotFound, bool Reserved)> AddPageDetails(Listing 
             {
                 ad.Price = cents / 100.0;
             }
+            else
+            {
+                double ldPrice = AdaptiveHtmlExtractor.ExtractPriceFromJsonLd(html);
+                if (ldPrice > 0)
+                {
+                    ad.Price = ldPrice;
+                    ad.UsedFallbackParse = true;
+                    ad.FallbackParseNote = "JSON-LD price";
+                    AdaptiveHtmlExtractor.NotifyFallbackUsed("Marktplaats", "JSON-LD price");
+                }
+            }
         }
         else if (ad.Price == 0 && ad.PriceType == "MIN_BID")
         {
@@ -1343,6 +1429,18 @@ async Task<(bool Fetched, bool NotFound, bool Reserved)> AddPageDetails(Listing 
             {
                 ad.Price = cents / 100.0;
                 ad.PriceText = $"Bieden vanaf {Listing.FormatEuro(ad.Price)}";
+            }
+            else
+            {
+                double ldPrice = AdaptiveHtmlExtractor.ExtractPriceFromJsonLd(html);
+                if (ldPrice > 0)
+                {
+                    ad.Price = ldPrice;
+                    ad.PriceText = $"Bieden vanaf {Listing.FormatEuro(ad.Price)}";
+                    ad.UsedFallbackParse = true;
+                    ad.FallbackParseNote = "JSON-LD price";
+                    AdaptiveHtmlExtractor.NotifyFallbackUsed("Marktplaats", "JSON-LD price");
+                }
             }
         }
 
@@ -1387,11 +1485,23 @@ async Task<(bool Fetched, bool NotFound, bool Reserved)> AddPageDetails(Listing 
             ad.SellerReviewCount = parsedReviews;
         }
 
-        string descriptionHtml = ExtractDescriptionHtml(html);
-        if (descriptionHtml != "")
+        string descriptionText = AdaptiveHtmlExtractor.ExtractDescriptionAdaptive(
+            "marktplaats",
+            html,
+            h =>
+            {
+                string descHtml = ExtractDescriptionHtml(h);
+                if (descHtml == "")
+                {
+                    return "";
+                }
+                string t = Regex.Replace(descHtml, "<[^>]+>", "\n");
+                return WebUtility.HtmlDecode(t).Trim();
+            },
+            out _);
+        if (descriptionText != "")
         {
-            string text = Regex.Replace(descriptionHtml, "<[^>]+>", "\n");
-            ad.Description = WebUtility.HtmlDecode(text).Trim();
+            ad.Description = descriptionText;
         }
 
         ad.BidCount = 0;
@@ -1419,6 +1529,10 @@ async Task<(bool Fetched, bool NotFound, bool Reserved)> AddPageDetails(Listing 
     {
         BotLog.Write($"Couldn't get extra info for '{ad.Title}': {ex.Message}");
         return (false, false, false);
+    }
+    finally
+    {
+        mpDetailGate.Release();
     }
 }
 
@@ -1966,26 +2080,35 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
     }
 
     List<(bool Good, string Title, double Price)> feedbackExamples = EventLog.GetFeedbackExamples(rule.Key, 3, 3);
-    AiGradeResult? aiGrade = await user.AiGrader.GradeAsync(ad, rule, user.Settings, feedbackExamples);
-    if (aiGrade != null)
+    bool instantUrgentAi = rule.Urgent &&
+                           user.AiGrader.IsReady(user.Settings) &&
+                           !user.Settings.AiAutoSkip &&
+                           forcedAlert != "PRICE ERROR";
+    AiGradeResult? aiGrade = null;
+
+    if (!instantUrgentAi)
     {
-        if (!aiGrade.Match)
+        aiGrade = await user.AiGrader.GradeAsync(ad, rule, user.Settings, feedbackExamples);
+        if (aiGrade != null)
         {
-            string typeTag = aiGrade.ItemType != "" ? $"[{aiGrade.ItemType}] " : "";
-            return Skip($"AI mismatch {typeTag}{aiGrade.Reason}", "other",
-                $"Skipped (AI mismatch {typeTag}{aiGrade.Reason}): {ad.Title}");
-        }
+            if (!aiGrade.Match)
+            {
+                string typeTag = aiGrade.ItemType != "" ? $"[{aiGrade.ItemType}] " : "";
+                return Skip($"AI mismatch {typeTag}{aiGrade.Reason}", "other",
+                    $"Skipped (AI mismatch {typeTag}{aiGrade.Reason}): {ad.Title}");
+            }
 
-        ad.AiVerdict = aiGrade.Verdict;
-        ad.AiReason = aiGrade.Reason;
-        ad.AiResale = aiGrade.Resale;
-        ad.AiMaxBid = aiGrade.MaxBid;
-        ad.AiPlate = aiGrade.Plate;
-        ad.AiOpener = aiGrade.Opener;
+            ad.AiVerdict = aiGrade.Verdict;
+            ad.AiReason = aiGrade.Reason;
+            ad.AiResale = aiGrade.Resale;
+            ad.AiMaxBid = aiGrade.MaxBid;
+            ad.AiPlate = aiGrade.Plate;
+            ad.AiOpener = aiGrade.Opener;
 
-        if (user.Settings.AiAutoSkip && aiGrade.Verdict == "SKIP")
-        {
-            return Skip($"AI SKIP: {aiGrade.Reason}", "other", $"Skipped (AI: {aiGrade.Reason}): {ad.Title}");
+            if (user.Settings.AiAutoSkip && aiGrade.Verdict == "SKIP")
+            {
+                return Skip($"AI SKIP: {aiGrade.Reason}", "other", $"Skipped (AI: {aiGrade.Reason}): {ad.Title}");
+            }
         }
     }
 
@@ -2036,14 +2159,32 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
     bool night = Filters.IsNight(user.Settings);
     bool isWatched = user.Watchlist.Contains(ad.Id);
     long sentMessageId;
+    bool sentIsPhoto;
+    SemaphoreSlim userTgGate = tgSendGates.GetOrAdd(user.ChatId, _ => new SemaphoreSlim(1, 1));
+    await userTgGate.WaitAsync();
     try
     {
-        sentMessageId = await user.Telegram.SendListing(ad, night, alert, isWatched, user.Settings.IsDutch);
+        if (lastTgSendUtc.TryGetValue(user.ChatId, out DateTime prevSendUtc))
+        {
+            double remainingMs = 1000.0 - (DateTime.UtcNow - prevSendUtc).TotalMilliseconds;
+            if (remainingMs > 10)
+            {
+                await Task.Delay((int)remainingMs);
+            }
+        }
+
+        (sentMessageId, sentIsPhoto) = await user.Telegram.SendListingDetailed(
+            ad, night, alert, isWatched, user.Settings.IsDutch, aiPending: instantUrgentAi);
+        lastTgSendUtc[user.ChatId] = DateTime.UtcNow;
     }
     catch (Exception ex)
     {
         BotLog.Write($"Couldn't send '{ad.Title}' to Telegram: {ex.Message}");
         return false;
+    }
+    finally
+    {
+        userTgGate.Release();
     }
 
     double delayMin = ad.PostedAt != DateTime.MinValue
@@ -2074,14 +2215,75 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
         category = ad.CategoryId,
         alert,
         delayMin = delayMin >= 0 ? delayMin : 0,
-        aiVerdict = ad.AiVerdict,
+        aiVerdict = instantUrgentAi ? "PENDING" : ad.AiVerdict,
         aiType = aiGrade?.ItemType ?? ""
     });
     webDashboard.BroadcastUpdate();
     user.Stats.RecordSent(rule.Key, ad.Price);
-    await Task.Delay(1000);
     user.ListingsSent++;
     BotLog.Write($"Sent ({user.Name} / {rule.Query}): {ad.Title}");
+
+    // Instant urgent alert: grade with AI in the background and edit the sent Telegram message 2-3s later
+    if (instantUrgentAi && sentMessageId > 0)
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                AiGradeResult? bgGrade = await user.AiGrader.GradeAsync(ad, rule, user.Settings, feedbackExamples);
+                if (bgGrade != null)
+                {
+                    if (!bgGrade.Match)
+                    {
+                        string typeTag = bgGrade.ItemType != "" ? $"[{bgGrade.ItemType}] " : "";
+                        ad.AiVerdict = "MISMATCH";
+                        ad.AiReason = $"{typeTag}{bgGrade.Reason}".Trim();
+                    }
+                    else
+                    {
+                        ad.AiVerdict = bgGrade.Verdict;
+                        ad.AiReason = bgGrade.Reason;
+                        ad.AiResale = bgGrade.Resale;
+                        ad.AiMaxBid = bgGrade.MaxBid;
+                        ad.AiPlate = bgGrade.Plate;
+                        ad.AiOpener = bgGrade.Opener;
+                    }
+
+                    if ((rule.IsCarRule || ad.CategoryId == 91) && ad.RdwInfo == null &&
+                        RdwLookup.IsValidDutchPlate(ad.AiPlate))
+                    {
+                        ad.LicensePlate = RdwLookup.FormatPlate(ad.AiPlate);
+                        ad.RdwInfo = await RdwLookup.LookupAsync(browserOtherClient, ad.LicensePlate, ad.Title);
+                    }
+
+                    user.RememberSentMessage(ad, sentMessageId);
+                }
+
+                await userTgGate.WaitAsync();
+                try
+                {
+                    await user.Telegram.EditListingMessage(
+                        sentMessageId,
+                        sentIsPhoto,
+                        ad,
+                        alert,
+                        user.Watchlist.Contains(ad.Id),
+                        user.Settings.IsDutch);
+                }
+                finally
+                {
+                    userTgGate.Release();
+                }
+
+                webDashboard.BroadcastUpdate();
+            }
+            catch (Exception ex)
+            {
+                BotLog.Write($"Background AI edit failed for '{ad.Title}': {ex.Message}");
+            }
+        });
+    }
+
     return true;
 }
 
@@ -2142,49 +2344,156 @@ int userTurnOffset = 0;
     return (null, "");
 }
 
-// 30-40s Category Firehose: polls the newest 100 listings in each active L1 category
-// and matches all user searches locally in memory for fast detection with fewer requests.
-async Task CheckCategoryFirehose()
-{
-    HashSet<string> activeCategories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-    foreach (UserSession u in userManager.AllUsers)
+// Bounded async alert pipeline so AI grading, thumbnail hashing, RDW lookups, Vinted country checks,
+// and Telegram delivery run in parallel (3 workers) without ever stalling Marktplaats or eBay polling.
+Channel<(UserSession User, Listing Ad, List<string> RuleKeys, string ForcedAlert, bool MarkDropCheckedOnSkip)> alertQueue =
+    Channel.CreateBounded<(UserSession, Listing, List<string>, string, bool)>(new BoundedChannelOptions(256)
     {
-        if (u.Paused || !u.OnboardingComplete || !u.Settings.FastCategoryMode)
-        {
-            continue;
-        }
-        foreach (SearchRule r in u.SearchList.GetRulesSnapshot())
-        {
-            if (r.Category != "")
-            {
-                activeCategories.Add(r.Category);
-            }
-        }
+        FullMode = BoundedChannelFullMode.Wait,
+        SingleReader = false,
+        SingleWriter = false
+    });
+ConcurrentDictionary<string, byte> inFlightAlerts = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+
+async ValueTask EnqueueAlert(
+    UserSession user,
+    Listing ad,
+    List<string> ruleKeys,
+    string forcedAlert = "",
+    bool markDropCheckedOnSkip = false)
+{
+    if (ruleKeys.Count == 0)
+    {
+        return;
     }
 
-    bool isNight = Filters.IsNight(owner.Settings);
-    foreach (string cat in activeCategories)
+    string flightKey = $"{user.ChatId}|{ad.Id}|{forcedAlert}";
+    if (forcedAlert != "PRICE DROP" && user.HasSeen(ad.Id))
     {
-        DateTime nextDue = nextCategoryCheck.GetValueOrDefault(cat, DateTime.MinValue);
+        return;
+    }
+
+    if (!inFlightAlerts.TryAdd(flightKey, 0))
+    {
+        return;
+    }
+
+    try
+    {
+        await alertQueue.Writer.WriteAsync((user, ad.Clone(), ruleKeys, forcedAlert, markDropCheckedOnSkip));
+    }
+    catch
+    {
+        inFlightAlerts.TryRemove(flightKey, out _);
+    }
+}
+
+async Task RunAlertWorkerAsync(int workerId)
+{
+    await foreach (var item in alertQueue.Reader.ReadAllAsync())
+    {
+        string flightKey = $"{item.User.ChatId}|{item.Ad.Id}|{item.ForcedAlert}";
+        try
+        {
+            foreach (string ruleKey in item.RuleKeys)
+            {
+                bool sent = await TrySend(item.User, item.Ad, ruleKey, item.ForcedAlert);
+                if (sent)
+                {
+                    break;
+                }
+
+                if (item.MarkDropCheckedOnSkip)
+                {
+                    item.User.History.MarkPriceDropChecked(item.Ad.Id, ruleKey);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            BotLog.Write($"Alert worker #{workerId} error for '{item.Ad.Title}': {ex.Message}");
+        }
+        finally
+        {
+            inFlightAlerts.TryRemove(flightKey, out _);
+        }
+    }
+}
+
+// 25-35s Category Firehose with L2 hot-subcategory promotion:
+// Any L2 subcategory with 3+ searches (e.g. 322/353 GPUs, 322/343 CPUs) gets its own direct L2 top-100 firehose
+// so busy hardware ads never scroll off the L1 top-100 page. Remaining rules share the L1 bucket.
+async Task CheckCategoryFirehose()
+{
+    List<UserSession> firehoseUsers = userManager.AllUsers
+        .Where(u => !u.Paused && u.OnboardingComplete && u.Settings.FastCategoryMode)
+        .ToList();
+
+    List<(UserSession User, List<SearchRule> Rules)> userRules = firehoseUsers
+        .Select(u => (u, u.SearchList.GetRulesSnapshot()))
+        .ToList();
+
+    List<FirehoseBucket> buckets = SearchScheduler.PlanFirehoseBuckets(
+        userRules.SelectMany(x => x.Rules),
+        hotSubCategoryThreshold: 3);
+
+    HashSet<string> hotFeedKeys = new HashSet<string>(
+        buckets.Where(b => b.IsHotSubCategory).Select(b => b.FeedKey),
+        StringComparer.OrdinalIgnoreCase);
+
+    bool isNight = Filters.IsNight(owner.Settings);
+    int fetchedThisSweep = 0;
+
+    foreach (FirehoseBucket bucket in buckets)
+    {
+        if (DateTime.Now < limiter.PausedUntil)
+        {
+            return;
+        }
+
+        string feedKey = bucket.FeedKey;
+        DateTime nextDue = nextCategoryCheck.GetValueOrDefault(feedKey, DateTime.MinValue);
         if (DateTime.Now < nextDue)
         {
             continue;
+        }
+
+        List<(UserSession User, List<SearchRule> Rules)> catUsers = new List<(UserSession, List<SearchRule>)>();
+        foreach (var (u, rules) in userRules)
+        {
+            List<SearchRule> matching = rules.Where(r => bucket.MatchesRule(r, hotFeedKeys)).ToList();
+            if (matching.Count > 0)
+            {
+                catUsers.Add((u, matching));
+            }
+        }
+        if (catUsers.Count == 0)
+        {
+            continue;
+        }
+
+        if (fetchedThisSweep > 0)
+        {
+            // Brief polite gap between consecutive due categories so we never burst Marktplaats
+            await Task.Delay(Random.Shared.Next(600, 1100));
         }
 
         bool quiet;
         long newest;
         lock (watermarkLock)
         {
-            quiet = !newestIdPerCategory.TryGetValue(cat, out newest) || newest <= 0;
+            quiet = !newestIdPerCategory.TryGetValue(feedKey, out newest) || newest <= 0;
         }
         long highest = newest;
         bool foundNewInCat = false;
 
         try
         {
-            string url =
-                $"https://www.marktplaats.nl/lrp/api/search?l1CategoryId={cat}&limit=100&sortBy=SORT_INDEX&sortOrder=DECREASING&postcode={Uri.EscapeDataString(owner.Postcode)}";
-            List<Listing> ads = await FetchListings(url, $"cat|{cat}|{owner.Postcode}", bypassCache: true);
+            string url = bucket.L2SubCategory > 0
+                ? $"https://www.marktplaats.nl/lrp/api/search?l1CategoryId={bucket.L1Category}&l2CategoryId={bucket.L2SubCategory}&limit=100&sortBy=SORT_INDEX&sortOrder=DECREASING&postcode={Uri.EscapeDataString(owner.Postcode)}"
+                : $"https://www.marktplaats.nl/lrp/api/search?l1CategoryId={bucket.L1Category}&limit=100&sortBy=SORT_INDEX&sortOrder=DECREASING&postcode={Uri.EscapeDataString(owner.Postcode)}";
+            List<Listing> ads = await FetchListings(url, $"cat|{feedKey}|{owner.Postcode}", bypassCache: true);
+            fetchedThisSweep++;
 
             foreach (Listing ad in ads)
             {
@@ -2201,16 +2510,14 @@ async Task CheckCategoryFirehose()
                     foundNewInCat = true;
                 }
 
-                foreach (UserSession u in userManager.AllUsers)
+                foreach (var (u, catRules) in catUsers)
                 {
-                    if (u.Paused || !u.OnboardingComplete || !u.Settings.FastCategoryMode)
-                    {
-                        continue;
-                    }
+                    List<string>? matchedKeys = null;
+                    bool alreadySeen = isOld || u.HasSeen(ad.Id);
 
-                    foreach (SearchRule rule in u.SearchList.GetRulesSnapshot())
+                    foreach (SearchRule rule in catRules)
                     {
-                        if (!string.Equals(rule.Category, cat, StringComparison.OrdinalIgnoreCase))
+                        if (rule.SubCategory != 0 && ad.CategoryId != 0 && ad.CategoryId != rule.SubCategory)
                         {
                             continue;
                         }
@@ -2223,40 +2530,32 @@ async Task CheckCategoryFirehose()
                         // Record all matching firehose ads (at all prices) as uncapped so auto-pricing never drifts downward
                         u.History.Remember(ad, rule.Key, uncapped: true);
 
-                        if (isOld || u.HasSeen(ad.Id))
+                        if (alreadySeen)
                         {
                             continue;
                         }
 
                         u.Stats.RecordNew(rule.Key);
-                        if (await TrySend(u, ad, rule.Key))
-                        {
-                            break; // Already sent to this user
-                        }
+                        matchedKeys ??= new List<string>();
+                        matchedKeys.Add(rule.Key);
+                    }
+
+                    if (matchedKeys != null)
+                    {
+                        await EnqueueAlert(u, ad, matchedKeys);
                     }
                 }
             }
 
             // Detect listings disappearing within 60 min ("probably sold") across active firehose users
-            foreach (UserSession u in userManager.AllUsers)
+            foreach (var (u, catRules) in catUsers)
             {
-                if (u.Paused || !u.OnboardingComplete || !u.Settings.FastCategoryMode)
-                {
-                    continue;
-                }
-
-                List<SearchRule> catRules = u.SearchList.GetRulesSnapshot()
-                    .Where(r => string.Equals(r.Category, cat, StringComparison.OrdinalIgnoreCase))
-                    .ToList();
-                if (catRules.Count == 0)
-                {
-                    continue;
-                }
-
                 u.SoldTracker.ObserveBatch(
-                    $"cat:{cat}",
+                    $"cat:{feedKey}",
                     ads,
-                    resolveSearchKey: item => catRules.FirstOrDefault(r => Filters.MatchesSearch(r.Query, item))?.Key ?? "",
+                    resolveSearchKey: item => catRules.FirstOrDefault(r =>
+                        (r.SubCategory == 0 || item.CategoryId == 0 || item.CategoryId == r.SubCategory) &&
+                        Filters.MatchesSearch(r.Query, item))?.Key ?? "",
                     wasAlertedCheck: id => u.HasSeen(id));
             }
 
@@ -2264,12 +2563,12 @@ async Task CheckCategoryFirehose()
             {
                 lock (watermarkLock)
                 {
-                    newestIdPerCategory[cat] = highest;
+                    newestIdPerCategory[feedKey] = highest;
                 }
                 SaveWatermarks();
             }
 
-            foreach (UserSession u in userManager.AllUsers)
+            foreach (var (u, _) in catUsers)
             {
                 u.History.SaveIfNeeded();
                 u.Stats.SaveIfNeeded();
@@ -2277,30 +2576,28 @@ async Task CheckCategoryFirehose()
         }
         catch (Exception ex)
         {
-            await HandleError($"category {cat}", ex);
+            await HandleError($"category {feedKey}", ex);
         }
 
-        // Calmer adaptive firehose: ~45s active, backs off up to ~2 min when quiet, ~2-3 min at night (±20% jitter)
+        // Fast adaptive firehose: ~25s active for hot L2 subcategories, ~30s for L1, backs off up to ~90s when quiet, ~2-3 min at night (±20% jitter)
+        double activeBase = bucket.IsHotSubCategory ? 25 : 30;
         double waitSec;
         if (isNight)
         {
-            waitSec = 150; // ~2 to 3 min with ±20% jitter
+            waitSec = 150;
         }
         else if (foundNewInCat || quiet)
         {
-            waitSec = 45;
+            waitSec = activeBase;
         }
         else
         {
-            double prev = categoryWaitSeconds.GetValueOrDefault(cat, 45);
-            waitSec = Math.Min(120, Math.Max(45, prev * 1.35));
+            double prev = categoryWaitSeconds.GetValueOrDefault(feedKey, activeBase);
+            waitSec = Math.Min(90, Math.Max(activeBase, prev * 1.35));
         }
 
-        categoryWaitSeconds[cat] = waitSec;
-        nextCategoryCheck[cat] = DateTime.Now.AddSeconds(SearchScheduler.ApplyJitter(waitSec));
-
-        // At most one category firehose fetch per loop cycle so we never burst Marktplaats
-        return;
+        categoryWaitSeconds[feedKey] = waitSec;
+        nextCategoryCheck[feedKey] = DateTime.Now.AddSeconds(SearchScheduler.ApplyJitter(waitSec));
     }
 }
 
@@ -2366,6 +2663,122 @@ async Task CheckDailyUncappedSurvey()
     }
 }
 
+// Shared helpers for round-robin extra sources (2dehands.be, Vinted.nl, eBay.de)
+List<SearchRule> CollectActiveRules(
+    Func<BotSettings, bool> isEnabled,
+    Func<SearchRule, bool>? ruleFilter = null,
+    bool separateCategories = false)
+{
+    Dictionary<string, SearchRule> merged = new Dictionary<string, SearchRule>(StringComparer.OrdinalIgnoreCase);
+    foreach (UserSession u in userManager.AllUsers)
+    {
+        if (u.Paused || !u.OnboardingComplete || !isEnabled(u.Settings))
+        {
+            continue;
+        }
+
+        foreach (SearchRule r in u.SearchList.GetRulesSnapshot())
+        {
+            if (ruleFilter != null && !ruleFilter(r))
+            {
+                continue;
+            }
+
+            int effMax = u.AutoPrices.GetEffectiveMaxPrice(r);
+            string mergeKey = separateCategories ? r.Key : r.Query;
+            if (!merged.TryGetValue(mergeKey, out SearchRule? existing))
+            {
+                merged[mergeKey] = new SearchRule
+                {
+                    Query = r.Query,
+                    MaxPrice = effMax,
+                    Category = r.Category,
+                    SubCategory = r.SubCategory,
+                    Urgent = r.Urgent
+                };
+            }
+            else
+            {
+                bool anyUnlimited = existing.MaxPrice <= 0 || effMax <= 0;
+                existing.MaxPrice = anyUnlimited ? 0 : Math.Max(existing.MaxPrice, effMax);
+                existing.Urgent = existing.Urgent || r.Urgent;
+            }
+        }
+    }
+    return merged.Values.ToList();
+}
+
+async Task DispatchQueryResults(
+    string query,
+    List<Listing> ads,
+    Func<BotSettings, bool> isEnabled,
+    Func<UserSession, Listing, SearchRule, bool>? extraFilter = null,
+    bool recordHistory = true,
+    Func<SearchRule, bool>? ruleSelector = null)
+{
+    if (query == "" || ads.Count == 0)
+    {
+        return;
+    }
+
+    List<(UserSession User, List<SearchRule> Rules)> activeUsers = new List<(UserSession, List<SearchRule>)>();
+    foreach (UserSession u in userManager.AllUsers)
+    {
+        if (u.Paused || !u.OnboardingComplete || !isEnabled(u.Settings))
+        {
+            continue;
+        }
+
+        List<SearchRule> applicable = u.SearchList.GetRulesSnapshot()
+            .Where(r => ruleSelector != null
+                ? ruleSelector(r)
+                : string.Equals(r.Query, query, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (applicable.Count > 0)
+        {
+            activeUsers.Add((u, applicable));
+        }
+    }
+
+    if (activeUsers.Count == 0)
+    {
+        return;
+    }
+
+    foreach (Listing ad in ads)
+    {
+        foreach (var (u, rulesForUser) in activeUsers)
+        {
+            if (u.HasSeen(ad.Id))
+            {
+                continue;
+            }
+
+            List<string>? matchedKeys = null;
+            foreach (SearchRule userRule in rulesForUser)
+            {
+                if (extraFilter != null && !extraFilter(u, ad, userRule))
+                {
+                    continue;
+                }
+
+                if (recordHistory)
+                {
+                    u.History.Remember(ad, userRule.Key);
+                }
+                u.Stats.RecordNew(userRule.Key);
+                matchedKeys ??= new List<string>();
+                matchedKeys.Add(userRule.Key);
+            }
+
+            if (matchedKeys != null)
+            {
+                await EnqueueAlert(u, ad, matchedKeys);
+            }
+        }
+    }
+}
+
 async Task CheckTweakersFeed()
 {
     bool anyEnabled = userManager.AllUsers.Any(u => !u.Paused && u.OnboardingComplete && u.Settings.EnableTweakers);
@@ -2389,16 +2802,24 @@ async Task CheckTweakersFeed()
         BotLog.Write("Tweakers returned 403 three times in a row — auto-disabled Tweakers in settings (re-enable in /settings on a home IP).");
         return;
     }
-    foreach (Listing ad in newAds)
+
+    foreach (UserSession u in userManager.AllUsers)
     {
-        foreach (UserSession u in userManager.AllUsers)
+        if (u.Paused || !u.OnboardingComplete || !u.Settings.EnableTweakers)
         {
-            if (u.Paused || !u.OnboardingComplete || !u.Settings.EnableTweakers || u.HasSeen(ad.Id))
+            continue;
+        }
+
+        List<SearchRule> rules = u.SearchList.GetRulesSnapshot();
+        foreach (Listing ad in newAds)
+        {
+            if (u.HasSeen(ad.Id))
             {
                 continue;
             }
 
-            foreach (SearchRule rule in u.SearchList.GetRulesSnapshot())
+            List<string>? matchedKeys = null;
+            foreach (SearchRule rule in rules)
             {
                 if (!Filters.MatchesSearch(rule.Query, ad))
                 {
@@ -2406,10 +2827,13 @@ async Task CheckTweakersFeed()
                 }
 
                 u.Stats.RecordNew(rule.Key);
-                if (await TrySend(u, ad, rule.Key))
-                {
-                    break;
-                }
+                matchedKeys ??= new List<string>();
+                matchedKeys.Add(rule.Key);
+            }
+
+            if (matchedKeys != null)
+            {
+                await EnqueueAlert(u, ad, matchedKeys);
             }
         }
     }
@@ -2421,101 +2845,40 @@ async Task CheckExtraSources()
     if (userManager.AllUsers.Any(u => !u.Paused && u.OnboardingComplete && u.Settings.EnableCoolblue))
     {
         List<Listing> cbAds = await coolblueSource.FetchNextCategoryIfDueAsync(browserOtherClient, TimeSpan.FromSeconds(75));
-        foreach (Listing ad in cbAds)
+        if (cbAds.Count > 0)
         {
             foreach (UserSession u in userManager.AllUsers)
             {
-                if (u.Paused || !u.OnboardingComplete || !u.Settings.EnableCoolblue || u.HasSeen(ad.Id))
+                if (u.Paused || !u.OnboardingComplete || !u.Settings.EnableCoolblue)
                 {
                     continue;
                 }
 
-                foreach (SearchRule rule in u.SearchList.GetRulesSnapshot())
+                List<SearchRule> rules = u.SearchList.GetRulesSnapshot();
+                foreach (Listing ad in cbAds)
                 {
-                    int effMax = u.AutoPrices.GetEffectiveMaxPrice(rule);
-                    if (!Filters.MatchesSearch(rule.Query, ad) || !CoolblueSource.IsPriceErrorDeal(ad, effMax))
+                    if (u.HasSeen(ad.Id))
                     {
                         continue;
                     }
 
-                    u.Stats.RecordNew(rule.Key);
-                    if (await TrySend(u, ad, rule.Key, "PRICE ERROR"))
+                    List<string>? matchedKeys = null;
+                    foreach (SearchRule rule in rules)
                     {
-                        break;
-                    }
-                }
-            }
-        }
-    }
+                        int effMax = u.AutoPrices.GetEffectiveMaxPrice(rule);
+                        if (!Filters.MatchesSearch(rule.Query, ad) || !CoolblueSource.IsPriceErrorDeal(ad, effMax))
+                        {
+                            continue;
+                        }
 
-    // Helper for per-query round-robin sources (2dehands.be, Vinted.nl, eBay.de)
-    List<SearchRule> CollectActiveRules(Func<BotSettings, bool> isEnabled, Func<SearchRule, bool>? ruleFilter = null)
-    {
-        Dictionary<string, SearchRule> merged = new Dictionary<string, SearchRule>(StringComparer.OrdinalIgnoreCase);
-        foreach (UserSession u in userManager.AllUsers)
-        {
-            if (u.Paused || !u.OnboardingComplete || !isEnabled(u.Settings))
-            {
-                continue;
-            }
-
-            foreach (SearchRule r in u.SearchList.GetRulesSnapshot())
-            {
-                if (ruleFilter != null && !ruleFilter(r))
-                {
-                    continue;
-                }
-
-                if (!merged.TryGetValue(r.Query, out SearchRule? existing) || r.MaxPrice > existing.MaxPrice || (r.Urgent && !existing.Urgent))
-                {
-                    merged[r.Query] = r;
-                }
-            }
-        }
-        return merged.Values.ToList();
-    }
-
-    async Task DispatchQueryResults(
-        string query,
-        List<Listing> ads,
-        Func<BotSettings, bool> isEnabled,
-        Func<UserSession, Listing, SearchRule, bool>? extraFilter = null,
-        bool recordHistory = true)
-    {
-        if (query == "" || ads.Count == 0)
-        {
-            return;
-        }
-
-        foreach (Listing ad in ads)
-        {
-            foreach (UserSession u in userManager.AllUsers)
-            {
-                if (u.Paused || !u.OnboardingComplete || !isEnabled(u.Settings) || u.HasSeen(ad.Id))
-                {
-                    continue;
-                }
-
-                foreach (SearchRule userRule in u.SearchList.GetRulesSnapshot())
-                {
-                    if (!string.Equals(userRule.Query, query, StringComparison.OrdinalIgnoreCase))
-                    {
-                        continue;
+                        u.Stats.RecordNew(rule.Key);
+                        matchedKeys ??= new List<string>();
+                        matchedKeys.Add(rule.Key);
                     }
 
-                    if (extraFilter != null && !extraFilter(u, ad, userRule))
+                    if (matchedKeys != null)
                     {
-                        continue;
-                    }
-
-                    if (recordHistory)
-                    {
-                        u.History.Remember(ad, userRule.Key);
-                    }
-                    u.Stats.RecordNew(userRule.Key);
-                    if (await TrySend(u, ad, userRule.Key))
-                    {
-                        break;
+                        await EnqueueAlert(u, ad, matchedKeys, "PRICE ERROR");
                     }
                 }
             }
@@ -2553,143 +2916,226 @@ async Task CheckExtraSources()
             recordHistory: false);
     }
 
-    // 4. eBay.de: opt-in only via 'ebay' flag (parts/components), Buy It Now shipping to NL, shipping counted into Price
-    if (ebaySource.IsConfigured)
-    {
-        List<SearchRule> ebayRules = CollectActiveRules(s => s.EnableEbay, r => r.Ebay);
-        if (ebayRules.Count > 0)
-        {
-            var (eQuery, eAds) = await ebaySource.FetchNextDueAsync(
-                browserOtherClient, ebayRules, TimeSpan.FromSeconds(25), TimeSpan.FromMinutes(8));
-            await DispatchQueryResults(
-                eQuery,
-                eAds,
-                s => s.EnableEbay,
-                (_, ad, r) => r.Ebay && Filters.MatchesSearch(r.Query, ad),
-                recordHistory: false);
-        }
-    }
+    SaveSourceSeen(force: false);
 }
 
-while (true)
+// Dedicated eBay.de check: runs in its own independent loop with day/night + dynamic budget glide pacing
+// (16s day / 60s night = ~4,080/day max, hard safety stop at 4,400 / 600 remaining buffer).
+async Task CheckEbaySource()
 {
-    try
+    if (!ebaySource.IsConfigured)
     {
-        await CheckAutoReload();
-        await CheckPeriodicTasks();
+        return;
+    }
 
-        if (DateTime.Now < limiter.PausedUntil)
-        {
-            await PollTelegramUpdates();
-            await Task.Delay(1000);
-            continue;
-        }
+    List<SearchRule> ebayRules = CollectActiveRules(s => s.EnableEbay, r => r.Ebay, separateCategories: true);
+    if (ebayRules.Count == 0)
+    {
+        return;
+    }
 
-        await CheckCategoryFirehose();
-        await CheckDailyUncappedSurvey();
-        await CheckTweakersFeed();
-        await CheckExtraSources();
-        await CheckNextWatchedListing();
+    TimeSpan globalGap = ebaySource.RecommendedGlobalGap(owner.Settings);
+    var (eQuery, eAds) = await ebaySource.FetchNextDueAsync(
+        browserOtherClient, ebayRules, globalGap, TimeSpan.FromMinutes(1));
+    await DispatchQueryResults(
+        eQuery,
+        eAds,
+        s => s.EnableEbay,
+        (_, ad, r) => r.Ebay && Filters.MatchesSearch(r.Query, ad),
+        recordHistory: false,
+        ruleSelector: r => r.Ebay && EbaySource.SlotCoversRule(eQuery, r));
 
-        var (activeUser, search) = PickNextDueSearch();
-        if (activeUser == null || search == "")
-        {
-            await PollTelegramUpdates();
-            await Task.Delay(1000);
-            continue;
-        }
+    SaveSourceSeen(force: false);
+}
 
-        if (!activeUser.SearchList.TryGetRule(search, out SearchRule? rule) || rule == null)
-        {
-            continue;
-        }
-
-        long newest = activeUser.GetWatermark(rule.Key);
-        bool quiet = newest <= 0;
-        bool foundNew = false;
-
+// Independent async loops + 3 parallel alert workers so Marktplaats, eBay.de, Vinted/Coolblue/2dehands/Tweakers,
+// maintenance, AI grading, and Telegram long-polling never block each other.
+Task telegramLoop = Task.Run(async () =>
+{
+    while (true)
+    {
         try
         {
-            string url =
-                $"https://www.marktplaats.nl/lrp/api/search?query={Uri.EscapeDataString(rule.Query)}&limit=30&sortBy=SORT_INDEX&sortOrder=DECREASING&postcode={Uri.EscapeDataString(activeUser.Postcode)}";
-            if (rule.Category != "")
-            {
-                url += $"&l1CategoryId={rule.Category}";
-            }
-            if (rule.SubCategory != 0)
-            {
-                url += $"&l2CategoryId={rule.SubCategory}";
-            }
-
-            string cacheKey = $"{rule.Query.ToLowerInvariant()}|{rule.Category}|{rule.SubCategory}|{activeUser.Postcode}";
-            List<Listing> ads = await FetchListings(url, cacheKey);
-            activeUser.ChecksDone++;
-            activeUser.Digest.RecordCheck();
-            activeUser.Stats.RecordCheck(rule.Key);
-            activeUser.SoldTracker.ObserveBatch($"search:{rule.Key}", ads, _ => rule.Key, id => activeUser.HasSeen(id));
-
-            long highestThisCheck = newest;
-
-            foreach (Listing ad in ads)
-            {
-                long idNumber = 0;
-                bool hasNumericId = ad.Id.Length > 1 && long.TryParse(ad.Id.AsSpan(1), out idNumber);
-                if (hasNumericId && idNumber > highestThisCheck)
-                {
-                    highestThisCheck = idNumber;
-                }
-
-                double oldPrice = activeUser.History.Remember(ad, rule.Key);
-                if (oldPrice > 0 && ad.Price > 0 && ad.Price <= oldPrice * 0.90)
-                {
-                    ad.OldPrice = oldPrice;
-                    bool sentDrop = await TrySend(activeUser, ad, rule.Key, "PRICE DROP");
-                    if (!sentDrop)
-                    {
-                        activeUser.History.MarkPriceDropChecked(ad.Id, rule.Key);
-                    }
-
-                    continue;
-                }
-
-                if (quiet)
-                {
-                    continue;
-                }
-
-                if (hasNumericId ? idNumber <= newest : activeUser.HasSeen(ad.Id))
-                {
-                    continue;
-                }
-
-                foundNew = true;
-                activeUser.Stats.RecordNew(rule.Key);
-
-                await TrySend(activeUser, ad, rule.Key);
-            }
-
-            if (highestThisCheck > 0)
-            {
-                activeUser.SetWatermark(rule.Key, highestThisCheck);
-                SaveWatermarks();
-            }
-
-            activeUser.History.SaveIfNeeded();
-            activeUser.Stats.SaveIfNeeded();
+            await PollTelegramUpdates(timeoutSeconds: 20);
+            await Task.Delay(250);
         }
         catch (Exception ex)
         {
-            await HandleError(rule.Query, ex);
+            BotLog.Write($"Telegram loop error: {ex.Message}");
+            await Task.Delay(3000);
+        }
+    }
+});
+
+Task maintenanceLoop = Task.Run(async () =>
+{
+    while (true)
+    {
+        try
+        {
+            await CheckAutoReload();
+            await CheckPeriodicTasks();
+        }
+        catch (Exception ex)
+        {
+            BotLog.Write($"Maintenance loop error: {ex.Message}");
         }
 
-        bool coveredByFirehose = activeUser.Settings.FastCategoryMode && rule.Category != "";
-        activeUser.Scheduler.Done(rule.Key, foundNew, rule.Urgent, Filters.IsNight(activeUser.Settings), quiet, coveredByFirehose);
-        await PollTelegramUpdates();
-        await DelayWithCommands(limiter.NextDelayWithJitterMs());
+        await Task.Delay(10_000);
     }
-    catch (Exception ex)
+});
+
+Task ebayLoop = Task.Run(async () =>
+{
+    if (ebaySource.IsConfigured)
     {
-        BotLog.Write($"Loop error (bot keeps running): {ex}");
-        await Task.Delay(5000);
+        await ebaySource.SyncRateLimitAsync(browserOtherClient, force: true);
     }
-}
+
+    while (true)
+    {
+        try
+        {
+            await CheckEbaySource();
+        }
+        catch (Exception ex)
+        {
+            BotLog.Write($"eBay.de loop error: {ex.Message}");
+        }
+
+        await Task.Delay(2000);
+    }
+});
+
+Task extraSourcesLoop = Task.Run(async () =>
+{
+    while (true)
+    {
+        try
+        {
+            await CheckTweakersFeed();
+            await CheckExtraSources();
+        }
+        catch (Exception ex)
+        {
+            BotLog.Write($"Extra sources loop error: {ex.Message}");
+        }
+
+        await Task.Delay(3000);
+    }
+});
+
+Task marktplaatsLoop = Task.Run(async () =>
+{
+    while (true)
+    {
+        try
+        {
+            if (DateTime.Now < limiter.PausedUntil)
+            {
+                await Task.Delay(1500);
+                continue;
+            }
+
+            await CheckCategoryFirehose();
+            await CheckDailyUncappedSurvey();
+            await CheckNextWatchedListing();
+
+            var (activeUser, search) = PickNextDueSearch();
+            if (activeUser == null || search == "")
+            {
+                await Task.Delay(1000);
+                continue;
+            }
+
+            if (!activeUser.SearchList.TryGetRule(search, out SearchRule? rule) || rule == null)
+            {
+                continue;
+            }
+
+            long newest = activeUser.GetWatermark(rule.Key);
+            bool quiet = newest <= 0;
+            bool foundNew = false;
+
+            try
+            {
+                string url =
+                    $"https://www.marktplaats.nl/lrp/api/search?query={Uri.EscapeDataString(rule.Query)}&limit=30&sortBy=SORT_INDEX&sortOrder=DECREASING&postcode={Uri.EscapeDataString(activeUser.Postcode)}";
+                if (rule.Category != "")
+                {
+                    url += $"&l1CategoryId={rule.Category}";
+                }
+                if (rule.SubCategory != 0)
+                {
+                    url += $"&l2CategoryId={rule.SubCategory}";
+                }
+
+                string cacheKey = $"{rule.Query.ToLowerInvariant()}|{rule.Category}|{rule.SubCategory}|{activeUser.Postcode}";
+                List<Listing> ads = await FetchListings(url, cacheKey);
+                activeUser.ChecksDone++;
+                activeUser.Digest.RecordCheck();
+                activeUser.Stats.RecordCheck(rule.Key);
+                activeUser.SoldTracker.ObserveBatch($"search:{rule.Key}", ads, _ => rule.Key, id => activeUser.HasSeen(id));
+
+                long highestThisCheck = newest;
+
+                foreach (Listing ad in ads)
+                {
+                    long idNumber = 0;
+                    bool hasNumericId = ad.Id.Length > 1 && long.TryParse(ad.Id.AsSpan(1), out idNumber);
+                    if (hasNumericId && idNumber > highestThisCheck)
+                    {
+                        highestThisCheck = idNumber;
+                    }
+
+                    double oldPrice = activeUser.History.Remember(ad, rule.Key);
+                    if (oldPrice > 0 && ad.Price > 0 && ad.Price <= oldPrice * 0.90)
+                    {
+                        ad.OldPrice = oldPrice;
+                        await EnqueueAlert(activeUser, ad, new List<string> { rule.Key }, "PRICE DROP", markDropCheckedOnSkip: true);
+                        continue;
+                    }
+
+                    if (quiet)
+                    {
+                        continue;
+                    }
+
+                    if (hasNumericId ? idNumber <= newest : activeUser.HasSeen(ad.Id))
+                    {
+                        continue;
+                    }
+
+                    foundNew = true;
+                    activeUser.Stats.RecordNew(rule.Key);
+                    await EnqueueAlert(activeUser, ad, new List<string> { rule.Key });
+                }
+
+                if (highestThisCheck > 0)
+                {
+                    activeUser.SetWatermark(rule.Key, highestThisCheck);
+                    SaveWatermarks();
+                }
+
+                activeUser.History.SaveIfNeeded();
+                activeUser.Stats.SaveIfNeeded();
+            }
+            catch (Exception ex)
+            {
+                await HandleError(rule.Query, ex);
+            }
+
+            bool coveredByFirehose = activeUser.Settings.FastCategoryMode && rule.Category != "";
+            activeUser.Scheduler.Done(rule.Key, foundNew, rule.Urgent, Filters.IsNight(activeUser.Settings), quiet, coveredByFirehose);
+            await Task.Delay(Math.Max(limiter.NextDelayWithJitterMs(), domainThrottler.GetDelayMs("Marktplaats")));
+        }
+        catch (Exception ex)
+        {
+            BotLog.Write($"Marktplaats loop error (bot keeps running): {ex}");
+            await Task.Delay(5000);
+        }
+    }
+});
+
+Task[] alertWorkers = Enumerable.Range(1, 3).Select(RunAlertWorkerAsync).ToArray();
+await Task.WhenAll(alertWorkers.Concat(new[] { telegramLoop, maintenanceLoop, ebayLoop, extraSourcesLoop, marktplaatsLoop }));

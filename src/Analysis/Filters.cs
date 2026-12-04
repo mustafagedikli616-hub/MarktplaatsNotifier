@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -204,7 +205,7 @@ public static class Filters
 
     public static bool IsSuperDeal(Listing ad, SearchRule? rule)
     {
-        if (ad.Price < 15 || ad.TypicalPrice <= 0 || ad.TypicalCount < 8)
+        if (ad.UsedFallbackParse || ad.Price < 15 || ad.TypicalPrice <= 0 || ad.TypicalCount < 8)
         {
             return false;
         }
@@ -547,20 +548,87 @@ public static class Filters
         "laadt", "signaal", "wordt", "heet", "fan", "disc", "drive", "windows"
     };
 
-    // Light title check for Marktplaats: every non-fault word in the search query must appear in the title.
-    public static bool MatchesTitle(string searchText, string title)
+    private sealed class CachedQueryTokens
     {
-        string[] rawWords = searchText.ToLowerInvariant().Split(WordSeparators, StringSplitOptions.RemoveEmptyEntries);
-        List<string> coreWords = new List<string>();
-        foreach (string w in rawWords)
+        public required string LowerQuery { get; init; }
+        public required string[] AllWords { get; init; }
+        public required bool[] AllWordsHasDigit { get; init; }
+        public required string[] CoreWords { get; init; }
+        public required bool[] CoreWordsHasDigit { get; init; }
+        public required string[][] CoreBuiltInSquashedAliases { get; init; }
+    }
+
+    private static readonly ConcurrentDictionary<string, CachedQueryTokens> QueryTokenCache =
+        new ConcurrentDictionary<string, CachedQueryTokens>(StringComparer.OrdinalIgnoreCase);
+
+    private static CachedQueryTokens GetCachedQuery(string searchText)
+    {
+        if (QueryTokenCache.TryGetValue(searchText, out CachedQueryTokens? cached))
         {
-            if (!TitleIgnoredFaultWords.Contains(w))
+            return cached;
+        }
+
+        string lower = searchText.Trim().ToLowerInvariant();
+        string[] rawWords = lower.Split(WordSeparators, StringSplitOptions.RemoveEmptyEntries);
+        bool[] allHasDigit = new bool[rawWords.Length];
+        List<string> core = new List<string>(rawWords.Length);
+        for (int i = 0; i < rawWords.Length; i++)
+        {
+            allHasDigit[i] = HasAnyDigit(rawWords[i]);
+            if (!TitleIgnoredFaultWords.Contains(rawWords[i]))
             {
-                coreWords.Add(w);
+                core.Add(rawWords[i]);
             }
         }
 
-        if (coreWords.Count == 0)
+        string[] coreArr = core.ToArray();
+        bool[] coreHasDigit = new bool[coreArr.Length];
+        string[][] builtInAliases = new string[coreArr.Length][];
+        for (int i = 0; i < coreArr.Length; i++)
+        {
+            coreHasDigit[i] = HasAnyDigit(coreArr[i]);
+            if (TitleAliases.TryGetValue(coreArr[i], out string[]? aliases))
+            {
+                builtInAliases[i] = aliases.Select(a => a.Replace(" ", "")).ToArray();
+            }
+            else
+            {
+                builtInAliases[i] = Array.Empty<string>();
+            }
+        }
+
+        CachedQueryTokens built = new CachedQueryTokens
+        {
+            LowerQuery = lower,
+            AllWords = rawWords,
+            AllWordsHasDigit = allHasDigit,
+            CoreWords = coreArr,
+            CoreWordsHasDigit = coreHasDigit,
+            CoreBuiltInSquashedAliases = builtInAliases
+        };
+
+        if (QueryTokenCache.Count > 2000)
+        {
+            QueryTokenCache.Clear();
+        }
+        QueryTokenCache[searchText] = built;
+        return built;
+    }
+
+    private static bool HasAnyDigit(string s)
+    {
+        for (int i = 0; i < s.Length; i++)
+        {
+            if (char.IsDigit(s[i])) return true;
+        }
+        return false;
+    }
+
+    // Light title check for Marktplaats: every non-fault word in the search query must appear in the title.
+    public static bool MatchesTitle(string searchText, string title)
+    {
+        CachedQueryTokens q = GetCachedQuery(searchText);
+        if (q.CoreWords.Length == 0)
         {
             return true;
         }
@@ -568,29 +636,30 @@ public static class Filters
         string[] titleWords = title.ToLowerInvariant().Split(WordSeparators, StringSplitOptions.RemoveEmptyEntries);
         string squashedTitle = string.Concat(titleWords);
 
-        foreach (string word in coreWords)
+        for (int wi = 0; wi < q.CoreWords.Length; wi++)
         {
+            string word = q.CoreWords[wi];
             bool found = false;
             foreach (string tw in titleWords)
             {
                 if (tw.StartsWith(word, StringComparison.Ordinal) ||
-                    (tw.Any(char.IsDigit) && tw.Contains(word, StringComparison.Ordinal)))
+                    (HasAnyDigit(tw) && tw.Contains(word, StringComparison.Ordinal)))
                 {
                     found = true;
                     break;
                 }
             }
 
-            if (!found && (word.Length >= 5 || word.Any(char.IsDigit)) && squashedTitle.Contains(word, StringComparison.Ordinal))
+            if (!found && (word.Length >= 5 || q.CoreWordsHasDigit[wi]) && squashedTitle.Contains(word, StringComparison.Ordinal))
             {
                 found = true;
             }
 
-            if (!found && TitleAliases.TryGetValue(word, out string[]? aliases))
+            if (!found && q.CoreBuiltInSquashedAliases[wi].Length > 0)
             {
-                foreach (string alias in aliases)
+                foreach (string alias in q.CoreBuiltInSquashedAliases[wi])
                 {
-                    if (squashedTitle.Contains(alias.Replace(" ", ""), StringComparison.Ordinal))
+                    if (squashedTitle.Contains(alias, StringComparison.Ordinal))
                     {
                         found = true;
                         break;
@@ -607,7 +676,7 @@ public static class Filters
                     {
                         customAliases = foundList.ToList();
                     }
-                    else if (CustomTitleAliases.TryGetValue(searchText.Trim().ToLowerInvariant(), out List<string>? queryList))
+                    else if (CustomTitleAliases.TryGetValue(q.LowerQuery, out List<string>? queryList))
                     {
                         customAliases = queryList.ToList();
                     }
@@ -640,36 +709,33 @@ public static class Filters
         ' ', '.', ',', '!', '?', '\n', '\r', '(', ')', '/', '-', ':', ';', '"', '\'', '+', '&'
     };
 
-    // Matches a search query locally against a listing (used for Category Firehose & Tweakers V&A).
-    // Every search word must appear as the start of a word (so "ram" doesn't match "frame",
-    // while "monitor" matches "monitoren"). Model numbers with digits also match squashed ("rtx3070" <-> "rtx 3070").
+    // Matches a search query locally against a listing (used for Category Firehose, eBay.de & Tweakers V&A).
+    // Uses cached query tokens + cached listing tokens so 100 ads x 150 searches runs with near-zero allocations.
     public static bool MatchesSearch(string searchText, Listing ad)
     {
-        string[] searchWords = searchText.ToLowerInvariant().Split(WordSeparators, StringSplitOptions.RemoveEmptyEntries);
-        if (searchWords.Length == 0)
+        CachedQueryTokens q = GetCachedQuery(searchText);
+        if (q.AllWords.Length == 0)
         {
             return false;
         }
 
-        string[] textWords = (ad.Title + " " + ad.Description)
-            .ToLowerInvariant()
-            .Split(WordSeparators, StringSplitOptions.RemoveEmptyEntries);
-        string squashedText = string.Concat(textWords);
+        var (textWords, squashedText) = ad.GetSearchTokens(WordSeparators);
 
-        foreach (string searchWord in searchWords)
+        for (int i = 0; i < q.AllWords.Length; i++)
         {
+            string searchWord = q.AllWords[i];
             bool found = false;
             foreach (string textWord in textWords)
             {
                 if (textWord.StartsWith(searchWord, StringComparison.Ordinal) ||
-                    (textWord.Any(char.IsDigit) && textWord.Contains(searchWord, StringComparison.Ordinal)))
+                    (HasAnyDigit(textWord) && textWord.Contains(searchWord, StringComparison.Ordinal)))
                 {
                     found = true;
                     break;
                 }
             }
 
-            if (!found && searchWord.Any(char.IsDigit) && squashedText.Contains(searchWord, StringComparison.Ordinal))
+            if (!found && q.AllWordsHasDigit[i] && squashedText.Contains(searchWord, StringComparison.Ordinal))
             {
                 found = true;
             }
