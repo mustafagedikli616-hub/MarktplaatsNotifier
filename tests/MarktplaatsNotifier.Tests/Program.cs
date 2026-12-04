@@ -785,6 +785,31 @@ try
         EbaySource.EbayCategoryFor(new SearchRule { Query = "epyc", Category = "322" }) == "" &&
         EbaySource.EbayCategoryFor(new SearchRule { Query = "airpods pro", Category = "" }) == "");
 
+    QuerySeenCache seenCache = new QuerySeenCache();
+    List<Listing> firstPage = new List<Listing> { new Listing { Id = "ebay-1" }, new Listing { Id = "ebay-2" } };
+    bool quietFirst = seenCache.FilterNew("rtx 3070", firstPage).Count == 0;
+    string seenFile = Path.Combine(simDir, "seen-ebay.json");
+    seenCache.Save(seenFile);
+    QuerySeenCache afterRestart = new QuerySeenCache();
+    int restoredQueries = afterRestart.Load(seenFile, TimeSpan.FromHours(3));
+    List<Listing> afterRestartNew = afterRestart.FilterNew("rtx 3070",
+        new List<Listing> { new Listing { Id = "ebay-3" }, new Listing { Id = "ebay-1" }, new Listing { Id = "ebay-2" } });
+    Check("QuerySeenCache survives a restart: no quiet round, only the ad posted during downtime is new",
+        quietFirst && restoredQueries == 1 && afterRestartNew.Count == 1 && afterRestartNew[0].Id == "ebay-3");
+
+    File.SetLastWriteTime(seenFile, DateTime.Now.AddHours(-5));
+    Check("QuerySeenCache ignores a memory file older than 3h (no flood after long downtime)",
+        new QuerySeenCache().Load(seenFile, TimeSpan.FromHours(3)) == 0);
+
+    QuerySeenCache bigCache = new QuerySeenCache();
+    bigCache.FilterNew("ddr4", new List<Listing> { new Listing { Id = "old-0" } });
+    for (int i = 1; i <= 2100; i++)
+    {
+        bigCache.FilterNew("ddr4", new List<Listing> { new Listing { Id = $"old-{i}" } });
+    }
+    Check("QuerySeenCache trims oldest IDs instead of clearing, so recent ads don't come back as new",
+        bigCache.FilterNew("ddr4", new List<Listing> { new Listing { Id = "old-2100" }, new Listing { Id = "old-2000" } }).Count == 0);
+
     SearchStats speedStats = new SearchStats(tuDir);
     speedStats.RecordAlertSpeed("Marktplaats", 1.5);
     speedStats.RecordAlertSpeed("Marktplaats", 3.0);

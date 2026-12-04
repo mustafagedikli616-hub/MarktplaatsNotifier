@@ -578,6 +578,17 @@ string BuildEbayKeyStatus()
 userManager.LoadInvitedUsers();
 
 string watermarkPath = Path.Combine(AppFiles.DataDirectory, "watermarks.json");
+
+// Round-robin sources remember what they've already returned, so a restart catches up instead of going quiet.
+(string Name, QuerySeenCache Cache)[] sourceSeenCaches =
+{
+    ("vinted", vintedSource.Seen),
+    ("2dehands", tweedehandsSource.Seen),
+    ("ebay", ebaySource.Seen)
+};
+
+string SourceSeenPath(string name) => Path.Combine(AppFiles.DataDirectory, $"seen-{name}.json");
+
 DateTime lastWatermarkSave = DateTime.MinValue;
 
 void LoadWatermarks()
@@ -673,6 +684,8 @@ void SaveWatermarks(bool force = false)
             File.WriteAllText(tmp, JsonSerializer.Serialize(data));
             File.Move(tmp, watermarkPath, overwrite: true);
         }
+
+        SaveSourceSeen(force);
     }
     catch (Exception ex)
     {
@@ -680,7 +693,43 @@ void SaveWatermarks(bool force = false)
     }
 }
 
+void SaveSourceSeen(bool force)
+{
+    foreach (var (name, cache) in sourceSeenCaches)
+    {
+        if (!force && !cache.Dirty)
+        {
+            continue;
+        }
+
+        try
+        {
+            cache.Save(SourceSeenPath(name));
+        }
+        catch (Exception ex)
+        {
+            BotLog.Write($"Couldn't save seen-{name}.json: {ex.Message}");
+        }
+    }
+}
+
 LoadWatermarks();
+
+foreach (var (name, cache) in sourceSeenCaches)
+{
+    try
+    {
+        int restored = cache.Load(SourceSeenPath(name), TimeSpan.FromHours(3));
+        if (restored > 0)
+        {
+            BotLog.Write($"Restored {name} memory for {restored} searches: catching up on downtime ads.");
+        }
+    }
+    catch (Exception ex)
+    {
+        BotLog.Write($"Couldn't read seen-{name}.json: {ex.Message}");
+    }
+}
 
 using WebDashboard webDashboard = new WebDashboard(owner, hints, limiter, startedAt, CheckSearchNow, LookupMarketPrice);
 webDashboard.Start();

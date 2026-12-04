@@ -29,8 +29,8 @@ public class EbaySource
 
     private readonly Dictionary<string, DateTime> lastCheckPerQuery =
         new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, HashSet<string>> seenPerQuery =
-        new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+    // Per-search memory of returned IDs; persisted by Program so restarts don't go quiet.
+    public QuerySeenCache Seen { get; } = new QuerySeenCache();
 
     public bool IsConfigured => clientId != "" && clientSecret != "";
 
@@ -585,35 +585,7 @@ public class EbaySource
         return best;
     }
 
-    private List<Listing> FilterNewForQuery(string query, List<Listing> parsed)
-    {
-        List<Listing> fresh = new List<Listing>();
-        if (!seenPerQuery.TryGetValue(query, out HashSet<string>? seen))
-        {
-            seen = new HashSet<string>(parsed.Select(a => a.Id));
-            seenPerQuery[query] = seen;
-            return fresh;
-        }
-
-        foreach (Listing ad in parsed)
-        {
-            if (seen.Add(ad.Id))
-            {
-                fresh.Add(ad);
-            }
-        }
-
-        if (seen.Count > 2000)
-        {
-            seen.Clear();
-            foreach (Listing ad in parsed)
-            {
-                seen.Add(ad.Id);
-            }
-        }
-
-        return fresh;
-    }
+    private List<Listing> FilterNewForQuery(string query, List<Listing> parsed) => Seen.FilterNew(query, parsed);
 
     private void RolloverDayUnlocked()
     {
