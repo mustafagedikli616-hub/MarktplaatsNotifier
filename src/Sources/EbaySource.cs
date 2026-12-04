@@ -174,6 +174,11 @@ public class EbaySource
 
             string url =
                 $"{SearchEndpoint}?q={Uri.EscapeDataString(picked.Query)}&filter={Uri.EscapeDataString(filter)}&sort=newlyListed&limit=20";
+            string ebayCategory = EbayCategoryFor(picked);
+            if (ebayCategory != "")
+            {
+                url += $"&category_ids={ebayCategory}";
+            }
 
             using HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Get, url);
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
@@ -217,7 +222,9 @@ public class EbaySource
             }
 
             string json = await resp.Content.ReadAsStringAsync();
-            List<Listing> parsed = ParseBrowseJson(json);
+            List<Listing> parsed = ParseBrowseJson(json)
+                .Where(ad => IsEuCountry(ad.CountryCode))
+                .ToList();
             return (picked.Query, FilterNewForQuery(picked.Query, parsed));
         }
         catch (Exception ex)
@@ -507,6 +514,55 @@ public class EbaySource
         string temp = secretsPath + ".tmp";
         File.WriteAllLines(temp, result);
         File.Move(temp, secretsPath, overwrite: true);
+    }
+
+    // EU only: anything from outside (GB, CH, US, CN, ...) means import VAT + handling fees on top.
+    private static readonly HashSet<string> EuCountries = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR", "HU", "IE",
+        "IT", "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK", "SI", "ES", "SE"
+    };
+
+    public static bool IsEuCountry(string countryCode) => EuCountries.Contains((countryCode ?? "").Trim());
+
+    // Marktplaats subcategory -> eBay.de category (same IDs as the eBay.de browse pages, e.g. ebay.de/b/.../27386).
+    // eBay has no category per search otherwise, so "nintendo ds" would also return games.
+    private static readonly Dictionary<int, string> EbayCategoryBySubCategory = new Dictionary<int, string>
+    {
+        [353] = "27386",   // Videokaarten -> Grafik-/Videokarten
+        [343] = "164",     // Processors -> CPUs/Prozessoren
+        [331] = "170083",  // Werkgeheugen -> Arbeitsspeicher (RAM)
+        [344] = "170083",  // Laptop-geheugen (SO-DIMM) -> Arbeitsspeicher (RAM)
+        [333] = "175669",  // SSD -> Solid State Drives (SSD)
+        [3019] = "42017",  // Voedingen -> Netzteile
+        [328] = "179",     // Desktop-pc's (incl. mini PCs) -> PC Desktops & All-in-Ones
+        [2954] = "139971", // PlayStation 5 -> Konsolen
+        [2955] = "139971", // Xbox Series -> Konsolen
+        [2894] = "139971", // PlayStation 4 -> Konsolen
+        [2896] = "139971", // Xbox One -> Konsolen
+        [1655] = "139971", // Nintendo DS -> Konsolen
+        [346] = "139971",  // Game Boy -> Konsolen
+        [2801] = "117042"  // Controllers -> Gaming-Controller
+    };
+
+    private static readonly Dictionary<string, string> EbayCategoryByCategory = new Dictionary<string, string>
+    {
+        ["356"] = "139971" // Spelcomputers (no subcategory, e.g. "nintendo switch") -> Konsolen
+    };
+
+    public static string EbayCategoryFor(SearchRule rule)
+    {
+        if (rule.SubCategory > 0 && EbayCategoryBySubCategory.TryGetValue(rule.SubCategory, out string? bySub))
+        {
+            return bySub;
+        }
+
+        if (rule.SubCategory <= 0 && EbayCategoryByCategory.TryGetValue(rule.Category ?? "", out string? byCat))
+        {
+            return byCat;
+        }
+
+        return "";
     }
 
     private SearchRule? PickDueRule(IReadOnlyList<SearchRule> rules, TimeSpan perQueryInterval)

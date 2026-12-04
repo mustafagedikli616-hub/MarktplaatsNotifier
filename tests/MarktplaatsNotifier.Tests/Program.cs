@@ -771,6 +771,20 @@ try
         ebayAds.Count == 1 && ebayAds[0].SellerName == "eBay seller" && ebayAds[0].SellerReviewCount == 450 &&
         !ebayAds.Any(a => (a.SellerName + a.Description + a.City).Contains("de_parts_shop")));
 
+    Check("EbaySource.IsEuCountry keeps EU sellers and drops GB/CH/US/CN (customs)",
+        EbaySource.IsEuCountry("DE") && EbaySource.IsEuCountry("nl") && EbaySource.IsEuCountry("PL") &&
+        !EbaySource.IsEuCountry("GB") && !EbaySource.IsEuCountry("CH") && !EbaySource.IsEuCountry("US") &&
+        !EbaySource.IsEuCountry("CN") && !EbaySource.IsEuCountry(""));
+    Check("EbaySource.EbayCategoryFor maps Marktplaats categories to eBay.de categories",
+        EbaySource.EbayCategoryFor(new SearchRule { Query = "nintendo ds", Category = "356", SubCategory = 1655 }) == "139971" &&
+        EbaySource.EbayCategoryFor(new SearchRule { Query = "nintendo switch", Category = "356" }) == "139971" &&
+        EbaySource.EbayCategoryFor(new SearchRule { Query = "rtx 3070 ti", Category = "322", SubCategory = 353 }) == "27386" &&
+        EbaySource.EbayCategoryFor(new SearchRule { Query = "5800x3d", Category = "322", SubCategory = 343 }) == "164" &&
+        EbaySource.EbayCategoryFor(new SearchRule { Query = "ddr4 sodimm", Category = "322", SubCategory = 344 }) == "170083" &&
+        EbaySource.EbayCategoryFor(new SearchRule { Query = "m720q", Category = "322", SubCategory = 328 }) == "179" &&
+        EbaySource.EbayCategoryFor(new SearchRule { Query = "epyc", Category = "322" }) == "" &&
+        EbaySource.EbayCategoryFor(new SearchRule { Query = "airpods pro", Category = "" }) == "");
+
     SearchStats speedStats = new SearchStats(tuDir);
     speedStats.RecordAlertSpeed("Marktplaats", 1.5);
     speedStats.RecordAlertSpeed("Marktplaats", 3.0);
