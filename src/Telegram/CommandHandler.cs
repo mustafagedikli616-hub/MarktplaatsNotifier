@@ -658,8 +658,9 @@ public partial class CommandHandler
             if (int.TryParse(parts[1], out int page))
             {
                 step = "";
-                await session.Telegram.AnswerCallbackQuery(callbackId);
+                Task ack = session.Telegram.AnswerCallbackQuery(callbackId);
                 await SendListPage(page, messageId);
+                await ack;
                 return;
             }
         }
@@ -670,13 +671,15 @@ public partial class CommandHandler
             SearchRule? rule = session.SearchList.FindById(itemId);
             if (rule == null)
             {
-                await session.Telegram.AnswerCallbackQuery(callbackId, "Search not found");
+                Task missAck = session.Telegram.AnswerCallbackQuery(callbackId, "Search not found");
                 await SendListPage(itemPage, messageId);
+                await missAck;
                 return;
             }
 
-            await session.Telegram.AnswerCallbackQuery(callbackId);
+            Task ack = session.Telegram.AnswerCallbackQuery(callbackId);
             await SendSearchDetail(rule, itemPage, messageId);
+            await ack;
         }
         else if (action == "turg" && parts.Length >= 3 &&
                  int.TryParse(parts[1], out int turgId) && int.TryParse(parts[2], out int turgPage))

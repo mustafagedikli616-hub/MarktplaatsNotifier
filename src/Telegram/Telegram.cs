@@ -13,14 +13,21 @@ public class Telegram
     private static readonly Regex HtmlTags = new Regex("<[^>]+>", RegexOptions.Compiled);
 
     private readonly HttpClient client;
+    private HttpClient pollClient;
     private readonly string token;
     private readonly string chatId;
 
-    public Telegram(HttpClient client, string token, string chatId)
+    public Telegram(HttpClient client, string token, string chatId, HttpClient? pollClient = null)
     {
         this.client = client;
+        this.pollClient = pollClient ?? client;
         this.token = token;
         this.chatId = chatId;
+    }
+
+    public void SetPollClient(HttpClient customPollClient)
+    {
+        pollClient = customPollClient ?? client;
     }
 
     public static string InlineKeyboard(IEnumerable<IEnumerable<object>> rows)
@@ -108,7 +115,7 @@ public class Telegram
         {
             fields["timeout"] = timeoutSeconds.ToString();
         }
-        return await PostAsync("getUpdates", fields);
+        return await PostAsync("getUpdates", fields, pollClient);
     }
 
     public async Task SendText(string text, string replyMarkup = "", string parseMode = "", bool silent = false)
@@ -709,13 +716,14 @@ public class Telegram
         return 0;
     }
 
-    private async Task<string> PostAsync(string method, Dictionary<string, string> fields)
+    private async Task<string> PostAsync(string method, Dictionary<string, string> fields, HttpClient? overrideClient = null)
     {
+        HttpClient targetClient = overrideClient ?? client;
         for (int attempt = 0; attempt < 3; attempt++)
         {
             using FormUrlEncodedContent content = new FormUrlEncodedContent(fields);
             using HttpResponseMessage response =
-                await client.PostAsync($"https://api.telegram.org/bot{token}/{method}", content);
+                await targetClient.PostAsync($"https://api.telegram.org/bot{token}/{method}", content);
 
             if (response.StatusCode == HttpStatusCode.TooManyRequests && attempt < 2)
             {

@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -82,9 +84,45 @@ browserOtherClient.DefaultRequestHeaders.Add("User-Agent",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36");
 browserOtherClient.DefaultRequestHeaders.Add("Accept-Language", "nl-NL,nl;q=0.9,en;q=0.8");
 
-HttpClient telegramClient = new HttpClient
+// IPv4-first + TCP NoDelay handler for Telegram API so Linux VPS hosts with broken/slow IPv6 routes
+// never stall 20-35s on api.telegram.org, and separate poll vs outbound clients never contend.
+static SocketsHttpHandler CreateTelegramHandler() => new SocketsHttpHandler
 {
-    Timeout = TimeSpan.FromSeconds(35)
+    AutomaticDecompression = DecompressionMethods.All,
+    PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+    PooledConnectionIdleTimeout = TimeSpan.FromSeconds(60),
+    ConnectTimeout = TimeSpan.FromSeconds(5),
+    ConnectCallback = async (context, cancellationToken) =>
+    {
+        IPAddress[] addresses = await Dns.GetHostAddressesAsync(context.DnsEndPoint.Host, cancellationToken);
+        IEnumerable<IPAddress> ordered = addresses.OrderBy(ip => ip.AddressFamily == AddressFamily.InterNetwork ? 0 : 1);
+        Exception? lastError = null;
+        foreach (IPAddress ip in ordered)
+        {
+            Socket socket = new Socket(ip.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+            try
+            {
+                await socket.ConnectAsync(ip, context.DnsEndPoint.Port, cancellationToken);
+                return new NetworkStream(socket, ownsSocket: true);
+            }
+            catch (Exception ex)
+            {
+                socket.Dispose();
+                lastError = ex;
+            }
+        }
+        throw lastError ?? new SocketException((int)SocketError.HostNotFound);
+    }
+};
+
+HttpClient telegramClient = new HttpClient(CreateTelegramHandler())
+{
+    Timeout = TimeSpan.FromSeconds(15)
+};
+
+HttpClient telegramPollClient = new HttpClient(CreateTelegramHandler())
+{
+    Timeout = TimeSpan.FromSeconds(12)
 };
 
 string secretsPath = AppFiles.PathFor("secrets.txt");
@@ -306,6 +344,7 @@ UserSession owner = new UserSession(
     onboardingComplete: true,
     telegramClient: telegramClient,
     marktplaatsClient: browserOtherClient);
+owner.Telegram.SetPollClient(telegramPollClient);
 
 if (pickupKmExplicitlyConfigured && !File.Exists(Path.Combine(AppFiles.DataDirectory, "settings.json")))
 {
@@ -838,15 +877,18 @@ if (ebaySource.IsConfigured)
     BotLog.Write($"eBay.de Browse API configured (daily cap: {ebaySource.MaxDailyCalls} calls).");
 }
 
-async Task PollTelegramUpdates(int timeoutSeconds = 0)
+async Task<bool> PollTelegramUpdates(int timeoutSeconds = 0)
 {
+    Stopwatch pollSw = Stopwatch.StartNew();
     try
     {
         string updatesJson = await owner.Telegram.GetUpdatesJson(lastUpdateId + 1, timeoutSeconds);
         using JsonDocument updates = JsonDocument.Parse(updatesJson);
+        bool hadUpdates = false;
 
         foreach (JsonElement update in updates.RootElement.GetProperty("result").EnumerateArray())
         {
+            hadUpdates = true;
             lastUpdateId = update.GetProperty("update_id").GetInt64();
 
             if (update.TryGetProperty("callback_query", out JsonElement callback))
@@ -955,14 +997,18 @@ async Task PollTelegramUpdates(int timeoutSeconds = 0)
                 await guestTelegram.SendText("🔒 This is a private Marktplaats bot. Ask the owner for an invite code, then send /join CODE.");
             }
         }
+
+        return hadUpdates;
     }
     catch (TaskCanceledException)
     {
-        // Normal long-poll timeout or brief Telegram hiccup; retry smoothly without noise.
+        BotLog.Write($"Telegram getUpdates timed out after {pollSw.Elapsed.TotalSeconds:0.0}s — retrying.");
+        return false;
     }
     catch (Exception ex)
     {
         BotLog.Write($"Error while checking commands: {ex}");
+        return false;
     }
 }
 
@@ -2262,6 +2308,15 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
                 await userTgGate.WaitAsync();
                 try
                 {
+                    if (lastTgSendUtc.TryGetValue(user.ChatId, out DateTime prevEditUtc))
+                    {
+                        double remainingMs = 1000.0 - (DateTime.UtcNow - prevEditUtc).TotalMilliseconds;
+                        if (remainingMs > 10)
+                        {
+                            await Task.Delay((int)remainingMs);
+                        }
+                    }
+
                     await user.Telegram.EditListingMessage(
                         sentMessageId,
                         sentIsPhoto,
@@ -2269,6 +2324,7 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
                         alert,
                         user.Watchlist.Contains(ad.Id),
                         user.Settings.IsDutch);
+                    lastTgSendUtc[user.ChatId] = DateTime.UtcNow;
                 }
                 finally
                 {
@@ -2956,13 +3012,16 @@ Task telegramLoop = Task.Run(async () =>
     {
         try
         {
-            await PollTelegramUpdates(timeoutSeconds: 20);
-            await Task.Delay(250);
+            bool hadUpdates = await PollTelegramUpdates(timeoutSeconds: 5);
+            if (!hadUpdates)
+            {
+                await Task.Delay(50);
+            }
         }
         catch (Exception ex)
         {
             BotLog.Write($"Telegram loop error: {ex.Message}");
-            await Task.Delay(3000);
+            await Task.Delay(2000);
         }
     }
 });

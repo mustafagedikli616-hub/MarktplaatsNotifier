@@ -1254,6 +1254,32 @@ try
         firstFire && !secondFireSameSite && firstFireOtherSite &&
         notifiedMessages.Any(m => m.Contains("Coolblue Tweedekans")));
 
+    // 16.10 Dedicated Telegram pollClient isolates getUpdates from outbound menu/alert calls
+    int outboundHits = 0;
+    int pollHits = 0;
+    HttpClient outClient = new HttpClient(new MockHandler(_ =>
+    {
+        outboundHits++;
+        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent("""{"ok":true,"result":{"message_id":1}}""", Encoding.UTF8, "application/json")
+        });
+    }));
+    HttpClient dedicatedPoll = new HttpClient(new MockHandler(_ =>
+    {
+        pollHits++;
+        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent("""{"ok":true,"result":[]}""", Encoding.UTF8, "application/json")
+        });
+    }));
+    Telegram splitTg = new Telegram(outClient, "TOK", "123");
+    splitTg.SetPollClient(dedicatedPoll);
+    await splitTg.GetUpdatesJson(10, 5);
+    await splitTg.SendText("hello");
+    Check("Telegram.SetPollClient routes getUpdates only to pollClient and outbound calls only to client",
+        pollHits == 1 && outboundHits == 1);
+
     Console.WriteLine($"\n=== RESULT: {passed} passed, {failed} failed ===");
     Environment.Exit(failed == 0 ? 0 : 1);
 }

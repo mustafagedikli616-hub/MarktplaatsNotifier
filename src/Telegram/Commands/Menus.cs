@@ -25,58 +25,76 @@ public partial class CommandHandler
     };
     private async Task HandleMenuCallback(string callbackId, long messageId, string target)
     {
-        await session.Telegram.AnswerCallbackQuery(callbackId);
-        switch (target)
+        // Answer the button spinner in parallel with editing/sending the menu (1 Telegram RTT instead of 2 sequential RTTs)
+        Task answerTask = session.Telegram.AnswerCallbackQuery(callbackId);
+        try
         {
-            case "home":
-                await SendHomeMenu(messageId);
-                break;
-            case "add":
-                await StartInteractiveAdd();
-                break;
-            case "watch":
-                await SendWatchlistMenu(messageId);
-                break;
-            case "stale":
-                await SendStaleListings(7);
-                break;
-            case "today":
-                await session.Telegram.EditMessage(messageId, session.Digest.BuildTodaySummaryHtml(), HomeButtonMarkup(), parseMode: "HTML");
-                break;
-            case "stats":
-                await session.Telegram.EditMessage(messageId, session.Stats.BuildReport(session.SearchList.GetKeysSnapshot()), HomeButtonMarkup());
-                break;
-            case "packs":
-                await SendStarterPacksMenu(messageId);
-                break;
-            case "settings":
-                await SendSettingsMenu(messageId);
-                break;
-            case "ai":
-                await SendAiMenu(messageId);
-                break;
-            case "block":
-                await SendBlocklistMenu(messageId);
-                break;
-            case "pause":
-                await SendPauseMenu(messageId);
-                break;
-            case "backup":
-                await SendBackupZip();
-                break;
-            case "test":
-                await SendTestListing();
-                break;
-            case "tuneup":
-                var (tuHtml, tuMarkup) = await session.TuneUp.BuildSundayTuneUpAsync(session, markWeekSent: false);
-                await session.Telegram.SendText(tuHtml, tuMarkup, parseMode: "HTML");
-                break;
-            case "users" when session.IsOwner:
-                await SendUsersMenu(messageId);
-                break;
-            case "logs" when session.IsOwner:
-                await session.Telegram.EditMessage(messageId, BotLog.GetRecent(25), HomeButtonMarkup());
-                break;
+            switch (target)
+            {
+                case "home":
+                    await SendHomeMenu(messageId);
+                    break;
+                case "add":
+                    await StartInteractiveAdd();
+                    break;
+                case "watch":
+                    await SendWatchlistMenu(messageId);
+                    break;
+                case "stale":
+                    await SendStaleListings(7);
+                    break;
+                case "today":
+                    await session.Telegram.EditMessage(messageId, session.Digest.BuildTodaySummaryHtml(), HomeButtonMarkup(), parseMode: "HTML");
+                    break;
+                case "stats":
+                    await session.Telegram.EditMessage(messageId, session.Stats.BuildReport(session.SearchList.GetKeysSnapshot()), HomeButtonMarkup());
+                    break;
+                case "packs":
+                    await SendStarterPacksMenu(messageId);
+                    break;
+                case "settings":
+                    await SendSettingsMenu(messageId);
+                    break;
+                case "ai":
+                    await SendAiMenu(messageId);
+                    break;
+                case "block":
+                    await SendBlocklistMenu(messageId);
+                    break;
+                case "pause":
+                    await SendPauseMenu(messageId);
+                    break;
+                case "backup":
+                    await SendBackupZip();
+                    break;
+                case "test":
+                    await SendTestListing();
+                    break;
+                case "tuneup":
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            var (tuHtml, tuMarkup) = await session.TuneUp.BuildSundayTuneUpAsync(session, markWeekSent: false);
+                            await session.Telegram.SendText(tuHtml, tuMarkup, parseMode: "HTML");
+                        }
+                        catch (Exception ex)
+                        {
+                            BotLog.Write($"Tune-up command failed: {ex.Message}");
+                        }
+                    });
+                    break;
+                case "users" when session.IsOwner:
+                    await SendUsersMenu(messageId);
+                    break;
+                case "logs" when session.IsOwner:
+                    await session.Telegram.EditMessage(messageId, BotLog.GetRecent(25), HomeButtonMarkup());
+                    break;
+            }
+        }
+        finally
+        {
+            await answerTask;
         }
     }
     private async Task HandleUndoCallback(string callbackId, long messageId, string kind)
