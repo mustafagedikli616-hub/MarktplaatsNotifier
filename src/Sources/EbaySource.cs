@@ -300,13 +300,14 @@ public class EbaySource
                     photo = ReadStr(imgEl, "imageUrl");
                 }
 
-                string sellerName = "eBay seller";
+                const string sellerName = "eBay seller";
                 double sellerRating = -1;
                 int sellerReviews = -1;
                 if (item.TryGetProperty("seller", out JsonElement sellerEl) && sellerEl.ValueKind == JsonValueKind.Object)
                 {
-                    string u = ReadStr(sellerEl, "username");
-                    if (u != "") sellerName = u;
+                    // Seller username is deliberately NOT stored: the eBay keyset is exempt from
+                    // Marketplace Account Deletion because the bot keeps no eBay user data.
+                    // Only the anonymous feedback numbers below are used.
                     if (sellerEl.TryGetProperty("feedbackScore", out JsonElement fsEl) &&
                         fsEl.ValueKind == JsonValueKind.Number && fsEl.TryGetInt32(out int fs))
                     {

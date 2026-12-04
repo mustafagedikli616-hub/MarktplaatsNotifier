@@ -767,6 +767,9 @@ try
     Check("EbaySource.ParseBrowseJson includes shipping cost in ad.Price and sets eBay.de metadata",
         ebayAds.Count == 1 && ebayAds[0].Source == "eBay.de" && Math.Abs(ebayAds[0].Price - 52.0) < 0.01 &&
         Math.Abs(ebayAds[0].EstimatedShipping - 12.50) < 0.01 && ebayAds[0].PriceText.Contains("verz."));
+    Check("EbaySource.ParseBrowseJson never stores the eBay seller username (account-deletion exemption)",
+        ebayAds.Count == 1 && ebayAds[0].SellerName == "eBay seller" && ebayAds[0].SellerReviewCount == 450 &&
+        !ebayAds.Any(a => (a.SellerName + a.Description + a.City).Contains("de_parts_shop")));
 
     SearchStats speedStats = new SearchStats(tuDir);
     speedStats.RecordAlertSpeed("Marktplaats", 1.5);
