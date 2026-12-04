@@ -13,7 +13,7 @@ public class EbaySource
     private const string TokenEndpoint = "https://api.ebay.com/identity/v1/oauth2/token";
     private const string SearchEndpoint = "https://api.ebay.com/buy/browse/v1/item_summary/search";
     private const string BrowseScope = "https://api.ebay.com/oauth/api_scope";
-    private const int DefaultMaxDailyCalls = 3000; // Conservative cap under eBay's 5,000/day free Browse API quota
+    private const int DefaultMaxDailyCalls = 4500; // Safety cap under eBay's 5,000/day free Browse API quota (25s gap = max ~3,456/day)
 
     private string clientId;
     private string clientSecret;
