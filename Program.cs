@@ -2511,7 +2511,7 @@ async Task CheckExtraSources()
         if (ebayRules.Count > 0)
         {
             var (eQuery, eAds) = await ebaySource.FetchNextDueAsync(
-                browserOtherClient, ebayRules, TimeSpan.FromSeconds(90), TimeSpan.FromMinutes(8));
+                browserOtherClient, ebayRules, TimeSpan.FromSeconds(25), TimeSpan.FromMinutes(8));
             await DispatchQueryResults(
                 eQuery,
                 eAds,
