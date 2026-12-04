@@ -530,8 +530,50 @@ userManager = new UserManager(
             FetchSingleListingForWatch,
             CheckSearchNow,
             LookupMarketPrice,
-            reloadHints: () => hints.Load());
+            reloadHints: () => hints.Load(),
+            applyEbayKeys: ApplyEbayKeys,
+            ebayKeyStatus: BuildEbayKeyStatus);
     });
+
+// Used by the owner's /ebaykeys command: test with eBay first, then save to secrets.txt and swap live.
+async Task<(bool Ok, string Message)> ApplyEbayKeys(string newId, string newSecret)
+{
+    string envNote = (Environment.GetEnvironmentVariable("EBAY_CLIENT_ID") ?? "").Trim() != ""
+        ? "⚠️ EBAY_CLIENT_ID is also set as a server environment variable; that one wins after a restart."
+        : "";
+
+    if (newId == "" && newSecret == "")
+    {
+        EbaySource.SaveCredentials(secretsPath, "", "");
+        ebaySource.UpdateCredentials("", "");
+        BotLog.Write("eBay.de keys cleared via Telegram.");
+        return (true, envNote);
+    }
+
+    var (ok, error) = await EbaySource.TestCredentialsAsync(browserOtherClient, newId, newSecret);
+    if (!ok)
+    {
+        BotLog.Write($"eBay.de key test failed via Telegram ({error}).");
+        return (false, error);
+    }
+
+    EbaySource.SaveCredentials(secretsPath, newId, newSecret);
+    ebaySource.UpdateCredentials(newId, newSecret);
+    BotLog.Write($"eBay.de keys updated via Telegram (App ID {EbaySource.MaskKey(newId)}).");
+    return (true, envNote);
+}
+
+string BuildEbayKeyStatus()
+{
+    if (!ebaySource.IsConfigured)
+    {
+        return "Status: ❌ no keys set";
+    }
+
+    return $"Status: ✅ keys set (App ID {System.Net.WebUtility.HtmlEncode(ebaySource.MaskedClientId)})\n" +
+           $"Calls today: {ebaySource.CallsToday}/{ebaySource.MaxDailyCalls}\n" +
+           $"eBay.de toggle: {(owner.Settings.EnableEbay ? "ON" : "OFF")} · searches need the <code>ebay</code> flag";
+}
 
 userManager.LoadInvitedUsers();
 
@@ -770,9 +812,15 @@ async Task PollTelegramUpdates()
                 replyToId = parsedReplyId;
             }
 
+            long incomingMessageId = msg.TryGetProperty("message_id", out JsonElement incomingIdEl) &&
+                                     incomingIdEl.ValueKind == JsonValueKind.Number &&
+                                     incomingIdEl.TryGetInt64(out long parsedIncomingId)
+                ? parsedIncomingId
+                : 0;
+
             if (user?.Commands != null)
             {
-                await user.Commands.HandleMessage(text, replyToId);
+                await user.Commands.HandleMessage(text, replyToId, incomingMessageId);
                 continue;
             }
 

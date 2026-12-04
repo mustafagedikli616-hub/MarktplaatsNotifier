@@ -15,8 +15,8 @@ public class EbaySource
     private const string BrowseScope = "https://api.ebay.com/oauth/api_scope";
     private const int DefaultMaxDailyCalls = 3000; // Conservative cap under eBay's 5,000/day free Browse API quota
 
-    private readonly string clientId;
-    private readonly string clientSecret;
+    private string clientId;
+    private string clientSecret;
     private readonly int maxDailyCalls;
     private readonly object stateLock = new object();
 
@@ -33,6 +33,20 @@ public class EbaySource
         new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
 
     public bool IsConfigured => clientId != "" && clientSecret != "";
+
+    // Masked App ID for status messages, e.g. "Mustafa-Mar…-PRD-1a2b".
+    public string MaskedClientId => MaskKey(clientId);
+
+    public static string MaskKey(string key)
+    {
+        key = (key ?? "").Trim();
+        if (key == "")
+        {
+            return "(none)";
+        }
+
+        return key.Length <= 8 ? new string('•', key.Length) : key.Substring(0, 4) + "…" + key.Substring(key.Length - 4);
+    }
 
     public int CallsToday
     {
@@ -403,6 +417,95 @@ public class EbaySource
         accessToken = tok;
         tokenExpiresAt = DateTime.UtcNow.AddSeconds(Math.Max(60, expiresIn - 120));
         return accessToken;
+    }
+
+    // Swap keys at runtime (from Telegram /ebaykeys) without a restart.
+    public void UpdateCredentials(string newClientId, string newClientSecret)
+    {
+        lock (stateLock)
+        {
+            clientId = (newClientId ?? "").Trim();
+            clientSecret = (newClientSecret ?? "").Trim();
+            accessToken = "";
+            tokenExpiresAt = DateTime.MinValue;
+            blockedUntil = DateTime.MinValue;
+        }
+    }
+
+    // Asks eBay for an OAuth token with the given keys, without touching the live keys.
+    public static async Task<(bool Ok, string Error)> TestCredentialsAsync(HttpClient client, string testClientId, string testClientSecret)
+    {
+        try
+        {
+            string basic = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{testClientId.Trim()}:{testClientSecret.Trim()}"));
+            using HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Post, TokenEndpoint);
+            req.Headers.Authorization = new AuthenticationHeaderValue("Basic", basic);
+            req.Content = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["grant_type"] = "client_credentials",
+                ["scope"] = BrowseScope
+            });
+
+            using HttpResponseMessage resp = await client.SendAsync(req);
+            if (resp.IsSuccessStatusCode)
+            {
+                return (true, "");
+            }
+
+            string body = await resp.Content.ReadAsStringAsync();
+            string reason = "";
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(body);
+                reason = ReadStr(doc.RootElement, "error_description");
+                if (reason == "") reason = ReadStr(doc.RootElement, "error");
+            }
+            catch (JsonException)
+            {
+            }
+
+            return (false, $"HTTP {(int)resp.StatusCode}{(reason != "" ? ": " + reason : "")}");
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+
+    // Writes EBAY_CLIENT_ID / EBAY_CLIENT_SECRET into secrets.txt (line 5 onward), keeping lines 1-4 and any other extras.
+    public static void SaveCredentials(string secretsPath, string newClientId, string newClientSecret)
+    {
+        List<string> lines = File.Exists(secretsPath) ? File.ReadAllLines(secretsPath).ToList() : new List<string>();
+        while (lines.Count < 4)
+        {
+            lines.Add("");
+        }
+
+        List<string> result = lines.Take(4).ToList();
+        for (int i = 4; i < lines.Count; i++)
+        {
+            string trimmed = lines[i].Trim();
+            if (trimmed.StartsWith("EBAY_CLIENT_ID=", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.StartsWith("EBAY_CLIENT_SECRET=", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            result.Add(lines[i]);
+        }
+
+        // Drop old positional key lines (lines without '=') so they can't shadow the new ones.
+        result = result.Take(4).Concat(result.Skip(4).Where(l => l.Trim() == "" || l.TrimStart().StartsWith('#') || l.Contains('='))).ToList();
+
+        if (newClientId.Trim() != "" && newClientSecret.Trim() != "")
+        {
+            result.Add("EBAY_CLIENT_ID=" + newClientId.Trim());
+            result.Add("EBAY_CLIENT_SECRET=" + newClientSecret.Trim());
+        }
+
+        string temp = secretsPath + ".tmp";
+        File.WriteAllLines(temp, result);
+        File.Move(temp, secretsPath, overwrite: true);
     }
 
     private SearchRule? PickDueRule(IReadOnlyList<SearchRule> rules, TimeSpan perQueryInterval)

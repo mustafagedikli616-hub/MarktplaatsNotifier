@@ -204,6 +204,24 @@ public class Telegram
         }
     }
 
+    // Returns false if Telegram refused (e.g. message older than 48h).
+    public async Task<bool> DeleteMessage(long messageId)
+    {
+        try
+        {
+            await PostAsync("deleteMessage", new Dictionary<string, string>
+            {
+                ["chat_id"] = chatId,
+                ["message_id"] = messageId.ToString()
+            });
+            return true;
+        }
+        catch (HttpRequestException)
+        {
+            return false;
+        }
+    }
+
     public async Task EditReplyMarkup(long messageId, string replyMarkup)
     {
         Dictionary<string, string> fields = new Dictionary<string, string>

@@ -723,6 +723,28 @@ try
     var (eId, eSec) = EbaySource.LoadCredentials(ebaySecrets);
     Check("EbaySource.LoadCredentials reads EBAY_CLIENT_ID/SECRET from secrets.txt", eId == "client-abc" && eSec == "secret-xyz");
 
+    string ebayKeysFile = Path.Combine(simDir, "ebay_keys_secrets.txt");
+    File.WriteAllLines(ebayKeysFile, new[] { "tok", "chat", "3511AB", "25", "# note", "OTHER=keep", "old-positional-id", "old-positional-secret", "EBAY_CLIENT_ID=old" });
+    EbaySource.SaveCredentials(ebayKeysFile, "Musti-Bot-PRD-1234abcd", "PRD-secret-9999");
+    string[] savedKeyLines = File.ReadAllLines(ebayKeysFile);
+    var (savedId, savedSecret) = EbaySource.LoadCredentials(ebayKeysFile);
+    Check("EbaySource.SaveCredentials keeps lines 1-4 and extras, replaces old keys, and round-trips",
+        savedKeyLines.Take(4).SequenceEqual(new[] { "tok", "chat", "3511AB", "25" }) &&
+        savedKeyLines.Contains("OTHER=keep") && savedKeyLines.Contains("# note") &&
+        !savedKeyLines.Contains("EBAY_CLIENT_ID=old") && !savedKeyLines.Contains("old-positional-id") &&
+        savedId == "Musti-Bot-PRD-1234abcd" && savedSecret == "PRD-secret-9999");
+
+    EbaySource.SaveCredentials(ebayKeysFile, "", "");
+    var (clearedId, clearedSecret) = EbaySource.LoadCredentials(ebayKeysFile);
+    Check("EbaySource.SaveCredentials with empty keys clears them", clearedId == "" && clearedSecret == "" &&
+        File.ReadAllLines(ebayKeysFile).Take(4).SequenceEqual(new[] { "tok", "chat", "3511AB", "25" }));
+
+    EbaySource liveEbay = new EbaySource("", "");
+    bool wasOff = !liveEbay.IsConfigured;
+    liveEbay.UpdateCredentials("Musti-Bot-PRD-1234abcd", "PRD-secret-9999");
+    Check("EbaySource.UpdateCredentials switches keys at runtime and MaskKey hides the middle",
+        wasOff && liveEbay.IsConfigured && liveEbay.MaskedClientId == "Must…abcd" && !liveEbay.MaskedClientId.Contains("Bot"));
+
     string ebayJson = """
     {
       "itemSummaries": [

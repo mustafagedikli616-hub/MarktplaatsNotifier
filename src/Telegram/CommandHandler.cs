@@ -80,6 +80,8 @@ public partial class CommandHandler
     private readonly Func<UserSession, SearchRule, Task<string>> checkSearchNow;
     private readonly Func<UserSession, string, Task<PriceCheckResult>> lookupMarketPrice;
     private readonly Action reloadHints;
+    private readonly Func<string, string, Task<(bool Ok, string Message)>>? applyEbayKeys;
+    private readonly Func<string>? ebayKeyStatus;
 
     private string step = "";
     private SearchRule pendingRule = new SearchRule();
@@ -103,7 +105,9 @@ public partial class CommandHandler
         Func<string, string, Task<Listing?>> fetchSingleListing,
         Func<UserSession, SearchRule, Task<string>> checkSearchNow,
         Func<UserSession, string, Task<PriceCheckResult>> lookupMarketPrice,
-        Action reloadHints)
+        Action reloadHints,
+        Func<string, string, Task<(bool Ok, string Message)>>? applyEbayKeys = null,
+        Func<string>? ebayKeyStatus = null)
     {
         this.session = session;
         this.userManager = userManager;
@@ -113,11 +117,13 @@ public partial class CommandHandler
         this.checkSearchNow = checkSearchNow;
         this.lookupMarketPrice = lookupMarketPrice;
         this.reloadHints = reloadHints;
+        this.applyEbayKeys = applyEbayKeys;
+        this.ebayKeyStatus = ebayKeyStatus;
     }
 
     private string L(string en, string nl) => session.Settings.IsDutch ? nl : en;
 
-    public async Task HandleMessage(string rawText, long? replyToMessageId)
+    public async Task HandleMessage(string rawText, long? replyToMessageId, long messageId = 0)
     {
         string text = NormalizeCommand(rawText.Trim());
         if (text == "")
@@ -291,6 +297,10 @@ public partial class CommandHandler
         else if (text == "/backup")
         {
             await SendBackupZip();
+        }
+        else if (text == "/ebaykeys" || text.StartsWith("/ebaykeys ") || text.StartsWith("/ebaykeys\n"))
+        {
+            await HandleEbayKeysCommand(text, messageId);
         }
         else if (text == "/export" || text.StartsWith("/export "))
         {
