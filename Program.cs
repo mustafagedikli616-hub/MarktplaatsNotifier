@@ -122,7 +122,7 @@ HttpClient telegramClient = new HttpClient(CreateTelegramHandler())
 
 HttpClient telegramPollClient = new HttpClient(CreateTelegramHandler())
 {
-    Timeout = TimeSpan.FromSeconds(12)
+    Timeout = TimeSpan.FromSeconds(30)
 };
 
 string secretsPath = AppFiles.PathFor("secrets.txt");
@@ -299,7 +299,7 @@ Filters.LoadCustomAliases(AppFiles.DataDirectory);
 AdaptiveHtmlExtractor.Init(AppFiles.DataDirectory);
 ParserHealthMonitor parserHealth = new ParserHealthMonitor(AppFiles.DataDirectory);
 DomainThrottler domainThrottler = new DomainThrottler();
-domainThrottler.Configure("Marktplaats", minDelayMs: 600, maxDelayMs: 15000, initialDelayMs: 900);
+domainThrottler.Configure("Marktplaats", minDelayMs: 6000, maxDelayMs: RequestLimiter.MaxDelayMs, initialDelayMs: 6000);
 domainThrottler.Configure("eBay.de", minDelayMs: 12000, maxDelayMs: 120000, initialDelayMs: 16000);
 domainThrottler.Configure("Vinted", minDelayMs: 18000, maxDelayMs: 120000, initialDelayMs: 25000);
 domainThrottler.Configure("Coolblue Tweedekans", minDelayMs: 120000, maxDelayMs: 600000, initialDelayMs: 180000);
@@ -314,8 +314,6 @@ VintedSource vintedSource = new VintedSource { Health = parserHealth, Throttler 
 var (ebayClientId, ebayClientSecret) = EbaySource.LoadCredentials(secretsPath);
 EbaySource ebaySource = new EbaySource(ebayClientId, ebayClientSecret);
 DateTime skipDetailsUntil = DateTime.MinValue;
-DateTime lastDetailsFetch = DateTime.MinValue;
-SemaphoreSlim mpDetailGate = new SemaphoreSlim(1, 1);
 ConcurrentDictionary<string, SemaphoreSlim> tgSendGates = new ConcurrentDictionary<string, SemaphoreSlim>(StringComparer.Ordinal);
 ConcurrentDictionary<string, DateTime> lastTgSendUtc = new ConcurrentDictionary<string, DateTime>(StringComparer.Ordinal);
 DateTime lastWatchFetch = DateTime.MinValue;
@@ -359,6 +357,9 @@ if (ownerLoadError != "")
     StopWithError(ownerLoadError);
 }
 
+limiter.SetMaxRequestsPerHour(owner.Settings.MarktplaatsMaxRequestsPerHour);
+domainThrottler.Configure("Marktplaats", minDelayMs: limiter.MinDelayMs, maxDelayMs: RequestLimiter.MaxDelayMs, initialDelayMs: limiter.MinDelayMs);
+
 parserHealth.OnBreakageAlarm = async alarmHtml => await owner.Telegram.SendText(alarmHtml, parseMode: "HTML");
 AdaptiveHtmlExtractor.OnFallbackUsed = async fallbackHtml => await owner.Telegram.SendText(fallbackHtml, parseMode: "HTML");
 
@@ -383,6 +384,12 @@ string BuildStatusText(UserSession user)
     string pauseNote = DateTime.Now < limiter.PausedUntil
         ? $"\n🛑 Cooling down until {limiter.PausedUntil:HH:mm}"
         : "";
+    var speedMedians = user.Stats.GetSourceSpeedMedians();
+    string alertAgeLine = speedMedians.Count > 0
+        ? "\n⏱️ Alert age (median): " + string.Join(" · ", speedMedians
+            .OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(kv => $"{kv.Key} {(kv.Value.MedianMin < 1.0 ? "<1m" : $"{kv.Value.MedianMin:0.0}m")} ({kv.Value.Samples})"))
+        : "\n⏱️ Alert age: no timed alerts yet";
     List<string> degradedSources = parserHealth.GetDegradedSources();
     string parserStatus = degradedSources.Count > 0
         ? $"\n🚨 Parser alarm: {string.Join(", ", degradedSources)}"
@@ -397,7 +404,8 @@ string BuildStatusText(UserSession user)
         $"🔎 {user.SearchList.Count} searches, {user.ChecksDone} checks done\n" +
         $"📨 {user.ListingsSent} listings sent · 👀 {user.Watchlist.Count} watched\n" +
         $"📚 {user.History.Count} listings in history · 🚗 pickup ≤ {user.Settings.PickupKm} km\n" +
-        $"⚡ {limiter.RequestsPerMinute:0.0} req/min · 🐢 {limiter.DelayMs} ms · 🚫 {limiter.Blocks403Today}x 403 today" +
+        $"⚡ {limiter.RequestsPerMinute:0.0} req/min · 🐢 {limiter.DelayMs / 1000.0:0.0}s gap (cap {limiter.CurrentMaxRequestsPerHour}/{limiter.MaxRequestsPerHourCeiling}/h) · 🚫 {limiter.Blocks403Today}x 403 today" +
+        alertAgeLine +
         pauseNote +
         budgetStatus +
         aiStatus +
@@ -1123,30 +1131,49 @@ async Task<List<Listing>> FetchListings(string url, string cacheKey, bool bypass
     }
     else
     {
-        using HttpRequestMessage searchReq = new HttpRequestMessage(HttpMethod.Get, url);
-        searchReq.Headers.TryAddWithoutValidation("Accept", "application/json, text/plain, */*");
-        searchReq.Headers.TryAddWithoutValidation("Sec-Fetch-Dest", "empty");
-        searchReq.Headers.TryAddWithoutValidation("Sec-Fetch-Mode", "cors");
-        searchReq.Headers.TryAddWithoutValidation("Sec-Fetch-Site", "same-origin");
-
-        limiter.LogRequest();
-        long reqStart = Environment.TickCount64;
-        using HttpResponseMessage searchResp = await marktplaatsClient.SendAsync(searchReq);
-        long elapsedMs = Environment.TickCount64 - reqStart;
-        EventLog.Write("request", new
+        if (DateTime.Now < limiter.PausedUntil)
         {
-            source = "Marktplaats",
-            kind = "search",
-            status = (int)searchResp.StatusCode,
-            ms = elapsedMs
-        });
-        if (!searchResp.IsSuccessStatusCode)
-        {
-            domainThrottler.RecordFailure("Marktplaats", (int)searchResp.StatusCode);
+            return new List<Listing>();
         }
-        searchResp.EnsureSuccessStatusCode();
-        domainThrottler.RecordSuccess("Marktplaats", elapsedMs);
-        json = await searchResp.Content.ReadAsStringAsync();
+
+        // Single Marktplaats lane: firehose, searches, surveys, watchlist, and detail pages never overlap
+        using (await limiter.AcquireSingleLaneAsync(domainThrottler.GetDelayMs("Marktplaats")))
+        {
+            if (DateTime.Now < limiter.PausedUntil)
+            {
+                return new List<Listing>();
+            }
+
+            using HttpRequestMessage searchReq = new HttpRequestMessage(HttpMethod.Get, url);
+            searchReq.Headers.TryAddWithoutValidation("Accept", "application/json, text/plain, */*");
+            searchReq.Headers.TryAddWithoutValidation("Sec-Fetch-Dest", "empty");
+            searchReq.Headers.TryAddWithoutValidation("Sec-Fetch-Mode", "cors");
+            searchReq.Headers.TryAddWithoutValidation("Sec-Fetch-Site", "same-origin");
+
+            limiter.LogRequest();
+            long reqStart = Environment.TickCount64;
+            using HttpResponseMessage searchResp = await marktplaatsClient.SendAsync(searchReq);
+            long elapsedMs = Environment.TickCount64 - reqStart;
+            EventLog.Write("request", new
+            {
+                source = "Marktplaats",
+                kind = "search",
+                status = (int)searchResp.StatusCode,
+                ms = elapsedMs
+            });
+            if (searchResp.StatusCode == HttpStatusCode.TooManyRequests || searchResp.StatusCode == HttpStatusCode.Forbidden)
+            {
+                limiter.Blocked((int)searchResp.StatusCode);
+                domainThrottler.RecordFailure("Marktplaats", (int)searchResp.StatusCode);
+            }
+            else if (!searchResp.IsSuccessStatusCode)
+            {
+                domainThrottler.RecordFailure("Marktplaats", (int)searchResp.StatusCode);
+            }
+            searchResp.EnsureSuccessStatusCode();
+            domainThrottler.RecordSuccess("Marktplaats", elapsedMs);
+            json = await searchResp.Content.ReadAsStringAsync();
+        }
 
         if (errorsInARow >= 5)
         {
@@ -1355,77 +1382,76 @@ async Task<(bool Fetched, bool NotFound, bool Reserved)> AddPageDetails(Listing 
         return (true, false, false);
     }
 
-    if (DateTime.Now < skipDetailsUntil || ad.Link == "")
+    if (DateTime.Now < skipDetailsUntil || DateTime.Now < limiter.PausedUntil || ad.Link == "")
     {
         return (false, false, false);
     }
 
-    await mpDetailGate.WaitAsync();
     try
     {
-        if (!alsoParseTitleAndPrice && ad.PageDetailsLoaded)
+        string html;
+        Uri? finalUri;
+
+        // Share the exact same single Marktplaats lane as firehose & keyword searches
+        using (await limiter.AcquireSingleLaneAsync(domainThrottler.GetDelayMs("Marktplaats")))
         {
-            return (true, false, false);
+            if (!alsoParseTitleAndPrice && ad.PageDetailsLoaded)
+            {
+                return (true, false, false);
+            }
+
+            if (DateTime.Now < skipDetailsUntil || DateTime.Now < limiter.PausedUntil)
+            {
+                return (false, false, false);
+            }
+
+            string pageUrl = ad.Link.StartsWith("http", StringComparison.OrdinalIgnoreCase)
+                ? ad.Link
+                : "https://www.marktplaats.nl" + ad.Link;
+
+            using HttpRequestMessage pageReq = new HttpRequestMessage(HttpMethod.Get, pageUrl);
+            pageReq.Headers.TryAddWithoutValidation("Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8");
+            pageReq.Headers.TryAddWithoutValidation("Sec-Fetch-Dest", "document");
+            pageReq.Headers.TryAddWithoutValidation("Sec-Fetch-Mode", "navigate");
+            pageReq.Headers.TryAddWithoutValidation("Sec-Fetch-Site", "same-origin");
+            pageReq.Headers.TryAddWithoutValidation("Upgrade-Insecure-Requests", "1");
+
+            limiter.LogRequest();
+            long reqStart = Environment.TickCount64;
+            using HttpResponseMessage response = await marktplaatsClient.SendAsync(pageReq);
+            long detailMs = Environment.TickCount64 - reqStart;
+            EventLog.Write("request", new
+            {
+                source = "Marktplaats",
+                kind = "detail",
+                status = (int)response.StatusCode,
+                ms = detailMs
+            });
+            if (response.StatusCode == HttpStatusCode.NotFound || response.StatusCode == HttpStatusCode.Gone)
+            {
+                return (true, true, false);
+            }
+
+            if (response.StatusCode == HttpStatusCode.TooManyRequests || response.StatusCode == HttpStatusCode.Forbidden)
+            {
+                skipDetailsUntil = DateTime.Now.AddMinutes(30);
+                limiter.Blocked((int)response.StatusCode);
+                domainThrottler.RecordFailure("Marktplaats", (int)response.StatusCode);
+                BotLog.Write($"Listing pages returned {(int)response.StatusCode}: skipping extra info for 30 minutes.");
+                return (false, false, false);
+            }
+
+            if (!response.IsSuccessStatusCode)
+            {
+                domainThrottler.RecordFailure("Marktplaats", (int)response.StatusCode);
+            }
+            response.EnsureSuccessStatusCode();
+            domainThrottler.RecordSuccess("Marktplaats", detailMs);
+            limiter.Success();
+            finalUri = response.RequestMessage?.RequestUri;
+            html = await response.Content.ReadAsStringAsync();
         }
-
-        if (DateTime.Now < skipDetailsUntil)
-        {
-            return (false, false, false);
-        }
-
-        TimeSpan sinceLast = DateTime.Now - lastDetailsFetch;
-        int minGapMs = Random.Shared.Next(700, 1300);
-        if (sinceLast < TimeSpan.FromMilliseconds(minGapMs))
-        {
-            await Task.Delay(TimeSpan.FromMilliseconds(minGapMs) - sinceLast);
-        }
-
-        lastDetailsFetch = DateTime.Now;
-
-        string pageUrl = ad.Link.StartsWith("http", StringComparison.OrdinalIgnoreCase)
-            ? ad.Link
-            : "https://www.marktplaats.nl" + ad.Link;
-
-        using HttpRequestMessage pageReq = new HttpRequestMessage(HttpMethod.Get, pageUrl);
-        pageReq.Headers.TryAddWithoutValidation("Accept",
-            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8");
-        pageReq.Headers.TryAddWithoutValidation("Sec-Fetch-Dest", "document");
-        pageReq.Headers.TryAddWithoutValidation("Sec-Fetch-Mode", "navigate");
-        pageReq.Headers.TryAddWithoutValidation("Sec-Fetch-Site", "same-origin");
-        pageReq.Headers.TryAddWithoutValidation("Upgrade-Insecure-Requests", "1");
-
-        limiter.LogRequest();
-        long reqStart = Environment.TickCount64;
-        using HttpResponseMessage response = await marktplaatsClient.SendAsync(pageReq);
-        long detailMs = Environment.TickCount64 - reqStart;
-        EventLog.Write("request", new
-        {
-            source = "Marktplaats",
-            kind = "detail",
-            status = (int)response.StatusCode,
-            ms = detailMs
-        });
-        if (response.StatusCode == HttpStatusCode.NotFound || response.StatusCode == HttpStatusCode.Gone)
-        {
-            return (true, true, false);
-        }
-
-        if (response.StatusCode == HttpStatusCode.TooManyRequests || response.StatusCode == HttpStatusCode.Forbidden)
-        {
-            skipDetailsUntil = DateTime.Now.AddMinutes(30);
-            limiter.Blocked((int)response.StatusCode);
-            domainThrottler.RecordFailure("Marktplaats", (int)response.StatusCode);
-            BotLog.Write($"Listing pages returned {(int)response.StatusCode}: skipping extra info for 30 minutes.");
-            return (false, false, false);
-        }
-
-        if (!response.IsSuccessStatusCode)
-        {
-            domainThrottler.RecordFailure("Marktplaats", (int)response.StatusCode);
-        }
-        response.EnsureSuccessStatusCode();
-        domainThrottler.RecordSuccess("Marktplaats", detailMs);
-        string html = await response.Content.ReadAsStringAsync();
 
         string pagePriceCentsStr = FindInText(html, """priceInfo":\{[^}]*"priceCents":(\d+)""");
         if (pagePriceCentsStr == "")
@@ -1435,9 +1461,9 @@ async Task<(bool Fetched, bool NotFound, bool Reserved)> AddPageDetails(Listing 
 
         if (alsoParseTitleAndPrice)
         {
-            if (response.RequestMessage?.RequestUri != null)
+            if (finalUri != null)
             {
-                ad.Link = response.RequestMessage.RequestUri.ToString();
+                ad.Link = finalUri.ToString();
             }
 
             string pageTitle = FindInText(html, """<title>([^<]+)</title>""");
@@ -1576,15 +1602,11 @@ async Task<(bool Fetched, bool NotFound, bool Reserved)> AddPageDetails(Listing 
         BotLog.Write($"Couldn't get extra info for '{ad.Title}': {ex.Message}");
         return (false, false, false);
     }
-    finally
-    {
-        mpDetailGate.Release();
-    }
 }
 
 async Task CheckNextWatchedListing()
 {
-    if (DateTime.Now < skipDetailsUntil || DateTime.Now - lastWatchFetch < TimeSpan.FromSeconds(15))
+    if (DateTime.Now < skipDetailsUntil || DateTime.Now < limiter.PausedUntil || DateTime.Now - lastWatchFetch < TimeSpan.FromSeconds(15))
     {
         return;
     }
@@ -1865,10 +1887,32 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
         return Skip($"Under min price ({Listing.FormatEuro(ad.Price)} < €{rule.MinPrice})", "price");
     }
 
-    if (ad.Price == 0 && ad.PriceType != "FREE" && effectiveMax > 0 && user.Settings.SkipHighDescriptionPrice)
+    // Filter out non-matching "Bieden" listings BEFORE fetching detail pages so we never waste Marktplaats requests
+    if (ad.Price == 0 && ad.PriceType != "FREE")
     {
         double earlyMentioned = Filters.ExtractMentionedPrice(ad.Title + "\n" + ad.Description);
-        if (earlyMentioned > effectiveMax * 1.35)
+        if (!rule.Bieden)
+        {
+            if (earlyMentioned > 0)
+            {
+                if (effectiveMax > 0 && earlyMentioned > effectiveMax)
+                {
+                    return Skip($"Bieden mentions {Listing.FormatEuro(earlyMentioned)} > max €{effectiveMax}", "price",
+                        $"Skipped (snippet mentions {Listing.FormatEuro(earlyMentioned)} > max €{effectiveMax}): {ad.Title}");
+                }
+                if (rule.MinPrice > 0 && earlyMentioned < rule.MinPrice)
+                {
+                    return Skip($"Bieden mentions {Listing.FormatEuro(earlyMentioned)} < min €{rule.MinPrice}", "price");
+                }
+            }
+            else if (ad.PriceType != "MIN_BID")
+            {
+                return Skip("Bieden with no price (add 'bieden' flag to allow)", "price");
+            }
+        }
+        else if (earlyMentioned > 0 && effectiveMax > 0 &&
+                 user.Settings.SkipHighDescriptionPrice &&
+                 earlyMentioned > effectiveMax * 1.35)
         {
             return Skip($"Description mentions {Listing.FormatEuro(earlyMentioned)}", "price",
                 $"Skipped (snippet mentions {Listing.FormatEuro(earlyMentioned)} > max €{effectiveMax}): {ad.Title}");
@@ -2358,13 +2402,6 @@ async Task HandleError(string what, Exception ex)
         {
         }
     }
-
-    if (ex is HttpRequestException httpError &&
-        (httpError.StatusCode == HttpStatusCode.TooManyRequests ||
-         httpError.StatusCode == HttpStatusCode.Forbidden))
-    {
-        limiter.Blocked((int)httpError.StatusCode.Value);
-    }
 }
 
 int userTurnOffset = 0;
@@ -2498,9 +2535,14 @@ async Task CheckCategoryFirehose()
         StringComparer.OrdinalIgnoreCase);
 
     bool isNight = Filters.IsNight(owner.Settings);
-    int fetchedThisSweep = 0;
 
-    foreach (FirehoseBucket bucket in buckets)
+    // Check most-overdue categories first (preferring hot/valuable subcategories on ties)
+    List<FirehoseBucket> orderedBuckets = buckets
+        .OrderBy(b => nextCategoryCheck.GetValueOrDefault(b.FeedKey, DateTime.MinValue))
+        .ThenByDescending(b => b.IsHotSubCategory)
+        .ToList();
+
+    foreach (FirehoseBucket bucket in orderedBuckets)
     {
         if (DateTime.Now < limiter.PausedUntil)
         {
@@ -2515,23 +2557,19 @@ async Task CheckCategoryFirehose()
         }
 
         List<(UserSession User, List<SearchRule> Rules)> catUsers = new List<(UserSession, List<SearchRule>)>();
+        bool hasUrgentRule = false;
         foreach (var (u, rules) in userRules)
         {
             List<SearchRule> matching = rules.Where(r => bucket.MatchesRule(r, hotFeedKeys)).ToList();
             if (matching.Count > 0)
             {
+                if (matching.Any(r => r.Urgent)) hasUrgentRule = true;
                 catUsers.Add((u, matching));
             }
         }
         if (catUsers.Count == 0)
         {
             continue;
-        }
-
-        if (fetchedThisSweep > 0)
-        {
-            // Brief polite gap between consecutive due categories so we never burst Marktplaats
-            await Task.Delay(Random.Shared.Next(600, 1100));
         }
 
         bool quiet;
@@ -2541,7 +2579,8 @@ async Task CheckCategoryFirehose()
             quiet = !newestIdPerCategory.TryGetValue(feedKey, out newest) || newest <= 0;
         }
         long highest = newest;
-        bool foundNewInCat = false;
+        int newCountInCat = 0;
+        int totalCountInCat = 0;
 
         try
         {
@@ -2549,7 +2588,7 @@ async Task CheckCategoryFirehose()
                 ? $"https://www.marktplaats.nl/lrp/api/search?l1CategoryId={bucket.L1Category}&l2CategoryId={bucket.L2SubCategory}&limit=100&sortBy=SORT_INDEX&sortOrder=DECREASING&postcode={Uri.EscapeDataString(owner.Postcode)}"
                 : $"https://www.marktplaats.nl/lrp/api/search?l1CategoryId={bucket.L1Category}&limit=100&sortBy=SORT_INDEX&sortOrder=DECREASING&postcode={Uri.EscapeDataString(owner.Postcode)}";
             List<Listing> ads = await FetchListings(url, $"cat|{feedKey}|{owner.Postcode}", bypassCache: true);
-            fetchedThisSweep++;
+            totalCountInCat = ads.Count;
 
             foreach (Listing ad in ads)
             {
@@ -2563,7 +2602,7 @@ async Task CheckCategoryFirehose()
                 bool isOld = quiet || (hasNum && idNumber <= newest);
                 if (!isOld)
                 {
-                    foundNewInCat = true;
+                    newCountInCat++;
                 }
 
                 foreach (var (u, catRules) in catUsers)
@@ -2635,21 +2674,21 @@ async Task CheckCategoryFirehose()
             await HandleError($"category {feedKey}", ex);
         }
 
-        // Fast adaptive firehose: ~25s active for hot L2 subcategories, ~30s for L1, backs off up to ~90s when quiet, ~2-3 min at night (±20% jitter)
-        double activeBase = bucket.IsHotSubCategory ? 25 : 30;
-        double waitSec;
-        if (isNight)
+        // Smart per-category timing: 30-60s for busy/valuable categories, 3-5m when quiet,
+        // overflow speedup if all ~100 ads are new, and 5-8m at night (±20% jitter).
+        double prevWait = categoryWaitSeconds.GetValueOrDefault(feedKey, 0);
+        double waitSec = SearchScheduler.ComputeFirehoseWaitSeconds(
+            bucket,
+            hasUrgentRule,
+            isNight,
+            quiet,
+            newCountInCat,
+            totalCountInCat,
+            prevWait,
+            out bool overflowed);
+        if (overflowed)
         {
-            waitSec = 150;
-        }
-        else if (foundNewInCat || quiet)
-        {
-            waitSec = activeBase;
-        }
-        else
-        {
-            double prev = categoryWaitSeconds.GetValueOrDefault(feedKey, activeBase);
-            waitSec = Math.Min(90, Math.Max(activeBase, prev * 1.35));
+            BotLog.Write($"Category {feedKey} overflowed ({newCountInCat}/{totalCountInCat} new) — checking sooner ({waitSec:0}s).");
         }
 
         categoryWaitSeconds[feedKey] = waitSec;
@@ -3012,7 +3051,7 @@ Task telegramLoop = Task.Run(async () =>
     {
         try
         {
-            bool hadUpdates = await PollTelegramUpdates(timeoutSeconds: 5);
+            bool hadUpdates = await PollTelegramUpdates(timeoutSeconds: 20);
             if (!hadUpdates)
             {
                 await Task.Delay(50);
@@ -3186,7 +3225,7 @@ Task marktplaatsLoop = Task.Run(async () =>
 
             bool coveredByFirehose = activeUser.Settings.FastCategoryMode && rule.Category != "";
             activeUser.Scheduler.Done(rule.Key, foundNew, rule.Urgent, Filters.IsNight(activeUser.Settings), quiet, coveredByFirehose);
-            await Task.Delay(Math.Max(limiter.NextDelayWithJitterMs(), domainThrottler.GetDelayMs("Marktplaats")));
+            await Task.Delay(250);
         }
         catch (Exception ex)
         {

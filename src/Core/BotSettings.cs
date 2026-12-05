@@ -28,12 +28,15 @@ public class BotSettings
     public bool WeeklyAiAliases { get; set; } = true;
     public double BudgetEuros { get; set; } = 0;
 
+    // Marktplaats single-lane pacing ceiling (~600 req/hr = ~6s between requests)
+    public int MarktplaatsMaxRequestsPerHour { get; set; } = 600;
+
     // AI photo + description grader settings (Gemini recommended: free tier + high limits)
     public bool AiEnabled { get; set; } = false;
     public string AiProvider { get; set; } = "gemini";
     public string AiModel { get; set; } = "gemini-3.5-flash-lite";
     public string AiBaseUrl { get; set; } = "http://localhost:11434";
-    public int AiDailyLimit { get; set; } = 30;
+    public int AiDailyLimit { get; set; } = 300;
     public bool AiAutoSkip { get; set; } = false;
 
     [JsonIgnore]
@@ -129,6 +132,7 @@ public class BotSettings
                 AutoApplyPrices = loaded.AutoApplyPrices;
                 WeeklyAiAliases = loaded.WeeklyAiAliases;
                 BudgetEuros = loaded.BudgetEuros;
+                MarktplaatsMaxRequestsPerHour = loaded.MarktplaatsMaxRequestsPerHour;
                 AiEnabled = loaded.AiEnabled;
                 AiProvider = loaded.AiProvider;
                 AiModel = loaded.AiModel;
@@ -167,7 +171,8 @@ public class BotSettings
         NightEndHour = Math.Clamp(NightEndHour, 0, 23);
         MorningDigestHour = Math.Clamp(MorningDigestHour, 0, 23);
         BudgetEuros = Math.Max(0, Math.Round(BudgetEuros, 2));
-        AiDailyLimit = Math.Clamp(AiDailyLimit, 1, 500);
+        MarktplaatsMaxRequestsPerHour = Math.Clamp(MarktplaatsMaxRequestsPerHour, 60, 1200);
+        AiDailyLimit = Math.Clamp(AiDailyLimit, 1, 2000);
         if (string.IsNullOrWhiteSpace(AiProvider))
         {
             AiProvider = "gemini";

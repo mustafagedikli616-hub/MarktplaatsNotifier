@@ -1097,7 +1097,7 @@
           </div>
           <div class="form-row">
             <div><div class="form-label">Daily limit</div><div class="form-help" id="aiCallsUsed">0 used today</div></div>
-            <input type="number" id="setAiLimit" min="1" max="500" style="width:86px">
+            <input type="number" id="setAiLimit" min="1" max="2000" style="width:86px">
           </div>
           <div class="form-row">
             <div><div class="form-label">Auto-skip AI SKIP</div><div class="form-help">Off = still send with AI warning</div></div>
@@ -1350,7 +1350,7 @@ let state = {
     aiEnabled: true,
     aiProvider: "gemini",
     aiModel: "gemini-3.5-flash-lite",
-    aiDailyLimit: 30,
+    aiDailyLimit: 300,
     aiAutoSkip: false
   },
   blocklist: {
@@ -1792,7 +1792,7 @@ function renderSettings() {
   document.getElementById("setAiEnabled").checked = !!s.aiEnabled;
   document.getElementById("setAiProvider").value = s.aiProvider || "gemini";
   document.getElementById("setAiModel").value = s.aiModel || DEFAULT_MODELS[s.aiProvider] || "gemini-3.5-flash-lite";
-  document.getElementById("setAiLimit").value = s.aiDailyLimit ?? 30;
+  document.getElementById("setAiLimit").value = s.aiDailyLimit ?? 300;
   document.getElementById("setAiAutoSkip").checked = !!s.aiAutoSkip;
   document.getElementById("aiKeyStatus").textContent = state.status.aiKeySet ? "API key is set (leave blank to keep)" : "No key set yet";
   document.getElementById("aiCallsUsed").textContent = `${state.status.aiCallsToday} / ${s.aiDailyLimit} used today`;
@@ -2524,7 +2524,7 @@ async function saveSettings() {
   state.settings.aiEnabled = document.getElementById("setAiEnabled").checked;
   state.settings.aiProvider = document.getElementById("setAiProvider").value;
   state.settings.aiModel = document.getElementById("setAiModel").value.trim();
-  state.settings.aiDailyLimit = Math.max(1, Number(document.getElementById("setAiLimit").value) || 30);
+  state.settings.aiDailyLimit = Math.max(1, Number(document.getElementById("setAiLimit").value) || 300);
   state.settings.aiAutoSkip = document.getElementById("setAiAutoSkip").checked;
   const newKey = document.getElementById("setAiKey").value.trim();
   if (newKey) { state.status.aiKeySet = true; document.getElementById("setAiKey").value = ""; }

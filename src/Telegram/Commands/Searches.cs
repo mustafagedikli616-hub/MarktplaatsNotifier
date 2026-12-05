@@ -383,9 +383,9 @@ public partial class CommandHandler
         }
         else if (step == "ai_limit")
         {
-            if (!int.TryParse(text.Trim(), out int limit) || limit < 1 || limit > 500)
+            if (!int.TryParse(text.Trim(), out int limit) || limit < 1 || limit > 2000)
             {
-                await session.Telegram.SendText("❌ Send a whole number between 1 and 500. (or /cancel)");
+                await session.Telegram.SendText("❌ Send a whole number between 1 and 2000 (recommended ~300). (or /cancel)");
                 return;
             }
 

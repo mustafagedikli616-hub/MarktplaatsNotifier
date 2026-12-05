@@ -55,7 +55,7 @@ public partial class CommandHandler
         {
             step = "ai_limit";
             await session.Telegram.AnswerCallbackQuery(callbackId);
-            await session.Telegram.SendText($"📊 Send max AI calls per day (currently {session.Settings.AiDailyLimit}, range 1–500). (or /cancel)");
+            await session.Telegram.SendText($"📊 Send max AI calls per day (currently {session.Settings.AiDailyLimit}, range 1–2000, recommended ~300). (or /cancel)");
         }
         else if (sub == "url")
         {

@@ -123,6 +123,20 @@ public partial class CommandHandler
 
     private string L(string en, string nl) => session.Settings.IsDutch ? nl : en;
 
+    // Runs callback ack in parallel with the UI action (1 Telegram RTT) and guarantees ack is always awaited.
+    private async Task RunWithCallbackAck(string callbackId, Func<Task> action, string ackText = "")
+    {
+        Task ackTask = session.Telegram.AnswerCallbackQuery(callbackId, ackText);
+        try
+        {
+            await action();
+        }
+        finally
+        {
+            await ackTask;
+        }
+    }
+
     public async Task HandleMessage(string rawText, long? replyToMessageId, long messageId = 0)
     {
         string text = NormalizeCommand(rawText.Trim());
@@ -658,9 +672,7 @@ public partial class CommandHandler
             if (int.TryParse(parts[1], out int page))
             {
                 step = "";
-                Task ack = session.Telegram.AnswerCallbackQuery(callbackId);
-                await SendListPage(page, messageId);
-                await ack;
+                await RunWithCallbackAck(callbackId, () => SendListPage(page, messageId));
                 return;
             }
         }
@@ -671,15 +683,11 @@ public partial class CommandHandler
             SearchRule? rule = session.SearchList.FindById(itemId);
             if (rule == null)
             {
-                Task missAck = session.Telegram.AnswerCallbackQuery(callbackId, "Search not found");
-                await SendListPage(itemPage, messageId);
-                await missAck;
+                await RunWithCallbackAck(callbackId, () => SendListPage(itemPage, messageId), "Search not found");
                 return;
             }
 
-            Task ack = session.Telegram.AnswerCallbackQuery(callbackId);
-            await SendSearchDetail(rule, itemPage, messageId);
-            await ack;
+            await RunWithCallbackAck(callbackId, () => SendSearchDetail(rule, itemPage, messageId));
         }
         else if (action == "turg" && parts.Length >= 3 &&
                  int.TryParse(parts[1], out int turgId) && int.TryParse(parts[2], out int turgPage))

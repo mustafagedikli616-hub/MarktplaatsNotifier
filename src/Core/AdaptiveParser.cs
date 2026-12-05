@@ -493,7 +493,7 @@ public static class AdaptiveHtmlExtractor
             _ = Task.Run(async () =>
             {
                 try { await callback(msg); }
-                catch { }
+                catch (Exception ex) { BotLog.Write($"Fallback alert notification failed ({siteName}): {ex.Message}"); }
             });
         }
 
@@ -579,7 +579,7 @@ public class ParserHealthMonitor
                 _ = Task.Run(async () =>
                 {
                     try { await OnBreakageAlarm(alarm); }
-                    catch { }
+                    catch (Exception ex) { BotLog.Write($"Parser breakage alarm notification failed ({sourceName}): {ex.Message}"); }
                 });
             }
         }

@@ -23,11 +23,9 @@ public partial class CommandHandler
         new { command = "export", description = "Export recent event logs as .zip (owner)" },
         new { command = "help", description = "Show all commands" }
     };
-    private async Task HandleMenuCallback(string callbackId, long messageId, string target)
+    private Task HandleMenuCallback(string callbackId, long messageId, string target)
     {
-        // Answer the button spinner in parallel with editing/sending the menu (1 Telegram RTT instead of 2 sequential RTTs)
-        Task answerTask = session.Telegram.AnswerCallbackQuery(callbackId);
-        try
+        return RunWithCallbackAck(callbackId, async () =>
         {
             switch (target)
             {
@@ -91,11 +89,7 @@ public partial class CommandHandler
                     await session.Telegram.EditMessage(messageId, BotLog.GetRecent(25), HomeButtonMarkup());
                     break;
             }
-        }
-        finally
-        {
-            await answerTask;
-        }
+        });
     }
     private async Task HandleUndoCallback(string callbackId, long messageId, string kind)
     {

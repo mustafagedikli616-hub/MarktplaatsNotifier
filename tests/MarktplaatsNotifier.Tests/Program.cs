@@ -272,8 +272,8 @@ try
     SearchScheduler sched = new SearchScheduler();
     sched.Done("ddr5 32gb", foundNew: false, urgent: true, night: false, quiet: false, coveredByFirehose: true);
     int backupSec = sched.SecondsUntil("ddr5 32gb");
-    Check("SearchScheduler spaces firehose-covered searches to ~60 min backup (±20% jitter)",
-        backupSec >= 2800 && backupSec <= 4400);
+    Check("SearchScheduler spaces firehose-covered searches to ~30 min backup (±20% jitter)",
+        backupSec >= 1400 && backupSec <= 2200);
 
     ListingHistory hist = new ListingHistory(simDir);
     Listing dropAd = new Listing { Id = "m1001", Title = "Odyssey", SellerName = "Jan", CategoryId = 322, Price = 80 };
@@ -448,8 +448,8 @@ try
     lim.LogRequest();
     lim.LogRequest();
     lim.Blocked(403);
-    Check("RequestLimiter tracks req/min, 403 blocks today, and 3-min cooldown",
-        lim.RequestsPerMinute >= 2.0 && lim.Blocks403Today == 1 && lim.PausedUntil > DateTime.Now.AddMinutes(2));
+    Check("RequestLimiter tracks req/min, 403 blocks today, and 5-min cooldown",
+        lim.RequestsPerMinute >= 2.0 && lim.Blocks403Today == 1 && lim.PausedUntil > DateTime.Now.AddMinutes(4));
     using WebDashboard web = new WebDashboard(
         owner, hints, lim, DateTime.Now.AddMinutes(-2),
         (_, rule) => Task.FromResult($"Checked {rule.Query}"),
@@ -1233,26 +1233,39 @@ try
     string fbAlertEn = Telegram.BuildListingMessageBody(fallbackSteal, "", dutch: false);
     string fbAlertNl = Telegram.BuildListingMessageBody(fallbackSteal, "", dutch: true);
     List<string> notifiedMessages = new List<string>();
-    TaskCompletionSource<bool> firstNotifyTcs = new TaskCompletionSource<bool>();
+    TaskCompletionSource<bool> bothNotifiedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
     AdaptiveHtmlExtractor.Init(adaptiveDir);
     AdaptiveHtmlExtractor.OnFallbackUsed = msg =>
     {
-        lock (notifiedMessages) { notifiedMessages.Add(msg); }
-        firstNotifyTcs.TrySetResult(true);
+        lock (notifiedMessages)
+        {
+            notifiedMessages.Add(msg);
+            if (notifiedMessages.Count >= 2)
+            {
+                bothNotifiedTcs.TrySetResult(true);
+            }
+        }
         return Task.CompletedTask;
     };
     bool firstFire = AdaptiveHtmlExtractor.NotifyFallbackUsed("Coolblue Tweedekans", "JSON-LD ItemList");
     bool secondFireSameSite = AdaptiveHtmlExtractor.NotifyFallbackUsed("Coolblue Tweedekans", "JSON-LD ItemList");
     bool firstFireOtherSite = AdaptiveHtmlExtractor.NotifyFallbackUsed("Vinted", "embedded SSR JSON");
-    await Task.WhenAny(firstNotifyTcs.Task, Task.Delay(1000));
+    await Task.WhenAny(bothNotifiedTcs.Task, Task.Delay(2000));
     AdaptiveHtmlExtractor.OnFallbackUsed = null;
+    bool gotCoolblueNotice;
+    bool gotVintedNotice;
+    lock (notifiedMessages)
+    {
+        gotCoolblueNotice = notifiedMessages.Any(m => m.Contains("Coolblue Tweedekans"));
+        gotVintedNotice = notifiedMessages.Any(m => m.Contains("Vinted"));
+    }
     Check("Fallback-parsed alerts suppress SUPER DEAL / PRICE ERROR, display warning tag, and notify once per site",
         !Filters.IsSuperDeal(fallbackSteal) &&
         !CoolblueSource.IsPriceErrorDeal(fallbackSteal, 800) &&
         fbAlertEn.Contains("Fallback parse") && !fbAlertEn.Contains("Great deal") &&
         fbAlertNl.Contains("Fallback-parse") &&
         firstFire && !secondFireSameSite && firstFireOtherSite &&
-        notifiedMessages.Any(m => m.Contains("Coolblue Tweedekans")));
+        gotCoolblueNotice && gotVintedNotice);
 
     // 16.10 Dedicated Telegram pollClient isolates getUpdates from outbound menu/alert calls
     int outboundHits = 0;
@@ -1279,6 +1292,101 @@ try
     await splitTg.SendText("hello");
     Check("Telegram.SetPollClient routes getUpdates only to pollClient and outbound calls only to client",
         pollHits == 1 && outboundHits == 1);
+
+    Console.WriteLine("\n=== 17. Single-Lane Marktplaats Limiter, Smart Category Timing, Alert Age & AI 300/day ===");
+
+    // 17.1 Hard-403 RequestLimiter: ~600/h default, halves for rest of day, slow recovery after >=3 clean hours on next day
+    RequestLimiter hardLim = new RequestLimiter(600);
+    DateTime blockTimeUtc = new DateTime(2026, 12, 5, 22, 30, 0, DateTimeKind.Utc); // 23:30 CET
+    hardLim.Blocked(403, blockTimeUtc);
+    int afterBlockDelay = hardLim.DelayMs;
+    hardLim.Success(blockTimeUtc.AddMinutes(20)); // Same day (23:50 CET) -> MUST stay halved
+    int sameDayDelay = hardLim.DelayMs;
+    hardLim.Success(blockTimeUtc.AddHours(2)); // Next day (01:30 CET) but only 2h clean (<3h) -> MUST stay halved
+    int tooSoonNextDayDelay = hardLim.DelayMs;
+    hardLim.Success(blockTimeUtc.AddHours(4)); // Next day & 4h clean -> steps down 15% (12000 -> 10200)
+    int firstStepDelay = hardLim.DelayMs;
+    hardLim.Success(blockTimeUtc.AddHours(4).AddMinutes(10)); // Same hour -> MUST NOT step twice
+    int sameHourDelay = hardLim.DelayMs;
+    hardLim.Success(blockTimeUtc.AddHours(5).AddMinutes(1)); // Another clean hour -> steps down again
+    int secondStepDelay = hardLim.DelayMs;
+    for (int h = 6; h <= 20; h++) hardLim.Success(blockTimeUtc.AddHours(h)); // Never faster than configured ceiling
+    Check("RequestLimiter halves rate on 403 for rest of day, recovers slowly after >=3 clean hours, never exceeds cap",
+        hardLim.MinDelayMs == 6000 &&
+        afterBlockDelay == 12000 &&
+        sameDayDelay == 12000 &&
+        tooSoonNextDayDelay == 12000 &&
+        firstStepDelay == 10200 &&
+        sameHourDelay == 10200 &&
+        secondStepDelay < firstStepDelay &&
+        hardLim.DelayMs == 6000);
+
+    // 17.2 Single-lane serialization: two concurrent callers never overlap
+    RequestLimiter laneLim = new RequestLimiter(1200); // 3s spacing ceiling; first acquires immediately, second waits
+    int inFlight = 0;
+    int maxConcurrent = 0;
+    RequestLimiter fastTestLane = new RequestLimiter(1200);
+    Task laneT1 = Task.Run(async () =>
+    {
+        using (await fastTestLane.AcquireSingleLaneAsync())
+        {
+            int cur = Interlocked.Increment(ref inFlight);
+            maxConcurrent = Math.Max(maxConcurrent, cur);
+            await Task.Delay(50);
+            Interlocked.Decrement(ref inFlight);
+        }
+    });
+    Task laneT2 = Task.Run(async () =>
+    {
+        await Task.Delay(10);
+        using (await fastTestLane.AcquireSingleLaneAsync())
+        {
+            int cur = Interlocked.Increment(ref inFlight);
+            maxConcurrent = Math.Max(maxConcurrent, cur);
+            await Task.Delay(20);
+            Interlocked.Decrement(ref inFlight);
+        }
+    });
+    await Task.WhenAll(laneT1, laneT2);
+    Check("RequestLimiter.AcquireSingleLaneAsync guarantees strictly 1 Marktplaats request in flight at a time",
+        maxConcurrent == 1 && laneLim.MinDelayMs == 3000);
+
+    // 17.3 Smart category timing + 100-ad overflow speedup + night slowdown
+    FirehoseBucket gpuBucket = new FirehoseBucket("322/353", "322", 353, IsHotSubCategory: true);
+    FirehoseBucket quietBucket = new FirehoseBucket("504", "504", 0, IsHotSubCategory: false);
+    double gpuActive = SearchScheduler.ComputeFirehoseWaitSeconds(gpuBucket, false, false, false, newCount: 10, totalCount: 100, 45, out bool ov1);
+    double gpuQuiet = SearchScheduler.ComputeFirehoseWaitSeconds(gpuBucket, false, false, false, newCount: 0, totalCount: 100, 150, out bool ov2);
+    double gpuOverflow = SearchScheduler.ComputeFirehoseWaitSeconds(gpuBucket, false, false, false, newCount: 100, totalCount: 100, 45, out bool ov3);
+    double gpuNight = SearchScheduler.ComputeFirehoseWaitSeconds(gpuBucket, false, true, false, newCount: 2, totalCount: 100, 45, out bool ov4);
+    double quietIdle = SearchScheduler.ComputeFirehoseWaitSeconds(quietBucket, false, false, false, newCount: 0, totalCount: 100, 260, out bool ov5);
+    double quietNight = SearchScheduler.ComputeFirehoseWaitSeconds(quietBucket, false, true, false, newCount: 0, totalCount: 100, 90, out bool ov6);
+    Check("SearchScheduler.ComputeFirehoseWaitSeconds handles busy/quiet tiers, 100-ad overflow speedup, and slow nights",
+        gpuActive == 30 && !ov1 &&
+        gpuQuiet == 180 && !ov2 &&
+        ov3 && gpuOverflow == 25 &&
+        gpuNight == 300 && !ov4 &&
+        quietIdle == 300 && !ov5 &&
+        quietNight == 480 && !ov6);
+
+    // 17.4 Alert age formatting + BotSettings defaults (AiDailyLimit=300, MarktplaatsMaxRequestsPerHour=600)
+    DateTime refNow = new DateTime(2026, 12, 5, 16, 0, 0);
+    Listing freshAd = new Listing { Title = "RTX 4070", Price = 350, PriceText = "€350", City = "Utrecht", Link = "/v/m1", MatchedSearch = "rtx 4070", PostedAt = refNow.AddSeconds(-20) };
+    Listing minAd = new Listing { PostedAt = refNow.AddMinutes(-7) };
+    Listing hourAd = new Listing { PostedAt = refNow.AddMinutes(-135) };
+    Listing fallbackDateAd = new Listing { Date = "Vandaag" };
+    Listing noDateAd = new Listing();
+    string freshBody = Telegram.BuildListingMessageBody(freshAd, "", dutch: false);
+    BotSettings defaultSettings = new BotSettings();
+    Check("Telegram.FormatAlertAge formats <1m / X min / Xh Ym / fallback cleanly and BotSettings defaults AiDailyLimit=300",
+        Telegram.FormatAlertAge(freshAd, false, refNow) == "posted <1 min ago" &&
+        Telegram.FormatAlertAge(minAd, false, refNow) == "posted 7 min ago" &&
+        Telegram.FormatAlertAge(minAd, true, refNow) == "7 min geleden geplaatst" &&
+        Telegram.FormatAlertAge(hourAd, false, refNow) == "posted 2h 15m ago" &&
+        Telegram.FormatAlertAge(fallbackDateAd, false, refNow) == "posted: Vandaag" &&
+        Telegram.FormatAlertAge(noDateAd, false, refNow) == "posted: just spotted" &&
+        freshBody.Contains("⏱️") &&
+        defaultSettings.AiDailyLimit == 300 &&
+        defaultSettings.MarktplaatsMaxRequestsPerHour == 600);
 
     Console.WriteLine($"\n=== RESULT: {passed} passed, {failed} failed ===");
     Environment.Exit(failed == 0 ? 0 : 1);

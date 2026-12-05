@@ -2,6 +2,14 @@ namespace MarktplaatsNotifier;
 
 public record FirehoseBucket(string FeedKey, string L1Category, int L2SubCategory, bool IsHotSubCategory)
 {
+    public bool IsValuableOrBusy(bool hasUrgentRule)
+    {
+        return IsHotSubCategory ||
+               hasUrgentRule ||
+               L1Category.Equals("322", StringComparison.OrdinalIgnoreCase) || // Computers en Software (GPUs, CPUs, PCs)
+               L1Category.Equals("356", StringComparison.OrdinalIgnoreCase);   // Spelcomputers en Games (Consoles)
+    }
+
     public bool MatchesRule(SearchRule rule, HashSet<string> hotFeedKeys)
     {
         if (!rule.Category.Equals(L1Category, StringComparison.OrdinalIgnoreCase))
@@ -25,8 +33,8 @@ public class SearchScheduler
     private const double MaxSeconds = 900;
     private const double UrgentMaxSeconds = 120;
     private const double NightMinSeconds = 600;
-    private const double FirehoseBackupMinSeconds = 3600; // 60 min (firehose catches new ads in ~30s; backup only catches price drops & overflow)
-    private const double FirehoseBackupMaxSeconds = 7200; // 120 min
+    private const double FirehoseBackupMinSeconds = 1800; // 30 min safety sweep (firehose handles real-time alerts)
+    private const double FirehoseBackupMaxSeconds = 3600; // 60 min safety sweep
 
     private readonly object syncLock = new object();
     private readonly Dictionary<string, DateTime> nextCheck =
@@ -219,5 +227,59 @@ public class SearchScheduler
         }
 
         return buckets;
+    }
+
+    // Smart per-category firehose timing:
+    // - Valuable/busy categories (GPUs, CPUs, PCs, Consoles, or urgent buckets): 30-45s active, backing off up to 3m when quiet
+    // - Quieter categories: 60-90s active, backing off up to 5m when quiet
+    // - Overflow protection: if all ~100 ads in the feed are new, cut wait time in half (down to 25s) to stop missing listings
+    // - Nighttime: much slower (5-8 min)
+    public static double ComputeFirehoseWaitSeconds(
+        FirehoseBucket bucket,
+        bool hasUrgentRule,
+        bool isNight,
+        bool quietFirstRun,
+        int newCount,
+        int totalCount,
+        double previousWaitSeconds,
+        out bool overflowed)
+    {
+        bool hot = bucket.IsValuableOrBusy(hasUrgentRule);
+        double activeFast = hot ? 30 : 60;
+        double activeSteady = hot ? 45 : 90;
+        double quietMax = hot ? 180 : 300;
+        double nightBase = hot ? 300 : 480;
+
+        overflowed = !quietFirstRun && totalCount >= 95 && newCount >= totalCount;
+        if (overflowed)
+        {
+            double prev = previousWaitSeconds > 0 ? previousWaitSeconds : (isNight ? nightBase : activeSteady);
+            return isNight
+                ? Math.Max(120, Math.Min(prev, nightBase) * 0.5)
+                : Math.Max(25, Math.Min(prev, activeSteady) * 0.5);
+        }
+
+        if (isNight)
+        {
+            return nightBase;
+        }
+
+        if (quietFirstRun)
+        {
+            return activeSteady;
+        }
+
+        if (newCount >= 5)
+        {
+            return activeFast;
+        }
+
+        if (newCount > 0)
+        {
+            return activeSteady;
+        }
+
+        double basePrev = previousWaitSeconds > 0 ? previousWaitSeconds : activeSteady;
+        return Math.Min(quietMax, Math.Max(activeSteady, basePrev * 1.4));
     }
 }

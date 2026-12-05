@@ -1,23 +1,45 @@
 namespace MarktplaatsNotifier;
 
+// Single-lane Marktplaats rate controller:
+// - Serializes EVERY Marktplaats request (firehose, keyword searches, surveys, watchlist, detail pages)
+//   through one lane so two requests can never fire in the same second.
+// - Enforces a configurable max request rate (default ~600 req/hr = ~6s spacing).
+// - Treats HTTP 403/429 as a hard signal: halves the request rate (doubles delay) for the rest of the day,
+//   and only steps back up slowly after >= 3 clean hours on a subsequent day, never above the configured cap.
 public class RequestLimiter
 {
-    private const int MinDelayMs = 2000;
-    private const int MaxDelayMs = 60000;
+    public const int DefaultMaxRequestsPerHour = 600; // ~6s between requests
+    public const int MaxDelayMs = 120_000;            // 2 min slowest backoff
+    public const int CleanHoursBeforeRecovery = 3;
 
     private readonly object statsLock = new object();
+    private readonly SemaphoreSlim singleLane = new SemaphoreSlim(1, 1);
     private readonly Queue<DateTime> recentRequests = new Queue<DateTime>();
+
+    private int maxRequestsPerHour = DefaultMaxRequestsPerHour;
+    private int minDelayMs = 6000;
+    private int delayMs = 6000;
     private DateOnly statsDate = DateOnly.FromDateTime(DateTime.Now);
-    private DateTime calmUntil = DateTime.MinValue;
-    private int delayMs = 2500;
-    private DateTime pausedUntil = DateTime.MinValue;
+    private DateTime pausedUntilUtc = DateTime.MinValue;
+    private DateTime lastBlockUtc = DateTime.MinValue;
+    private DateOnly lastBlockDay = DateOnly.MinValue;
+    private DateTime lastRecoveryStepUtc = DateTime.MinValue;
+    private DateTime lastRequestCompletedUtc = DateTime.MinValue;
     private int blocksToday;
     private int blocks403Today;
 
+    public RequestLimiter(int maxRequestsPerHour = DefaultMaxRequestsPerHour)
+    {
+        SetMaxRequestsPerHour(maxRequestsPerHour);
+    }
+
+    public int MinDelayMs { get { lock (statsLock) { return minDelayMs; } } }
+    public int MaxRequestsPerHourCeiling { get { lock (statsLock) { return maxRequestsPerHour; } } }
     public int DelayMs { get { lock (statsLock) { return delayMs; } } }
-    public DateTime PausedUntil { get { lock (statsLock) { return pausedUntil; } } }
-    public int BlocksToday { get { lock (statsLock) { RolloverDayUnlocked(); return blocksToday; } } }
-    public int Blocks403Today { get { lock (statsLock) { RolloverDayUnlocked(); return blocks403Today; } } }
+    public int CurrentMaxRequestsPerHour { get { lock (statsLock) { return Math.Max(1, (int)Math.Round(3_600_000.0 / Math.Max(1000, delayMs))); } } }
+    public DateTime PausedUntil { get { lock (statsLock) { return pausedUntilUtc == DateTime.MinValue ? DateTime.MinValue : pausedUntilUtc.ToLocalTime(); } } }
+    public int BlocksToday { get { lock (statsLock) { RolloverDayUnlocked(DateTime.UtcNow); return blocksToday; } } }
+    public int Blocks403Today { get { lock (statsLock) { RolloverDayUnlocked(DateTime.UtcNow); return blocks403Today; } } }
 
     public double RequestsPerMinute
     {
@@ -25,14 +47,27 @@ public class RequestLimiter
         {
             lock (statsLock)
             {
-                PruneRequestsUnlocked();
+                PruneRequestsUnlocked(DateTime.UtcNow);
                 if (recentRequests.Count == 0)
                 {
                     return 0;
                 }
 
-                double spanMinutes = Math.Max(1.0, (DateTime.Now - recentRequests.Peek()).TotalMinutes);
+                double spanMinutes = Math.Max(1.0, (DateTime.UtcNow - recentRequests.Peek()).TotalMinutes);
                 return Math.Round(recentRequests.Count / Math.Min(10.0, spanMinutes), 1);
+            }
+        }
+    }
+
+    public void SetMaxRequestsPerHour(int maxPerHour)
+    {
+        lock (statsLock)
+        {
+            maxRequestsPerHour = Math.Clamp(maxPerHour, 60, 1200);
+            minDelayMs = (int)Math.Ceiling(3_600_000.0 / maxRequestsPerHour);
+            if (delayMs < minDelayMs)
+            {
+                delayMs = minDelayMs;
             }
         }
     }
@@ -41,9 +76,10 @@ public class RequestLimiter
     {
         lock (statsLock)
         {
-            RolloverDayUnlocked();
-            recentRequests.Enqueue(DateTime.Now);
-            PruneRequestsUnlocked();
+            DateTime nowUtc = DateTime.UtcNow;
+            RolloverDayUnlocked(nowUtc);
+            recentRequests.Enqueue(nowUtc);
+            PruneRequestsUnlocked(nowUtc);
         }
     }
 
@@ -51,7 +87,7 @@ public class RequestLimiter
     {
         lock (statsLock)
         {
-            RolloverDayUnlocked();
+            RolloverDayUnlocked(DateTime.UtcNow);
             blocksToday++;
             if (statusCode == 403)
             {
@@ -60,62 +96,156 @@ public class RequestLimiter
         }
     }
 
-    // Adds ±20% jitter so requests don't fire on an exact robotic cadence
+    // Adds ±15% jitter around DelayMs, never dropping below MinDelayMs (enforces configured req/hr cap).
     public int NextDelayWithJitterMs()
     {
-        int currentDelay = DelayMs;
-        int jitter = Random.Shared.Next(-currentDelay / 5, (currentDelay / 5) + 1);
-        return Math.Max(MinDelayMs, currentDelay + jitter);
+        int currentDelay;
+        int floor;
+        lock (statsLock)
+        {
+            currentDelay = delayMs;
+            floor = minDelayMs;
+        }
+
+        int spread = Math.Max(1, currentDelay * 15 / 100);
+        int jitter = Random.Shared.Next(-spread, spread + 1);
+        return Math.Max(floor, currentDelay + jitter);
     }
 
-    public void Success()
+    // Single Marktplaats request lane: acquires exclusive access and enforces spacing since the previous request finished.
+    public async Task<IDisposable> AcquireSingleLaneAsync(int extraMinDelayMs = 0, CancellationToken ct = default)
+    {
+        await singleLane.WaitAsync(ct);
+        try
+        {
+            DateTime lastDone;
+            lock (statsLock)
+            {
+                lastDone = lastRequestCompletedUtc;
+            }
+
+            if (lastDone != DateTime.MinValue)
+            {
+                int gapMs = Math.Max(NextDelayWithJitterMs(), extraMinDelayMs);
+                TimeSpan elapsed = DateTime.UtcNow - lastDone;
+                TimeSpan wait = TimeSpan.FromMilliseconds(gapMs) - elapsed;
+                if (wait > TimeSpan.Zero)
+                {
+                    await Task.Delay(wait, ct);
+                }
+            }
+
+            return new LaneLease(this);
+        }
+        catch
+        {
+            singleLane.Release();
+            throw;
+        }
+    }
+
+    private void ReleaseSingleLane()
     {
         lock (statsLock)
         {
-            if (DateTime.Now < calmUntil)
+            lastRequestCompletedUtc = DateTime.UtcNow;
+        }
+        singleLane.Release();
+    }
+
+    private sealed class LaneLease : IDisposable
+    {
+        private RequestLimiter? owner;
+        public LaneLease(RequestLimiter owner) => this.owner = owner;
+
+        public void Dispose()
+        {
+            RequestLimiter? limiter = Interlocked.Exchange(ref owner, null);
+            limiter?.ReleaseSingleLane();
+        }
+    }
+
+    // Slow recovery after clean hours: never speeds back up on the same day as a 403/429 block,
+    // waits at least CleanHoursBeforeRecovery (3h) after the last block, steps down by 15% per clean hour,
+    // and never drops below MinDelayMs (never exceeds the user's configured max req/hr).
+    public void Success(DateTime? nowOverrideUtc = null)
+    {
+        lock (statsLock)
+        {
+            DateTime nowUtc = nowOverrideUtc ?? DateTime.UtcNow;
+            RolloverDayUnlocked(nowUtc);
+
+            if (delayMs <= minDelayMs)
             {
                 return;
             }
 
-            delayMs = Math.Max(MinDelayMs, (int)(delayMs * 0.97));
+            if (lastBlockUtc != DateTime.MinValue)
+            {
+                DateOnly currentLocalDay = DateOnly.FromDateTime(nowUtc.ToLocalTime());
+                if (currentLocalDay == lastBlockDay)
+                {
+                    return;
+                }
+
+                if (nowUtc - lastBlockUtc < TimeSpan.FromHours(CleanHoursBeforeRecovery))
+                {
+                    return;
+                }
+            }
+
+            if (lastRecoveryStepUtc != DateTime.MinValue &&
+                nowUtc - lastRecoveryStepUtc < TimeSpan.FromHours(1))
+            {
+                return;
+            }
+
+            delayMs = Math.Max(minDelayMs, (int)Math.Round(delayMs * 0.85));
+            lastRecoveryStepUtc = nowUtc;
         }
     }
 
-    public void Blocked(int statusCode = 403)
+    // Hard 403/429 signal: pause 5 min and halve request rate (double delay) for the rest of the day.
+    public void Blocked(int statusCode = 403, DateTime? nowOverrideUtc = null)
     {
         int newDelay;
+        int newReqPerHour;
         int count403;
         lock (statsLock)
         {
-            RolloverDayUnlocked();
+            DateTime nowUtc = nowOverrideUtc ?? DateTime.UtcNow;
+            RolloverDayUnlocked(nowUtc);
             blocksToday++;
             if (statusCode == 403)
             {
                 blocks403Today++;
             }
 
-            delayMs = Math.Min(MaxDelayMs, delayMs * 2);
-            pausedUntil = DateTime.Now.AddMinutes(3);
-            calmUntil = DateTime.Now.AddMinutes(15);
+            delayMs = Math.Min(MaxDelayMs, Math.Max(minDelayMs * 2, delayMs * 2));
+            pausedUntilUtc = nowUtc.AddMinutes(5);
+            lastBlockUtc = nowUtc;
+            lastBlockDay = DateOnly.FromDateTime(nowUtc.ToLocalTime());
+            lastRecoveryStepUtc = nowUtc;
             newDelay = delayMs;
+            newReqPerHour = Math.Max(1, (int)Math.Round(3_600_000.0 / Math.Max(1000, delayMs)));
             count403 = blocks403Today;
         }
 
-        BotLog.Write($"Blocked ({statusCode}): pausing 3 min, then {newDelay} ms between requests ({count403}x 403 today)");
+        BotLog.Write($"Blocked ({statusCode}): pausing 5 min, rate halved to ~{newReqPerHour}/h ({newDelay} ms gap) for rest of day ({count403}x 403 today)");
     }
 
-    private void PruneRequestsUnlocked()
+    private void PruneRequestsUnlocked(DateTime nowUtc)
     {
-        DateTime cutoff = DateTime.Now.AddMinutes(-10);
+        DateTime cutoff = nowUtc.AddMinutes(-10);
         while (recentRequests.Count > 0 && recentRequests.Peek() < cutoff)
         {
             recentRequests.Dequeue();
         }
     }
 
-    private void RolloverDayUnlocked()
+    private void RolloverDayUnlocked(DateTime nowUtc)
     {
-        DateOnly today = DateOnly.FromDateTime(DateTime.Now);
+        DateOnly today = DateOnly.FromDateTime(nowUtc.ToLocalTime());
         if (today != statsDate)
         {
             statsDate = today;

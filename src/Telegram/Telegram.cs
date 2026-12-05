@@ -549,22 +549,7 @@ public class Telegram
         }
         sb.Append('\n');
 
-        if (ad.PostedAt != DateTime.MinValue)
-        {
-            int minutes = Math.Max(0, (int)(DateTime.Now - ad.PostedAt).TotalMinutes);
-            if (minutes < 60)
-            {
-                sb.Append($"🕒 online {minutes} min");
-            }
-            else
-            {
-                sb.Append($"🕒 online {minutes / 60} h");
-            }
-        }
-        else if (ad.Date != "")
-        {
-            sb.Append($"📅 {Encode(ad.Date)}");
-        }
+        sb.Append($"⏱️ {Encode(FormatAlertAge(ad, dutch))}");
 
         if (ad.Views >= 0)
         {
@@ -686,6 +671,51 @@ public class Telegram
         }
 
         return sb.ToString().TrimEnd();
+    }
+
+    public static string FormatAlertAge(Listing ad, bool dutch = false, DateTime? nowOverride = null)
+    {
+        if (ad.PostedAt != DateTime.MinValue)
+        {
+            DateTime now = nowOverride ?? DateTime.Now;
+            TimeSpan age = now - ad.PostedAt;
+            if (age < TimeSpan.Zero)
+            {
+                age = TimeSpan.Zero;
+            }
+
+            if (age.TotalMinutes < 1)
+            {
+                return dutch ? "<1 min geleden geplaatst" : "posted <1 min ago";
+            }
+
+            if (age.TotalMinutes < 60)
+            {
+                int mins = (int)age.TotalMinutes;
+                return dutch ? $"{mins} min geleden geplaatst" : $"posted {mins} min ago";
+            }
+
+            if (age.TotalHours < 24)
+            {
+                int hours = (int)age.TotalHours;
+                int mins = age.Minutes;
+                if (mins == 0)
+                {
+                    return dutch ? $"{hours}u geleden geplaatst" : $"posted {hours}h ago";
+                }
+                return dutch ? $"{hours}u {mins}m geleden geplaatst" : $"posted {hours}h {mins}m ago";
+            }
+
+            int days = (int)age.TotalDays;
+            return dutch ? $"{days}d geleden geplaatst" : $"posted {days}d ago";
+        }
+
+        if (!string.IsNullOrWhiteSpace(ad.Date))
+        {
+            return dutch ? $"geplaatst: {ad.Date}" : $"posted: {ad.Date}";
+        }
+
+        return dutch ? "zojuist gespot" : "posted: just spotted";
     }
 
     private static string FullListingUrl(Listing ad) =>

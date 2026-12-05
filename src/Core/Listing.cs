@@ -232,6 +232,10 @@ public class Listing
         }
 
         ad.Date = ReadStr(json, "date");
+        if (ad.Date != "" && DateTimeOffset.TryParse(ad.Date, CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTimeOffset parsedListingDate))
+        {
+            ad.PostedAt = parsedListingDate.LocalDateTime;
+        }
         ad.Link = ReadStr(json, "vipUrl");
 
         void ParseAttributeArray(JsonElement arr)
