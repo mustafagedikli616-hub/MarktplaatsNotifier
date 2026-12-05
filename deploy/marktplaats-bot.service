@@ -1,0 +1,16 @@
+[Unit]
+Description=Marktplaats Notifier bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=marktplaats-bot
+# Data (searches.txt, secrets.txt, seen files, ...) stays in the old folder; only the program comes from ~/current.
+WorkingDirectory=/home/marktplaats-bot/MarktplaatsNotifier
+Environment=MARKTPLAATS_DATA_DIR=/home/marktplaats-bot/MarktplaatsNotifier
+ExecStart=/usr/bin/dotnet /home/marktplaats-bot/current/MarktplaatsNotifier.dll
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
