@@ -11,6 +11,7 @@ public class SearchRule
     public int SubCategory { get; set; }
     public string[] SkipWords { get; set; } = Array.Empty<string>();
     public bool Urgent { get; set; }
+    public bool Slow { get; set; }
     public bool Defect { get; set; }
     public bool Vinted { get; set; }
     public bool Tweedehands { get; set; }
@@ -28,6 +29,7 @@ public class SearchRule
     public string Intent { get; set; } = "";
 
     public string Key => SearchList.MakeKey(Query, Category, SubCategory);
+    public string Tier => Urgent ? "urgent" : (Slow ? "slow" : "normal");
     public bool IsCarRule => Category == "91" || MaxMileage > 0 || MinYear > 0 || Fuel != "" || Gearbox != "" || RequireApk || RequireNap;
 }
 
@@ -182,7 +184,7 @@ public class SearchList
             File.AppendAllText(filePath, newLine + "\n");
             UpdateFileTimestamp();
 
-            string extra = rule.Urgent ? " 🚨 urgent" : "";
+            string extra = rule.Urgent ? " 🚨 urgent" : (rule.Slow ? " 🐢 slow" : "");
             return $"✅ Added: {rule.Query} (max €{rule.MaxPrice}){extra}";
         }
     }
@@ -523,6 +525,10 @@ public class SearchList
             rule.SubCategory = 0;
         }
 
+        if (rule.Urgent)
+        {
+            rule.Slow = false;
+        }
         rule.SubCategory = Math.Max(0, rule.SubCategory);
         rule.MinPrice = Math.Max(0, rule.MinPrice);
         rule.MaxKm = Math.Max(0, rule.MaxKm);
@@ -641,6 +647,7 @@ public class SearchList
 
         string[] rawFlags = flagsPart.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
         bool urgent = false;
+        bool slow = false;
         bool defect = false;
         bool vinted = false;
         bool tweedehands = false;
@@ -659,7 +666,9 @@ public class SearchList
         foreach (string rawFlag in rawFlags)
         {
             string f = rawFlag.ToLowerInvariant();
-            if (f == "urgent") { urgent = true; }
+            if (f == "urgent") { urgent = true; slow = false; }
+            else if (f == "slow") { if (!urgent) slow = true; }
+            else if (f == "normal") { urgent = false; slow = false; }
             else if (f == "defect") { defect = true; }
             else if (f == "vinted") { vinted = true; }
             else if (f == "2dehands") { tweedehands = true; }
@@ -721,7 +730,7 @@ public class SearchList
             }
             else
             {
-                error = $"{prefix}\"{rawFlag}\" is not valid. Use urgent, defect, vinted, 2dehands, ebay, bieden, lock, apk, nap, min=N, maxkm=N, maxmileage=N, minyear=N, fuel=..., gearbox=..., intent=..., or leave it out.";
+                error = $"{prefix}\"{rawFlag}\" is not valid. Use urgent, normal, slow, defect, vinted, 2dehands, ebay, bieden, lock, apk, nap, min=N, maxkm=N, maxmileage=N, minyear=N, fuel=..., gearbox=..., intent=..., or leave it out.";
                 return false;
             }
         }
@@ -734,6 +743,7 @@ public class SearchList
             SubCategory = subCategory,
             SkipWords = skipWords,
             Urgent = urgent,
+            Slow = slow && !urgent,
             Defect = defect,
             Vinted = vinted,
             Tweedehands = tweedehands,
@@ -764,6 +774,7 @@ public class SearchList
         string skipPart = string.Join(",", rule.SkipWords);
         List<string> flagList = new List<string>();
         if (rule.Urgent) flagList.Add("urgent");
+        else if (rule.Slow) flagList.Add("slow");
         if (rule.Defect) flagList.Add("defect");
         if (rule.Vinted) flagList.Add("vinted");
         if (rule.Tweedehands) flagList.Add("2dehands");

@@ -6,7 +6,7 @@ public record FirehoseBucket(string FeedKey, string L1Category, int L2SubCategor
     {
         return IsHotSubCategory ||
                hasUrgentRule ||
-               L1Category.Equals("322", StringComparison.OrdinalIgnoreCase) || // Computers en Software (GPUs, CPUs, PCs)
+               L1Category.Equals("322", StringComparison.OrdinalIgnoreCase) || // Computers en Software (GPUs, CPUs, PCs, MacBooks)
                L1Category.Equals("356", StringComparison.OrdinalIgnoreCase);   // Spelcomputers en Games (Consoles)
     }
 
@@ -26,15 +26,123 @@ public record FirehoseBucket(string FeedKey, string L1Category, int L2SubCategor
     }
 }
 
+public class BlindBucketTracker
+{
+    public const int MinNormalAdsPerPoll = 3;
+    public const int BlindThreshold = 3;
+
+    private sealed class BucketBlindState
+    {
+        public int ConsecutiveBlindPolls { get; set; }
+        public bool IsBlind { get; set; }
+        public int LastNormalAds { get; set; }
+        public int LastTotalAds { get; set; }
+    }
+
+    private readonly object syncLock = new object();
+    private readonly Dictionary<string, BucketBlindState> states =
+        new Dictionary<string, BucketBlindState>(StringComparer.OrdinalIgnoreCase);
+
+    // Records a firehose poll's normal (non-DAGTOPPER) vs total ad count.
+    // Marks a bucket "blind" after 3 consecutive polls with < 3 normal ads (on responses with >= 5 total ads).
+    // Automatically un-blinds if a later probe returns >= 3 normal ads.
+    public bool RecordBatch(
+        string feedKey,
+        int normalAdsCount,
+        int totalAdsCount,
+        out bool newlyMarkedBlind,
+        out bool recoveredFromBlind)
+    {
+        newlyMarkedBlind = false;
+        recoveredFromBlind = false;
+
+        if (string.IsNullOrWhiteSpace(feedKey) || totalAdsCount < 5)
+        {
+            return IsBlind(feedKey);
+        }
+
+        lock (syncLock)
+        {
+            if (!states.TryGetValue(feedKey, out BucketBlindState? st))
+            {
+                st = new BucketBlindState();
+                states[feedKey] = st;
+            }
+
+            st.LastNormalAds = normalAdsCount;
+            st.LastTotalAds = totalAdsCount;
+
+            if (normalAdsCount < MinNormalAdsPerPoll)
+            {
+                st.ConsecutiveBlindPolls++;
+                if (!st.IsBlind && st.ConsecutiveBlindPolls >= BlindThreshold)
+                {
+                    st.IsBlind = true;
+                    newlyMarkedBlind = true;
+                }
+            }
+            else
+            {
+                st.ConsecutiveBlindPolls = 0;
+                if (st.IsBlind)
+                {
+                    st.IsBlind = false;
+                    recoveredFromBlind = true;
+                }
+            }
+
+            return st.IsBlind;
+        }
+    }
+
+    public bool IsBlind(string feedKey)
+    {
+        if (string.IsNullOrWhiteSpace(feedKey))
+        {
+            return false;
+        }
+
+        lock (syncLock)
+        {
+            return states.TryGetValue(feedKey, out BucketBlindState? st) && st.IsBlind;
+        }
+    }
+
+    public HashSet<string> GetBlindFeedKeys()
+    {
+        lock (syncLock)
+        {
+            return new HashSet<string>(
+                states.Where(kv => kv.Value.IsBlind).Select(kv => kv.Key),
+                StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    public List<string> GetBlindSummaries()
+    {
+        lock (syncLock)
+        {
+            return states
+                .Where(kv => kv.Value.IsBlind)
+                .OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(kv => $"{kv.Key} ({kv.Value.LastNormalAds}/{kv.Value.LastTotalAds} normal)")
+                .ToList();
+        }
+    }
+}
+
 public class SearchScheduler
 {
     private const double StartSeconds = 180;
     private const double MinSeconds = 60;
     private const double MaxSeconds = 900;
     private const double UrgentMaxSeconds = 120;
-    private const double NightMinSeconds = 600;
-    private const double FirehoseBackupMinSeconds = 1800; // 30 min safety sweep (firehose handles real-time alerts)
+    private const double SlowStartSeconds = 900;       // 15 min
+    private const double SlowMaxSeconds = 3600;        // 60 min
+    private const double NightMinSeconds = 600;        // 10 min
+    private const double FirehoseBackupMinSeconds = 1800; // 30 min safety sweep
     private const double FirehoseBackupMaxSeconds = 3600; // 60 min safety sweep
+    private const double SlowFirehoseBackupSeconds = 7200; // 120 min safety sweep for slow tier
 
     private readonly object syncLock = new object();
     private readonly Dictionary<string, DateTime> nextCheck =
@@ -68,30 +176,53 @@ public class SearchScheduler
         }
     }
 
-    // Staggers firehose-covered searches so startup doesn't burst direct queries for categories already watched by the firehose
-    public void EnsureFirehoseBackupScheduled(IEnumerable<SearchRule> rules, bool fastCategoryMode)
+    // Staggers ONLY rules actually covered by a healthy (non-blind) L2 subcategory firehose bucket so startup
+    // doesn't burst direct keyword queries for searches already watched by a subcategory feed.
+    public void EnsureFirehoseBackupScheduled(
+        IEnumerable<SearchRule> rules,
+        bool fastCategoryMode,
+        int hotSubCategoryThreshold = 3,
+        IReadOnlySet<string>? blindFeedKeys = null)
     {
         if (!fastCategoryMode)
         {
             return;
         }
 
+        List<SearchRule> ruleList = rules.ToList();
+        HashSet<string> coveredFeeds = GetCoveredFeedKeys(ruleList, hotSubCategoryThreshold, blindFeedKeys);
+
         lock (syncLock)
         {
             int idx = 0;
-            foreach (SearchRule rule in rules)
+            foreach (SearchRule rule in ruleList)
             {
                 string key = rule.Key;
-                if (rule.Category == "" || nextCheck.ContainsKey(key))
+                if (!IsCoveredByFirehose(rule, coveredFeeds, fastCategoryMode) || nextCheck.ContainsKey(key))
                 {
                     continue;
                 }
 
-                // Spread initial backup checks across ~10 min to ~55 min so 150 searches don't hammer Marktplaats after restart
+                // Spread initial backup checks across ~10 min to ~55 min so startup doesn't hammer Marktplaats
                 double delaySec = ApplyJitter(600 + (idx % 45) * 60);
                 nextCheck[key] = DateTime.Now.AddSeconds(delaySec);
-                waitSeconds[key] = FirehoseBackupMinSeconds;
+                waitSeconds[key] = rule.Slow ? SlowFirehoseBackupSeconds : FirehoseBackupMinSeconds;
                 idx++;
+            }
+        }
+    }
+
+    // Immediately pulls searches out of 30-60m firehose backup sleep onto the normal schedule
+    // when their subcategory bucket is detected as blind (all DAGTOPPERs).
+    public void WakeUpSearches(IEnumerable<string> searchKeys)
+    {
+        lock (syncLock)
+        {
+            DateTime now = DateTime.Now;
+            foreach (string key in searchKeys)
+            {
+                nextCheck[key] = now;
+                waitSeconds.Remove(key);
             }
         }
     }
@@ -102,21 +233,53 @@ public class SearchScheduler
         bool urgent,
         bool night,
         bool quiet = false,
-        bool coveredByFirehose = false)
+        bool coveredByFirehose = false,
+        bool slow = false)
     {
         lock (syncLock)
         {
             double thisTime;
             if (coveredByFirehose)
             {
-                // Firehose already catches new ads in this category; run direct search only as a 15-30 min backup
-                double prev = waitSeconds.GetValueOrDefault(search, FirehoseBackupMinSeconds);
-                double wait = foundNew || urgent
-                    ? FirehoseBackupMinSeconds
-                    : Math.Min(FirehoseBackupMaxSeconds, Math.Max(FirehoseBackupMinSeconds, prev * 1.25));
+                double wait;
+                if (slow && !urgent)
+                {
+                    wait = SlowFirehoseBackupSeconds;
+                }
+                else
+                {
+                    double prev = waitSeconds.GetValueOrDefault(search, FirehoseBackupMinSeconds);
+                    wait = foundNew || urgent
+                        ? FirehoseBackupMinSeconds
+                        : Math.Min(FirehoseBackupMaxSeconds, Math.Max(FirehoseBackupMinSeconds, prev * 1.25));
+                    if (night)
+                    {
+                        wait = FirehoseBackupMaxSeconds;
+                    }
+                }
+
+                waitSeconds[search] = wait;
+                thisTime = ApplyJitter(wait);
+            }
+            else if (slow && !urgent)
+            {
+                double wait = waitSeconds.GetValueOrDefault(search, SlowStartSeconds);
+                if (quiet && !waitSeconds.ContainsKey(search))
+                {
+                    wait = SlowStartSeconds;
+                }
+                else if (foundNew)
+                {
+                    wait = Math.Max(SlowStartSeconds, wait * 0.7);
+                }
+                else
+                {
+                    wait = Math.Min(SlowMaxSeconds, Math.Max(SlowStartSeconds, wait * 1.4));
+                }
+
                 if (night)
                 {
-                    wait = FirehoseBackupMaxSeconds;
+                    wait = Math.Max(wait, SlowMaxSeconds);
                 }
 
                 waitSeconds[search] = wait;
@@ -187,76 +350,118 @@ public class SearchScheduler
         return Math.Max(1.0, seconds * factor);
     }
 
-    // Plans Marktplaats firehose buckets:
-    // - Any L2 subcategory with >= hotSubCategoryThreshold rules gets its own dedicated L2 firehose ("cat/sub")
-    //   so busy subcategories (GPUs, CPUs, monitors) never scroll off the top-100 L1 page.
-    // - Remaining rules in an L1 category share the L1 bucket ("cat").
-    // - If all rules in an L1 category are covered by hot L2 buckets, the L1 bucket is skipped entirely.
+    // Plans Marktplaats L2-only firehose buckets:
+    // - L1-only feeds (e.g. all of Computers en Software) are intentionally skipped because Marktplaats fills them with 100% DAGTOPPERs.
+    // - Any L2 subcategory with >= hotSubCategoryThreshold searches (e.g. 322/353 GPUs, 322/343 CPUs, 322/322 Laptops)
+    //   gets its own dedicated L2 feed ("cat/sub") queried via l2CategoryIds=<subCategory>&limit=30.
+    // - Rules without a qualifying L2 subcategory continue running as normal keyword searches.
     public static List<FirehoseBucket> PlanFirehoseBuckets(IEnumerable<SearchRule> allRules, int hotSubCategoryThreshold = 3)
     {
-        List<FirehoseBucket> buckets = new List<FirehoseBucket>();
         int threshold = Math.Max(1, hotSubCategoryThreshold);
-
-        foreach (var l1Group in allRules
-            .Where(r => r.Category != "")
-            .GroupBy(r => r.Category, StringComparer.OrdinalIgnoreCase))
-        {
-            string l1 = l1Group.Key;
-            List<SearchRule> rulesInL1 = l1Group.ToList();
-
-            var hotSubs = rulesInL1
-                .Where(r => r.SubCategory > 0)
-                .GroupBy(r => r.SubCategory)
-                .Where(g => g.Count() >= threshold)
-                .OrderByDescending(g => g.Count())
-                .ThenBy(g => g.Key)
-                .ToList();
-
-            HashSet<int> hotSubSet = new HashSet<int>();
-            foreach (var subGroup in hotSubs)
-            {
-                hotSubSet.Add(subGroup.Key);
-                buckets.Add(new FirehoseBucket($"{l1}/{subGroup.Key}", l1, subGroup.Key, IsHotSubCategory: true));
-            }
-
-            bool hasRemaining = rulesInL1.Any(r => r.SubCategory == 0 || !hotSubSet.Contains(r.SubCategory));
-            if (hasRemaining)
-            {
-                buckets.Add(new FirehoseBucket(l1, l1, 0, IsHotSubCategory: false));
-            }
-        }
-
-        return buckets;
+        return allRules
+            .Where(r => r.Category != "" && r.SubCategory > 0)
+            .GroupBy(r => (Cat: r.Category, Sub: r.SubCategory))
+            .Where(g => g.Count() >= threshold)
+            .OrderByDescending(g => g.Count())
+            .ThenBy(g => g.Key.Cat, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(g => g.Key.Sub)
+            .Select(g => new FirehoseBucket($"{g.Key.Cat}/{g.Key.Sub}", g.Key.Cat, g.Key.Sub, IsHotSubCategory: true))
+            .ToList();
     }
 
-    // Smart per-category firehose timing:
-    // - Valuable/busy categories (GPUs, CPUs, PCs, Consoles, or urgent buckets): 30-45s active, backing off up to 3m when quiet
-    // - Quieter categories: 60-90s active, backing off up to 5m when quiet
-    // - Overflow protection: if all ~100 ads in the feed are new, cut wait time in half (down to 25s) to stop missing listings
-    // - Nighttime: much slower (5-8 min)
+    public static HashSet<string> GetCoveredFeedKeys(
+        IEnumerable<SearchRule> allRules,
+        int hotSubCategoryThreshold = 3,
+        IReadOnlySet<string>? blindFeedKeys = null)
+    {
+        HashSet<string> keys = new HashSet<string>(
+            PlanFirehoseBuckets(allRules, hotSubCategoryThreshold).Select(b => b.FeedKey),
+            StringComparer.OrdinalIgnoreCase);
+        if (blindFeedKeys != null && blindFeedKeys.Count > 0)
+        {
+            foreach (string blind in blindFeedKeys)
+            {
+                keys.Remove(blind);
+            }
+        }
+        return keys;
+    }
+
+    public static bool IsCoveredByFirehose(SearchRule rule, HashSet<string> coveredFeedKeys, bool fastCategoryMode)
+    {
+        return fastCategoryMode &&
+               rule.Category != "" &&
+               rule.SubCategory > 0 &&
+               coveredFeedKeys.Contains($"{rule.Category}/{rule.SubCategory}");
+    }
+
+    // Smart per-category firehose timing (limit=30, normal non-DAGTOPPER ads only):
+    // - Urgent buckets (e.g. GPUs, MacBooks): NO quiet backoff -> ~60s daytime (~45s brisk, 30s overflow) and ~2 min (120s) at night.
+    // - Normal buckets: ~60s active, backs off up to 3m (180s) when quiet, 5m (300s) at night.
+    // - Slow-only buckets: 3-5m daytime, 8m (480s) at night.
+    // - Overflow protection: based strictly on normal (non-DAGTOPPER) ads — if all normal ads (>= 5) are newer than watermark,
+    //   check sooner next time.
     public static double ComputeFirehoseWaitSeconds(
         FirehoseBucket bucket,
         bool hasUrgentRule,
         bool isNight,
         bool quietFirstRun,
-        int newCount,
-        int totalCount,
+        int normalNewCount,
+        int normalTotalCount,
         double previousWaitSeconds,
-        out bool overflowed)
+        out bool overflowed,
+        bool allSlow = false)
     {
-        bool hot = bucket.IsValuableOrBusy(hasUrgentRule);
-        double activeFast = hot ? 30 : 60;
-        double activeSteady = hot ? 45 : 90;
-        double quietMax = hot ? 180 : 300;
-        double nightBase = hot ? 300 : 480;
+        overflowed = !quietFirstRun && normalTotalCount >= 5 && normalNewCount >= normalTotalCount;
 
-        overflowed = !quietFirstRun && totalCount >= 95 && newCount >= totalCount;
+        if (hasUrgentRule)
+        {
+            if (isNight)
+            {
+                return overflowed ? 60 : 120; // ~2 min at night instead of 5 min
+            }
+
+            if (overflowed)
+            {
+                return 30;
+            }
+
+            // No quiet backoff for urgent buckets: stay at ~60s even when quiet (~45s when brisk)
+            return normalNewCount >= 5 ? 45 : 60;
+        }
+
+        if (allSlow)
+        {
+            if (isNight)
+            {
+                return overflowed ? 240 : 480;
+            }
+
+            if (overflowed)
+            {
+                return 90;
+            }
+
+            if (quietFirstRun || normalNewCount > 0)
+            {
+                return 180;
+            }
+
+            double prevSlow = previousWaitSeconds > 0 ? previousWaitSeconds : 180;
+            return Math.Min(300, Math.Max(180, prevSlow * 1.35));
+        }
+
+        bool busy = bucket.IsValuableOrBusy(hasUrgentRule: false);
+        double activeSteady = busy ? 60 : 90;
+        double quietMax = busy ? 180 : 300;
+        double nightBase = busy ? 300 : 480;
+
         if (overflowed)
         {
             double prev = previousWaitSeconds > 0 ? previousWaitSeconds : (isNight ? nightBase : activeSteady);
             return isNight
                 ? Math.Max(120, Math.Min(prev, nightBase) * 0.5)
-                : Math.Max(25, Math.Min(prev, activeSteady) * 0.5);
+                : Math.Max(30, Math.Min(prev, activeSteady) * 0.5);
         }
 
         if (isNight)
@@ -269,17 +474,74 @@ public class SearchScheduler
             return activeSteady;
         }
 
-        if (newCount >= 5)
+        if (normalNewCount >= 5)
         {
-            return activeFast;
+            return busy ? 45 : 60;
         }
 
-        if (newCount > 0)
+        if (normalNewCount > 0)
         {
             return activeSteady;
         }
 
         double basePrev = previousWaitSeconds > 0 ? previousWaitSeconds : activeSteady;
         return Math.Min(quietMax, Math.Max(activeSteady, basePrev * 1.4));
+    }
+
+    // Estimates daytime Marktplaats requests/hour for budget warnings when adding searches.
+    public static int EstimateHourlyMarktplaatsRequests(
+        IReadOnlyList<SearchRule> rules,
+        bool fastCategoryMode,
+        int hotSubCategoryThreshold = 3,
+        IReadOnlySet<string>? blindFeedKeys = null)
+    {
+        if (rules.Count == 0)
+        {
+            return 0;
+        }
+
+        double reqPerHour = 0;
+        HashSet<string> coveredFeeds = fastCategoryMode
+            ? GetCoveredFeedKeys(rules, hotSubCategoryThreshold, blindFeedKeys)
+            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (fastCategoryMode)
+        {
+            foreach (FirehoseBucket bucket in PlanFirehoseBuckets(rules, hotSubCategoryThreshold))
+            {
+                if (blindFeedKeys != null && blindFeedKeys.Contains(bucket.FeedKey))
+                {
+                    continue;
+                }
+                List<SearchRule> bucketRules = rules.Where(r => bucket.MatchesRule(r, coveredFeeds)).ToList();
+                bool hasUrgent = bucketRules.Any(r => r.Urgent);
+                bool allSlow = bucketRules.Count > 0 && bucketRules.All(r => r.Slow && !r.Urgent);
+                double avgSec = hasUrgent ? 60.0 : (allSlow ? 240.0 : 100.0);
+                reqPerHour += 3600.0 / avgSec;
+            }
+        }
+
+        foreach (SearchRule rule in rules)
+        {
+            bool covered = IsCoveredByFirehose(rule, coveredFeeds, fastCategoryMode);
+            if (covered)
+            {
+                reqPerHour += rule.Slow && !rule.Urgent ? 0.5 : 1.3; // 30-60m (or 2h slow) safety sweep
+            }
+            else if (rule.Urgent)
+            {
+                reqPerHour += 30.0; // ~2m cadence
+            }
+            else if (rule.Slow)
+            {
+                reqPerHour += 2.0;  // ~30m avg cadence
+            }
+            else
+            {
+                reqPerHour += 8.0;  // ~7.5m avg cadence
+            }
+        }
+
+        return (int)Math.Round(reqPerHour);
     }
 }

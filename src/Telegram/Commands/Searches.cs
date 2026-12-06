@@ -524,14 +524,17 @@ public partial class CommandHandler
     {
         step = "add_urgent";
         string text =
-            $"🚨 Make <b>{Encode(pendingRule.Query)}</b> urgent?\n" +
-            "Urgent searches check faster and always notify with sound (even at night).";
+            $"⚡ Pick priority tier for <b>{Encode(pendingRule.Query)}</b>:\n" +
+            "• <b>Urgent</b>: fast (~60s day / ~2m night) + loud alerts\n" +
+            "• <b>Normal</b>: standard cadence\n" +
+            "• <b>Slow</b>: low-priority (saves request budget)";
         string markup = Telegram.InlineKeyboard(new[]
         {
             new[]
             {
-                Telegram.CallbackButton("🚨 Yes, urgent", "addurg:yes"),
-                Telegram.CallbackButton("🔔 No, normal", "addurg:no")
+                Telegram.CallbackButton("🚨 Urgent", "addurg:urgent"),
+                Telegram.CallbackButton("⚖️ Normal", "addurg:normal"),
+                Telegram.CallbackButton("🐢 Slow", "addurg:slow")
             }
         });
 
@@ -542,6 +545,113 @@ public partial class CommandHandler
         else
         {
             await session.Telegram.SendText(text, markup, parseMode: "HTML");
+        }
+    }
+
+    public string AppendAddBudgetWarning(SearchRule rule, string addResult)
+    {
+        string encodedResult = Encode(addResult);
+        if (!addResult.StartsWith("✅", StringComparison.Ordinal))
+        {
+            return encodedResult;
+        }
+
+        StringBuilder sb = new StringBuilder(encodedResult);
+
+        if (session.Settings.BudgetEuros > 0 && rule.MaxPrice > session.Settings.BudgetEuros)
+        {
+            sb.Append($"\n💸 <i>Over /budget:</i> max €{rule.MaxPrice} exceeds your {Listing.FormatEuro(session.Settings.BudgetEuros)} budget.");
+        }
+
+        List<SearchRule> rules = session.SearchList.GetRulesSnapshot();
+        int estReqPerHour = SearchScheduler.EstimateHourlyMarktplaatsRequests(rules, session.Settings.FastCategoryMode);
+        int cap = session.Settings.MarktplaatsMaxRequestsPerHour;
+        bool uncovered = session.Settings.FastCategoryMode && rule.SubCategory == 0 && !rule.Slow;
+        if (estReqPerHour >= (int)(cap * 0.80) || uncovered)
+        {
+            string tip = rule.SubCategory == 0
+                ? " — no subcategory (uses its own keyword search; pick a subcategory or mark slow)"
+                : " — consider marking quieter searches as slow or pruning via /searchstats";
+            sb.Append($"\n⚠️ <i>Request budget:</i> ~{estReqPerHour}/{cap} Marktplaats req/h{tip}.");
+        }
+
+        return sb.ToString();
+    }
+
+    private async Task SendSearchStatsQuietPage(int page, int silentDays, long? editMessageId = null, bool showUndo = false)
+    {
+        List<SearchRule> rules = session.SearchList.GetRulesSnapshot();
+        List<QuietSearchInfo> quiet = session.Stats.GetQuietSearches(rules, silentDays);
+
+        if (quiet.Count == 0)
+        {
+            string cleanText = $"✅ No searches have been silent for {silentDays}+ days ({rules.Count} active searches).";
+            List<object[]> emptyRows = new List<object[]>();
+            if (showUndo && lastDeletedRule != null)
+            {
+                emptyRows.Add(new[] { Telegram.CallbackButton("↩️ Undo last delete", "undo:search") });
+            }
+            emptyRows.Add(new[] { Telegram.CallbackButton("🏠 Menu", "menu:home") });
+            string emptyMarkup = Telegram.InlineKeyboard(emptyRows);
+            if (editMessageId.HasValue)
+            {
+                await session.Telegram.EditMessage(editMessageId.Value, cleanText, emptyMarkup, parseMode: "HTML");
+            }
+            else
+            {
+                await session.Telegram.SendText(cleanText, emptyMarkup, parseMode: "HTML");
+            }
+            return;
+        }
+
+        int totalPages = (int)Math.Ceiling(quiet.Count / (double)PageSize);
+        page = Math.Clamp(page, 0, totalPages - 1);
+        int start = page * PageSize;
+        int end = Math.Min(start + PageSize, quiet.Count);
+
+        StringBuilder sb = new StringBuilder();
+        sb.AppendLine($"💤 <b>Silent searches ({quiet.Count} with no alert in {silentDays}+ days)</b> — Page {page + 1}/{totalPages}");
+        sb.AppendLine("Tap any button below to delete it:");
+        sb.AppendLine();
+
+        List<object[]> rows = new List<object[]>();
+        for (int i = start; i < end; i++)
+        {
+            QuietSearchInfo q = quiet[i];
+            string ageNote = q.NeverSent
+                ? (q.SilentDays >= 0 ? $"0 sent in {q.SilentDays}d" : $"0 sent, {q.Stat.Checks} checks")
+                : $"last alert {q.SilentDays}d ago";
+            string tierIcon = q.Rule.Urgent ? "🚨 " : (q.Rule.Slow ? "🐢 " : "");
+            sb.AppendLine($"• {tierIcon}<b>{Encode(q.Rule.Query)}</b> (€{q.Rule.MaxPrice}) — {ageNote}");
+            string btnLabel = Telegram.SafeTruncate($"🗑️ {q.Rule.Query} ({ageNote})", 48);
+            rows.Add(new[] { Telegram.CallbackButton(btnLabel, $"ssdel:{q.Rule.Id}:{page}:{silentDays}") });
+        }
+
+        if (totalPages > 1)
+        {
+            List<object> nav = new List<object>();
+            if (page > 0) nav.Add(Telegram.CallbackButton("⬅️ Prev", $"sstat:{page - 1}:{silentDays}"));
+            nav.Add(Telegram.CallbackButton($"Page {page + 1}/{totalPages}", "noop"));
+            if (page < totalPages - 1) nav.Add(Telegram.CallbackButton("Next ➡️", $"sstat:{page + 1}:{silentDays}"));
+            rows.Add(nav.ToArray());
+        }
+
+        List<object> bottomRow = new List<object>();
+        if (showUndo && lastDeletedRule != null)
+        {
+            bottomRow.Add(Telegram.CallbackButton("↩️ Undo delete", "undo:search"));
+        }
+        bottomRow.Add(Telegram.CallbackButton("🏠 Menu", "menu:home"));
+        rows.Add(bottomRow.ToArray());
+
+        string markup = Telegram.InlineKeyboard(rows);
+        if (editMessageId.HasValue)
+        {
+            await session.Telegram.EditMessage(editMessageId.Value, sb.ToString().TrimEnd(), markup, parseMode: "HTML");
+        }
+        else
+        {
+            await session.Telegram.SendText(sb.ToString().TrimEnd(), markup, parseMode: "HTML");
         }
     }
     private async Task SendFilteredList(string keyword)
@@ -569,7 +679,7 @@ public partial class CommandHandler
         List<object[]> rows = new List<object[]>();
         foreach (SearchRule rule in matches)
         {
-            string prefix = rule.Urgent ? "🚨 " : "";
+            string prefix = rule.Urgent ? "🚨 " : (rule.Slow ? "🐢 " : "");
             rows.Add(new[] { Telegram.CallbackButton($"{prefix}{rule.Query} (€{rule.MaxPrice})", $"item:{rule.Id}:0") });
         }
 
@@ -631,7 +741,7 @@ public partial class CommandHandler
         for (int i = start; i < end; i++)
         {
             SearchRule rule = all[i];
-            string prefix = rule.Urgent ? "🚨 " : "";
+            string prefix = rule.Urgent ? "🚨 " : (rule.Slow ? "🐢 " : "");
             string label = Telegram.SafeTruncate($"{prefix}{rule.Query} (€{rule.MaxPrice})", 45);
             rows.Add(new[] { Telegram.CallbackButton(label, $"item:{rule.Id}:{page}") });
         }
@@ -669,7 +779,9 @@ public partial class CommandHandler
     private async Task SendSearchDetail(SearchRule rule, int returnPage, long? editMessageId = null)
     {
         string skipText = rule.SkipWords.Length > 0 ? string.Join(", ", rule.SkipWords) : "none";
-        string urgentText = rule.Urgent ? "🚨 ON (fast + loud at night)" : "OFF";
+        string tierText = rule.Urgent
+            ? "🚨 Urgent (fast + loud at night)"
+            : (rule.Slow ? "🐢 Slow (low-priority)" : "⚖️ Normal");
         string categoryText = FormatCategory(rule.Category, rule.SubCategory);
 
         int effectiveMax = session.AutoPrices.GetEffectiveMaxPrice(rule);
@@ -679,7 +791,7 @@ public partial class CommandHandler
         sb.AppendLine($"💶 Max price: <b>€{rule.MaxPrice}</b>{autoNote}" + (rule.MinPrice > 0 ? $" (min €{rule.MinPrice})" : ""));
         sb.AppendLine($"📂 Category: <b>{Encode(categoryText)}</b>");
         sb.AppendLine($"🚫 Skip words: <code>{Encode(skipText)}</code>");
-        sb.Append($"🚨 Urgent: <b>{urgentText}</b>");
+        sb.Append($"⚡ Tier: <b>{tierText}</b>");
 
         List<string> extraFlags = new List<string>();
         if (rule.Defect) extraFlags.Add("defect");
@@ -713,7 +825,7 @@ public partial class CommandHandler
             },
             new[]
             {
-                Telegram.CallbackButton(rule.Urgent ? "🚨 Urgent: ON" : "🔔 Urgent: OFF", $"turg:{rule.Id}:{returnPage}"),
+                Telegram.CallbackButton(rule.Urgent ? "🚨 Tier: Urgent" : (rule.Slow ? "🐢 Tier: Slow" : "⚖️ Tier: Normal"), $"turg:{rule.Id}:{returnPage}"),
                 Telegram.CallbackButton(L("🚫 Skip words", "🚫 Skipwoorden"), $"edits:{rule.Id}:{returnPage}")
             },
             new[]

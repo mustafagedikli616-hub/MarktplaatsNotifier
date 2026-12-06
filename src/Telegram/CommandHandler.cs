@@ -211,7 +211,16 @@ public partial class CommandHandler
             }
             else if (rest.Contains(';'))
             {
-                await session.Telegram.SendText(session.SearchList.Add(rest));
+                string addRes = session.SearchList.Add(rest);
+                string[] addParts = rest.Split(';');
+                string lookupKey = addParts[0].Trim();
+                if (addParts.Length > 2 && SearchList.TryParseCategory(addParts[2], out string c, out int s, out _))
+                {
+                    lookupKey = SearchList.MakeKey(addParts[0], c, s);
+                }
+                session.SearchList.TryGetRule(lookupKey, out SearchRule? addedRule);
+                string finalMsg = addedRule != null ? AppendAddBudgetWarning(addedRule, addRes) : Encode(addRes);
+                await session.Telegram.SendText(finalMsg, parseMode: "HTML");
             }
             else if (TryParseNaturalSearch(rest, out string q, out int p))
             {
@@ -307,6 +316,16 @@ public partial class CommandHandler
             await session.Telegram.SendText(
                 session.Stats.BuildReport(session.SearchList.GetKeysSnapshot()),
                 HomeButtonMarkup());
+        }
+        else if (text == "/searchstats" || text.StartsWith("/searchstats "))
+        {
+            int days = 14;
+            string arg = text.Length > 12 ? text.Substring(12).Trim() : "";
+            if (arg != "" && int.TryParse(arg, out int parsedDays) && parsedDays >= 1)
+            {
+                days = Math.Clamp(parsedDays, 1, 365);
+            }
+            await SendSearchStatsQuietPage(0, days);
         }
         else if (text == "/backup")
         {
@@ -689,6 +708,35 @@ public partial class CommandHandler
 
             await RunWithCallbackAck(callbackId, () => SendSearchDetail(rule, itemPage, messageId));
         }
+        else if (action == "sstat" && parts.Length >= 3 &&
+                 int.TryParse(parts[1], out int ssPage) && int.TryParse(parts[2], out int ssDays))
+        {
+            await RunWithCallbackAck(callbackId, () => SendSearchStatsQuietPage(ssPage, ssDays, messageId));
+            return;
+        }
+        else if (action == "ssdel" && parts.Length >= 4 &&
+                 int.TryParse(parts[1], out int ssDelId) &&
+                 int.TryParse(parts[2], out int ssDelPage) &&
+                 int.TryParse(parts[3], out int ssDelDays))
+        {
+            SearchRule? rule = session.SearchList.FindById(ssDelId);
+            if (rule == null)
+            {
+                await RunWithCallbackAck(callbackId, () => SendSearchStatsQuietPage(ssDelPage, ssDelDays, messageId), "Already removed");
+                return;
+            }
+
+            lastDeletedRule = rule;
+            session.SearchList.Remove(rule.Key, out string removedKey);
+            if (removedKey != "")
+            {
+                session.RemoveWatermark(removedKey);
+                session.Scheduler.Remove(removedKey);
+                session.Stats.Remove(removedKey);
+            }
+            await RunWithCallbackAck(callbackId, () => SendSearchStatsQuietPage(ssDelPage, ssDelDays, messageId, showUndo: true), $"Deleted {rule.Query}");
+            return;
+        }
         else if (action == "turg" && parts.Length >= 3 &&
                  int.TryParse(parts[1], out int turgId) && int.TryParse(parts[2], out int turgPage))
         {
@@ -699,10 +747,26 @@ public partial class CommandHandler
                 return;
             }
 
-            rule.Urgent = !rule.Urgent;
+            // Cycle 3 tiers cleanly: normal -> urgent -> slow -> normal
+            if (!rule.Urgent && !rule.Slow)
+            {
+                rule.Urgent = true;
+                rule.Slow = false;
+            }
+            else if (rule.Urgent)
+            {
+                rule.Urgent = false;
+                rule.Slow = true;
+            }
+            else
+            {
+                rule.Urgent = false;
+                rule.Slow = false;
+            }
+
             session.SearchList.UpdateRule(rule);
-            await session.Telegram.AnswerCallbackQuery(callbackId, rule.Urgent ? "Marked urgent 🚨" : "Set to normal");
-            await SendSearchDetail(rule, turgPage, messageId);
+            string toast = rule.Urgent ? "Tier: Urgent 🚨" : (rule.Slow ? "Tier: Slow 🐢" : "Tier: Normal ⚖️");
+            await RunWithCallbackAck(callbackId, () => SendSearchDetail(rule, turgPage, messageId), toast);
         }
         else if (action == "del" && parts.Length >= 3 &&
                  int.TryParse(parts[1], out int delId) && int.TryParse(parts[2], out int delPage))
@@ -819,7 +883,8 @@ public partial class CommandHandler
 
                 SearchRule toSave = pendingRule;
                 pendingRule = new SearchRule();
-                await session.Telegram.EditMessage(messageId, session.SearchList.AddRule(toSave), HomeButtonMarkup());
+                string saveMsg = AppendAddBudgetWarning(toSave, session.SearchList.AddRule(toSave));
+                await session.Telegram.EditMessage(messageId, saveMsg, HomeButtonMarkup(), parseMode: "HTML");
             }
             else if (parts[1] == "skip")
             {
@@ -889,12 +954,13 @@ public partial class CommandHandler
                 await session.Telegram.EditMessage(messageId, "⚠️ That prompt expired. Send /add to add a search.", HomeButtonMarkup());
                 return;
             }
-            pendingRule.Urgent = parts[1] == "yes";
+            string tierChoice = parts[1].ToLowerInvariant();
+            pendingRule.Urgent = tierChoice == "yes" || tierChoice == "urgent";
+            pendingRule.Slow = tierChoice == "slow";
             SearchRule toSave = pendingRule;
             pendingRule = new SearchRule();
-            string result = session.SearchList.AddRule(toSave);
-            await session.Telegram.AnswerCallbackQuery(callbackId, "Saved!");
-            await session.Telegram.EditMessage(messageId, result, HomeButtonMarkup());
+            string result = AppendAddBudgetWarning(toSave, session.SearchList.AddRule(toSave));
+            await RunWithCallbackAck(callbackId, () => session.Telegram.EditMessage(messageId, result, HomeButtonMarkup(), parseMode: "HTML"), "Saved!");
         }
         else if (action == "set" && parts.Length >= 2)
         {

@@ -520,6 +520,8 @@ public class ParserHealthMonitor
     private readonly object syncLock = new object();
     private readonly Dictionary<string, SourceHealth> sources =
         new Dictionary<string, SourceHealth>(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (DateTime LastAlertUtc, string Summary)> subcategoryMismatches =
+        new Dictionary<string, (DateTime, string)>(StringComparer.OrdinalIgnoreCase);
     private readonly string diagnosticsDir;
 
     public Func<string, Task>? OnBreakageAlarm { get; set; }
@@ -591,11 +593,104 @@ public class ParserHealthMonitor
     {
         lock (syncLock)
         {
-            return sources
+            List<string> list = sources
                 .Where(kv => kv.Value.ConsecutiveEmptyOnRealPage >= AlertThreshold)
                 .Select(kv => $"{kv.Key} (0 items / {Math.Max(1, kv.Value.LastBytes / 1024)} KB)")
                 .ToList();
+            foreach (var kv in subcategoryMismatches)
+            {
+                if (!string.IsNullOrEmpty(kv.Value.Summary))
+                {
+                    list.Add(kv.Value.Summary);
+                }
+            }
+            return list;
         }
+    }
+
+    // Self-check for Marktplaats subcategory feeds: if strictly more than half of the categorized ads
+    // come from a different category, send a rate-limited (1/12h) Telegram API-drift warning.
+    public string? CheckSubcategoryMatch(string feedKey, int expectedSubCategory, IReadOnlyList<Listing> ads)
+    {
+        if (string.IsNullOrWhiteSpace(feedKey) || expectedSubCategory <= 0 || ads.Count == 0)
+        {
+            return null;
+        }
+
+        int categorized = 0;
+        int wrong = 0;
+        Dictionary<int, int> wrongCounts = new Dictionary<int, int>();
+
+        foreach (Listing ad in ads)
+        {
+            if (ad.CategoryId <= 0)
+            {
+                continue;
+            }
+
+            categorized++;
+            if (ad.CategoryId != expectedSubCategory)
+            {
+                wrong++;
+                wrongCounts[ad.CategoryId] = wrongCounts.GetValueOrDefault(ad.CategoryId, 0) + 1;
+            }
+        }
+
+        if (categorized < 5)
+        {
+            return null;
+        }
+
+        if (wrong * 2 <= categorized)
+        {
+            lock (syncLock)
+            {
+                if (subcategoryMismatches.TryGetValue(feedKey, out var existing) && existing.Summary != "")
+                {
+                    subcategoryMismatches[feedKey] = (existing.LastAlertUtc, "");
+                }
+            }
+            return null;
+        }
+
+        string topWrong = string.Join(", ", wrongCounts
+            .OrderByDescending(kv => kv.Value)
+            .Take(4)
+            .Select(kv => $"{kv.Key} ({kv.Value}x)"));
+
+        string? alarm = null;
+        lock (syncLock)
+        {
+            subcategoryMismatches.TryGetValue(feedKey, out var existing);
+            string summary = $"{feedKey} (API drift: {wrong}/{categorized} wrong cat)";
+            if (DateTime.UtcNow - existing.LastAlertUtc >= TimeSpan.FromHours(12))
+            {
+                subcategoryMismatches[feedKey] = (DateTime.UtcNow, summary);
+                alarm =
+                    $"⚠️ <b>Subcategory API drift ({WebUtility.HtmlEncode(feedKey)}):</b> " +
+                    $"{wrong}/{categorized} ads came from other categories (expected {expectedSubCategory}, saw {WebUtility.HtmlEncode(topWrong)}) — " +
+                    "Marktplaats may have changed its API parameters again.";
+            }
+            else
+            {
+                subcategoryMismatches[feedKey] = (existing.LastAlertUtc, summary);
+            }
+        }
+
+        if (alarm != null)
+        {
+            BotLog.Write($"Subcategory mismatch alarm ({feedKey}): {wrong}/{categorized} ads != {expectedSubCategory} (saw {topWrong}).");
+            if (OnBreakageAlarm != null)
+            {
+                _ = Task.Run(async () =>
+                {
+                    try { await OnBreakageAlarm(alarm); }
+                    catch (Exception ex) { BotLog.Write($"Subcategory mismatch notification failed ({feedKey}): {ex.Message}"); }
+                });
+            }
+        }
+
+        return alarm;
     }
 
     private void SaveDiagnosticSummary(string sourceName, int totalBytes, string? rawSample)

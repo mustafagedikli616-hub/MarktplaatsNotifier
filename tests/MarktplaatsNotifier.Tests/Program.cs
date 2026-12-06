@@ -1011,7 +1011,7 @@ try
 
     Console.WriteLine("\n=== 16. Option C: L2 Firehose, Cached Tokens, Telegram Edit/Long-Poll, Adaptive Parser & AutoThrottle ===");
 
-    // 16.1 Marktplaats L2 hot-subcategory firehose bucketing
+    // 16.1 Marktplaats L2-only hot-subcategory firehose bucketing (no L1-only DAGTOPPER feeds)
     List<SearchRule> fhRules = new List<SearchRule>
     {
         new SearchRule { Query = "rtx 3070", Category = "322", SubCategory = 353 },
@@ -1024,15 +1024,16 @@ try
         new SearchRule { Query = "gameboy advance", Category = "356", SubCategory = 1655 }
     };
     List<FirehoseBucket> fhBuckets = SearchScheduler.PlanFirehoseBuckets(fhRules, hotSubCategoryThreshold: 3);
-    HashSet<string> hotKeys = new HashSet<string>(fhBuckets.Where(b => b.IsHotSubCategory).Select(b => b.FeedKey), StringComparer.OrdinalIgnoreCase);
-    bool exactOneBucketEach = fhRules.All(r => fhBuckets.Count(b => b.MatchesRule(r, hotKeys)) == 1);
-    Check("SearchScheduler.PlanFirehoseBuckets promotes 3+ L2 subcategories, keeps L1 for remainder, skips redundant L1",
-        fhBuckets.Count == 3 &&
-        fhBuckets.Any(b => b.FeedKey == "322/353" && b.IsHotSubCategory && b.L2SubCategory == 353) &&
-        fhBuckets.Any(b => b.FeedKey == "322" && !b.IsHotSubCategory && b.L2SubCategory == 0) &&
-        fhBuckets.Any(b => b.FeedKey == "356/1655" && b.IsHotSubCategory) &&
-        !fhBuckets.Any(b => b.FeedKey == "356") &&
-        exactOneBucketEach);
+    HashSet<string> coveredFeeds = SearchScheduler.GetCoveredFeedKeys(fhRules, hotSubCategoryThreshold: 3);
+    Check("SearchScheduler.PlanFirehoseBuckets emits only L2 subcategory buckets (no L1-only DAGTOPPER feeds)",
+        fhBuckets.Count == 2 &&
+        fhBuckets.All(b => b.L2SubCategory > 0 && b.IsHotSubCategory) &&
+        fhBuckets.Any(b => b.FeedKey == "322/353") &&
+        fhBuckets.Any(b => b.FeedKey == "356/1655") &&
+        !fhBuckets.Any(b => b.L2SubCategory == 0) &&
+        SearchScheduler.IsCoveredByFirehose(fhRules[0], coveredFeeds, fastCategoryMode: true) &&
+        !SearchScheduler.IsCoveredByFirehose(fhRules[3], coveredFeeds, fastCategoryMode: true) &&
+        !SearchScheduler.IsCoveredByFirehose(fhRules[4], coveredFeeds, fastCategoryMode: true));
 
     // 16.2 Cached tokenization + automatic invalidation on Listing change
     Listing tokAd = new Listing { Title = "Lenovo ThinkCentre M720q", Description = "Met voeding" };
@@ -1351,21 +1352,21 @@ try
     Check("RequestLimiter.AcquireSingleLaneAsync guarantees strictly 1 Marktplaats request in flight at a time",
         maxConcurrent == 1 && laneLim.MinDelayMs == 3000);
 
-    // 17.3 Smart category timing + 100-ad overflow speedup + night slowdown
+    // 17.3 Smart category timing (limit=30 normal ads only, no quiet backoff for urgent, ~2m night for urgent)
     FirehoseBucket gpuBucket = new FirehoseBucket("322/353", "322", 353, IsHotSubCategory: true);
-    FirehoseBucket quietBucket = new FirehoseBucket("504", "504", 0, IsHotSubCategory: false);
-    double gpuActive = SearchScheduler.ComputeFirehoseWaitSeconds(gpuBucket, false, false, false, newCount: 10, totalCount: 100, 45, out bool ov1);
-    double gpuQuiet = SearchScheduler.ComputeFirehoseWaitSeconds(gpuBucket, false, false, false, newCount: 0, totalCount: 100, 150, out bool ov2);
-    double gpuOverflow = SearchScheduler.ComputeFirehoseWaitSeconds(gpuBucket, false, false, false, newCount: 100, totalCount: 100, 45, out bool ov3);
-    double gpuNight = SearchScheduler.ComputeFirehoseWaitSeconds(gpuBucket, false, true, false, newCount: 2, totalCount: 100, 45, out bool ov4);
-    double quietIdle = SearchScheduler.ComputeFirehoseWaitSeconds(quietBucket, false, false, false, newCount: 0, totalCount: 100, 260, out bool ov5);
-    double quietNight = SearchScheduler.ComputeFirehoseWaitSeconds(quietBucket, false, true, false, newCount: 0, totalCount: 100, 90, out bool ov6);
-    Check("SearchScheduler.ComputeFirehoseWaitSeconds handles busy/quiet tiers, 100-ad overflow speedup, and slow nights",
-        gpuActive == 30 && !ov1 &&
-        gpuQuiet == 180 && !ov2 &&
-        ov3 && gpuOverflow == 25 &&
-        gpuNight == 300 && !ov4 &&
-        quietIdle == 300 && !ov5 &&
+    FirehoseBucket quietBucket = new FirehoseBucket("504/123", "504", 123, IsHotSubCategory: false);
+    double gpuUrgentQuiet = SearchScheduler.ComputeFirehoseWaitSeconds(gpuBucket, hasUrgentRule: true, isNight: false, quietFirstRun: false, normalNewCount: 0, normalTotalCount: 22, previousWaitSeconds: 60, out bool ov1);
+    double gpuUrgentNight = SearchScheduler.ComputeFirehoseWaitSeconds(gpuBucket, hasUrgentRule: true, isNight: true, quietFirstRun: false, normalNewCount: 0, normalTotalCount: 22, previousWaitSeconds: 60, out bool ov2);
+    double gpuUrgentOverflow = SearchScheduler.ComputeFirehoseWaitSeconds(gpuBucket, hasUrgentRule: true, isNight: false, quietFirstRun: false, normalNewCount: 22, normalTotalCount: 22, previousWaitSeconds: 60, out bool ov3);
+    double gpuNormalQuiet = SearchScheduler.ComputeFirehoseWaitSeconds(gpuBucket, hasUrgentRule: false, isNight: false, quietFirstRun: false, normalNewCount: 0, normalTotalCount: 22, previousWaitSeconds: 150, out bool ov4);
+    double slowDay = SearchScheduler.ComputeFirehoseWaitSeconds(gpuBucket, hasUrgentRule: false, isNight: false, quietFirstRun: false, normalNewCount: 1, normalTotalCount: 22, previousWaitSeconds: 180, out bool ov5, allSlow: true);
+    double quietNight = SearchScheduler.ComputeFirehoseWaitSeconds(quietBucket, hasUrgentRule: false, isNight: true, quietFirstRun: false, normalNewCount: 0, normalTotalCount: 20, previousWaitSeconds: 90, out bool ov6);
+    Check("SearchScheduler.ComputeFirehoseWaitSeconds keeps urgent buckets at 60s day / 120s night with normal-ad overflow",
+        gpuUrgentQuiet == 60 && !ov1 &&
+        gpuUrgentNight == 120 && !ov2 &&
+        ov3 && gpuUrgentOverflow == 30 &&
+        gpuNormalQuiet == 180 && !ov4 &&
+        slowDay == 180 && !ov5 &&
         quietNight == 480 && !ov6);
 
     // 17.4 Alert age formatting + BotSettings defaults (AiDailyLimit=300, MarktplaatsMaxRequestsPerHour=600)
@@ -1387,6 +1388,138 @@ try
         freshBody.Contains("⏱️") &&
         defaultSettings.AiDailyLimit == 300 &&
         defaultSettings.MarktplaatsMaxRequestsPerHour == 600);
+
+    Console.WriteLine("\n=== 18. l2CategoryIds, Subcategory Drift Check, 3 Tiers, /searchstats 14d, Budget Warnings & 2h Alert Age ===");
+
+    // 18.1 MarktplaatsUrlParser supports l2CategoryIds (plural)
+    bool parsedPluralL2 = MarktplaatsUrlParser.TryParse(
+        "https://www.marktplaats.nl/lrp/api/search?query=rtx+3070&l1CategoryId=322&l2CategoryIds=353,343&PriceCentsTo=18000",
+        out ParsedMarktplaatsUrl? pluralUrl, out _);
+    Check("MarktplaatsUrlParser reads l2CategoryIds (plural) cleanly",
+        parsedPluralL2 && pluralUrl != null && pluralUrl.Category == "322" && pluralUrl.SubCategory == 353 && pluralUrl.MaxPrice == 180);
+
+    // 18.2 Subcategory drift self-check (>50% wrong category triggers rate-limited alarm and clears on recovery)
+    ParserHealthMonitor driftMon = new ParserHealthMonitor(adaptiveDir);
+    List<Listing> cleanBatch = Enumerable.Range(1, 10).Select(i => new Listing { Id = $"m{i}", CategoryId = i <= 8 ? 353 : 343 }).ToList();
+    List<Listing> driftedBatch = Enumerable.Range(1, 10).Select(i => new Listing { Id = $"m{i}", CategoryId = i <= 3 ? 353 : 343 }).ToList();
+    string? driftClean = driftMon.CheckSubcategoryMatch("322/353", 353, cleanBatch);
+    string? driftAlarm = driftMon.CheckSubcategoryMatch("322/353", 353, driftedBatch);
+    string? driftDup = driftMon.CheckSubcategoryMatch("322/353", 353, driftedBatch);
+    bool driftDegraded = driftMon.GetDegradedSources().Any(s => s.Contains("322/353") && s.Contains("API drift"));
+    driftMon.CheckSubcategoryMatch("322/353", 353, cleanBatch);
+    bool driftRecovered = !driftMon.GetDegradedSources().Any(s => s.Contains("322/353"));
+    Check("ParserHealthMonitor.CheckSubcategoryMatch alarms when >50% ads have wrong category and resets on clean batch",
+        driftClean == null &&
+        driftAlarm != null && driftAlarm.Contains("7/10") &&
+        driftDup == null &&
+        driftDegraded && driftRecovered);
+
+    // 18.3 Three tiers (urgent, normal, slow) across SearchList, SearchScheduler, and EbaySource
+    string tierDir = Path.Combine(simDir, "tier_test");
+    Directory.CreateDirectory(tierDir);
+    SearchList tierList = new SearchList(tierDir);
+    string addSlowMsg = tierList.Add("vintage synth;120;31;defect;slow");
+    SearchList tierReloaded = new SearchList(tierDir);
+    tierReloaded.Load();
+    tierReloaded.TryGetRule("vintage synth|31", out SearchRule? loadedSlow);
+    SearchScheduler tierSched = new SearchScheduler();
+    tierSched.Done("slow_item", foundNew: false, urgent: false, night: false, quiet: true, coveredByFirehose: false, slow: true);
+    tierSched.Done("slow_fh", foundNew: false, urgent: false, night: false, quiet: false, coveredByFirehose: true, slow: true);
+    int slowDirectSec = tierSched.SecondsUntil("slow_item");
+    int slowFhSec = tierSched.SecondsUntil("slow_fh");
+    EbaySource tierEbay = new EbaySource("id", "sec");
+    TimeSpan ebaySlowWait = tierEbay.GetAdaptiveSlotInterval(new SearchRule { Query = "ebaycat:170083", Slow = true }, TimeSpan.FromMinutes(1));
+    List<SearchRule> ebayTierRules = new List<SearchRule>
+    {
+        new SearchRule { Query = "slow item", Slow = true },
+        new SearchRule { Query = "normal item" },
+        new SearchRule { Query = "urgent item", Urgent = true }
+    };
+    string firstPick = tierEbay.PickNextQueryForTest(ebayTierRules, TimeSpan.FromMinutes(1));
+    string secondPick = tierEbay.PickNextQueryForTest(ebayTierRules, TimeSpan.FromMinutes(1));
+    string thirdPick = tierEbay.PickNextQueryForTest(ebayTierRules, TimeSpan.FromMinutes(1));
+    Check("Three tiers (urgent/normal/slow) round-trip on disk and schedule properly in Marktplaats & eBay",
+        addSlowMsg.Contains("slow") &&
+        loadedSlow != null && loadedSlow.Slow && !loadedSlow.Urgent && loadedSlow.Tier == "slow" &&
+        slowDirectSec >= 700 && slowDirectSec <= 1150 &&
+        slowFhSec >= 5700 && slowFhSec <= 8700 &&
+        ebaySlowWait.TotalSeconds == 180 &&
+        firstPick == "urgent item" && secondPick == "normal item" && thirdPick == "slow item");
+
+    // 18.4 /searchstats 14-day silent detection + 2-hour recent alert age window
+    SearchStats sStats = new SearchStats(tierDir);
+    DateTime nowRef = new DateTime(2026, 12, 6, 20, 0, 0);
+    DateTime nowUtcRef = new DateTime(2026, 12, 6, 19, 0, 0, DateTimeKind.Utc);
+    List<SearchRule> statRules = new List<SearchRule>
+    {
+        new SearchRule { Id = 1, Query = "active gpu", MaxPrice = 200, Category = "322", SubCategory = 353 },
+        new SearchRule { Id = 2, Query = "stale monitor", MaxPrice = 80, Category = "322", SubCategory = 326 },
+        new SearchRule { Id = 3, Query = "never alerted", MaxPrice = 50, Category = "322" }
+    };
+    sStats.RecordSent("active gpu|322/353", 180, nowRef.AddDays(-2));
+    sStats.RecordSent("stale monitor|322/326", 65, nowRef.AddDays(-20));
+    for (int i = 0; i < 12; i++) sStats.RecordCheck("never alerted|322");
+    List<QuietSearchInfo> quietList = sStats.GetQuietSearches(statRules, silentDays: 14, nowOverride: nowRef);
+
+    // Record old (6h ago) slow alerts vs fresh (30m ago) fast alerts -> 2h window only sees the fresh ones!
+    sStats.RecordAlertSpeed("Marktplaats", 25.0, nowUtcRef.AddHours(-6));
+    sStats.RecordAlertSpeed("Marktplaats", 30.0, nowUtcRef.AddHours(-5));
+    sStats.RecordAlertSpeed("Marktplaats", 1.5, nowUtcRef.AddMinutes(-45));
+    sStats.RecordAlertSpeed("Marktplaats", 2.0, nowUtcRef.AddMinutes(-15));
+    var recent2h = sStats.GetRecentSourceSpeedMedians(TimeSpan.FromHours(2), nowUtcRef);
+    var allTime = sStats.GetSourceSpeedMedians();
+    Check("SearchStats detects 14d+ silent searches for /searchstats and computes 2h alert age window separately",
+        quietList.Count == 2 &&
+        quietList[0].Rule.Query == "never alerted" && quietList[0].NeverSent &&
+        quietList[1].Rule.Query == "stale monitor" && quietList[1].SilentDays == 20 &&
+        !quietList.Any(q => q.Rule.Query == "active gpu") &&
+        recent2h.ContainsKey("Marktplaats") && recent2h["Marktplaats"].Samples == 2 && recent2h["Marktplaats"].MedianMin <= 2.0 &&
+        allTime["Marktplaats"].Samples == 4);
+
+    // 18.5 Budget warning when adding searches (euro /budget + request-rate budget)
+    owner.Settings.BudgetEuros = 100;
+    owner.Settings.FastCategoryMode = true;
+    SearchRule priceyNoSub = new SearchRule { Query = "macbook pro m3", MaxPrice = 450, Category = "322", SubCategory = 0 };
+    string budgetWarnText = owner.Commands!.AppendAddBudgetWarning(priceyNoSub, "✅ Added: macbook pro m3 (max €450)");
+    owner.Settings.BudgetEuros = 0;
+    int estHourly = SearchScheduler.EstimateHourlyMarktplaatsRequests(fhRules, fastCategoryMode: true);
+    Check("CommandHandler.AppendAddBudgetWarning warns on over-/budget max price and missing-subcategory request cost",
+        budgetWarnText.Contains("Over /budget") &&
+        budgetWarnText.Contains("Request budget") &&
+        budgetWarnText.Contains("no subcategory") &&
+        estHourly > 0);
+
+    // 18.6 Blind-bucket auto-detection (e.g. Monitors 322/336 returning 30/30 DAGTOPPERs) + immediate wake-up + recovery
+    BlindBucketTracker blindMon = new BlindBucketTracker();
+    bool b1 = blindMon.RecordBatch("322/336", normalAdsCount: 0, totalAdsCount: 30, out bool new1, out _);
+    bool b2 = blindMon.RecordBatch("322/336", normalAdsCount: 1, totalAdsCount: 30, out bool new2, out _);
+    bool b3 = blindMon.RecordBatch("322/336", normalAdsCount: 0, totalAdsCount: 30, out bool new3, out _); // 3rd consecutive -> BLIND
+    bool b4 = blindMon.RecordBatch("322/336", normalAdsCount: 0, totalAdsCount: 30, out bool new4, out _); // already blind -> no duplicate new flag
+    List<SearchRule> monitorAndGpuRules = new List<SearchRule>
+    {
+        new SearchRule { Query = "oled monitor", Category = "322", SubCategory = 336, Urgent = true },
+        new SearchRule { Query = "lg ultragear", Category = "322", SubCategory = 336 },
+        new SearchRule { Query = "samsung odyssey", Category = "322", SubCategory = 336 },
+        new SearchRule { Query = "rtx 4070", Category = "322", SubCategory = 353 },
+        new SearchRule { Query = "rtx 4080", Category = "322", SubCategory = 353 },
+        new SearchRule { Query = "rx 7800 xt", Category = "322", SubCategory = 353 }
+    };
+    HashSet<string> coveredAfterBlind = SearchScheduler.GetCoveredFeedKeys(monitorAndGpuRules, 3, blindMon.GetBlindFeedKeys());
+    SearchScheduler wakeSched = new SearchScheduler();
+    wakeSched.Done("oled monitor|322/336", foundNew: false, urgent: true, night: false, quiet: false, coveredByFirehose: true);
+    int sleepingSec = wakeSched.SecondsUntil("oled monitor|322/336");
+    wakeSched.WakeUpSearches(new[] { "oled monitor|322/336" });
+    int wokenSec = wakeSched.SecondsUntil("oled monitor|322/336");
+    string blindSummary = string.Join(", ", blindMon.GetBlindSummaries());
+    bool afterRecover = blindMon.RecordBatch("322/336", normalAdsCount: 12, totalAdsCount: 30, out _, out bool recBlind);
+    Check("BlindBucketTracker marks 3x <3-normal-ad buckets blind, wakes up searches onto normal schedule, and recovers",
+        !b1 && !new1 && !b2 && !new2 &&
+        b3 && new3 && b4 && !new4 &&
+        !SearchScheduler.IsCoveredByFirehose(monitorAndGpuRules[0], coveredAfterBlind, true) &&
+        SearchScheduler.IsCoveredByFirehose(monitorAndGpuRules[3], coveredAfterBlind, true) &&
+        sleepingSec > 1000 && wokenSec == 0 &&
+        blindSummary.Contains("322/336 (0/30 normal)") &&
+        !afterRecover && recBlind);
 
     Console.WriteLine($"\n=== RESULT: {passed} passed, {failed} failed ===");
     Environment.Exit(failed == 0 ? 0 : 1);

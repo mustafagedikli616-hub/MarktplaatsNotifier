@@ -1119,11 +1119,13 @@ public class EbaySource : IListingSource
                 {
                     bool anyUnlim = qGroup.Any(r => r.MaxPrice <= 0);
                     int maxP = anyUnlim ? 0 : (int)Math.Ceiling(qGroup.Max(r => r.MaxPrice) * 1.5);
+                    bool slotUrgent = qGroup.Any(r => r.Urgent);
                     slots.Add(new SearchRule
                     {
                         Query = qGroup.First().Query,
                         MaxPrice = maxP,
-                        Urgent = qGroup.Any(r => r.Urgent)
+                        Urgent = slotUrgent,
+                        Slow = !slotUrgent && qGroup.All(r => r.Slow)
                     });
                 }
                 continue;
@@ -1133,11 +1135,13 @@ public class EbaySource : IListingSource
             // auto-pricing. Each alert is still checked against its own search's max price afterwards.
             bool anyUnlimited = group.Any(r => r.MaxPrice <= 0);
             int maxPrice = anyUnlimited ? 0 : (int)Math.Ceiling(group.Max(r => r.MaxPrice) * 1.5);
+            bool catUrgent = group.Any(r => r.Urgent);
             slots.Add(new SearchRule
             {
                 Query = CategorySlotPrefix + group.Key,
                 MaxPrice = maxPrice,
-                Urgent = group.Any(r => r.Urgent)
+                Urgent = catUrgent,
+                Slow = !catUrgent && group.All(r => r.Slow)
             });
         }
 
@@ -1199,8 +1203,10 @@ public class EbaySource : IListingSource
 
         double baseSec = rule.Urgent
             ? Math.Max(30.0, baseInterval.TotalSeconds / 2.0)
-            : Math.Max(45.0, baseInterval.TotalSeconds);
-        double maxSec = rule.Urgent ? 120.0 : 240.0;
+            : (rule.Slow
+                ? Math.Max(180.0, baseInterval.TotalSeconds * 3.0)
+                : Math.Max(45.0, baseInterval.TotalSeconds));
+        double maxSec = rule.Urgent ? 120.0 : (rule.Slow ? 600.0 : 240.0);
         double mult = streak <= 1 ? 1.0 : Math.Min(4.0, 1.0 + (streak - 1) * 0.65);
         return TimeSpan.FromSeconds(Math.Min(maxSec, baseSec * mult));
     }
@@ -1210,38 +1216,54 @@ public class EbaySource : IListingSource
         DateTime now = DateTime.Now;
         SearchRule? bestUrgent = null;
         SearchRule? bestNormal = null;
+        SearchRule? bestSlow = null;
         DateTime oldestUrgent = DateTime.MaxValue;
         DateTime oldestNormal = DateTime.MaxValue;
+        DateTime oldestSlow = DateTime.MaxValue;
 
         foreach (SearchRule rule in rules)
         {
             DateTime last = lastCheckPerQuery.GetValueOrDefault(rule.Query, DateTime.MinValue);
             TimeSpan slotWait = GetAdaptiveSlotInterval(rule, perQueryInterval);
+            if (now - last < slotWait)
+            {
+                continue;
+            }
+
             if (rule.Urgent)
             {
-                if (now - last >= slotWait && last < oldestUrgent)
+                if (last < oldestUrgent)
                 {
                     oldestUrgent = last;
                     bestUrgent = rule;
                 }
             }
-            else if (now - last >= slotWait && last < oldestNormal)
+            else if (rule.Slow)
+            {
+                if (last < oldestSlow)
+                {
+                    oldestSlow = last;
+                    bestSlow = rule;
+                }
+            }
+            else if (last < oldestNormal)
             {
                 oldestNormal = last;
                 bestNormal = rule;
             }
         }
 
-        if (bestUrgent != null && (bestNormal == null || urgentStreak < UrgentCallsPerNormalCall))
+        SearchRule? bestNonUrgent = bestNormal ?? bestSlow;
+        if (bestUrgent != null && (bestNonUrgent == null || urgentStreak < UrgentCallsPerNormalCall))
         {
             urgentStreak++;
             return bestUrgent;
         }
 
-        if (bestNormal != null)
+        if (bestNonUrgent != null)
         {
             urgentStreak = 0;
-            return bestNormal;
+            return bestNonUrgent;
         }
 
         return null;

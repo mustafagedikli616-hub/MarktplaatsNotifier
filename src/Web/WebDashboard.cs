@@ -271,6 +271,7 @@ public class WebDashboard : IDisposable
                     SubCategory = parsedSub > 0 ? parsedSub : Math.Max(0, subCategory),
                     SkipWords = skipWords,
                     Urgent = urgent,
+                    Slow = GetBool(root, "slow", false),
                     Defect = defect,
                     Vinted = vinted,
                     Tweedehands = tweedehands,
@@ -294,15 +295,31 @@ public class WebDashboard : IDisposable
                 {
                     res.StatusCode = 400;
                 }
+                List<string> budgetWarnings = new List<string>();
+                if (ok)
+                {
+                    if (owner.Settings.BudgetEuros > 0 && rule.MaxPrice > owner.Settings.BudgetEuros)
+                    {
+                        budgetWarnings.Add($"Max €{rule.MaxPrice} exceeds your {Listing.FormatEuro(owner.Settings.BudgetEuros)} /budget.");
+                    }
+                    int estReqHr = SearchScheduler.EstimateHourlyMarktplaatsRequests(owner.SearchList.GetRulesSnapshot(), owner.Settings.FastCategoryMode);
+                    int cap = owner.Settings.MarktplaatsMaxRequestsPerHour;
+                    if (estReqHr >= (int)(cap * 0.80) || (owner.Settings.FastCategoryMode && rule.SubCategory == 0 && !rule.Slow))
+                    {
+                        budgetWarnings.Add($"Request budget: ~{estReqHr}/{cap} Marktplaats req/h.");
+                    }
+                }
                 await WriteJsonAsync(res, new
                 {
                     ok,
-                    message = msg,
+                    message = budgetWarnings.Count > 0 ? msg + " " + string.Join(" ", budgetWarnings) : msg,
+                    warnings = budgetWarnings,
                     id = rule.Id,
                     query = rule.Query,
                     maxPrice = rule.MaxPrice,
                     category = rule.Category,
-                    subCategory = rule.SubCategory
+                    subCategory = rule.SubCategory,
+                    tier = rule.Tier
                 });
                 return;
             }
@@ -351,6 +368,7 @@ public class WebDashboard : IDisposable
                             Category = parsedCat,
                             SubCategory = resolvedSub,
                             Urgent = GetBool(root, "urgent", existing.Urgent),
+                            Slow = GetBool(root, "slow", existing.Slow),
                             Defect = GetBool(root, "defect", existing.Defect),
                             Vinted = GetBool(root, "vinted", existing.Vinted),
                             Tweedehands = GetBool(root, "tweedehands", existing.Tweedehands),
@@ -772,6 +790,8 @@ public class WebDashboard : IDisposable
                 r.SubCategory,
                 r.SkipWords,
                 r.Urgent,
+                r.Slow,
+                r.Tier,
                 r.Defect,
                 r.Vinted,
                 r.Tweedehands,

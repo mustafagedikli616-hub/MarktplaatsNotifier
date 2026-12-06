@@ -164,10 +164,13 @@ public static class MarktplaatsUrlParser
             result.Category = l1;
         }
 
-        if (TryGetAny(values, out string l2, "l2CategoryId", "subCategoryId") &&
-            int.TryParse(l2, out int sub) && sub > 0 && result.Category != "")
+        if (TryGetAny(values, out string l2, "l2CategoryIds", "l2CategoryId", "subCategoryId"))
         {
-            result.SubCategory = sub;
+            string firstL2 = l2.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
+            if (int.TryParse(firstL2, out int sub) && sub > 0 && result.Category != "")
+            {
+                result.SubCategory = sub;
+            }
         }
 
         if (TryGetAny(values, out string centsStr, "PriceCentsTo", "priceCentsTo") &&

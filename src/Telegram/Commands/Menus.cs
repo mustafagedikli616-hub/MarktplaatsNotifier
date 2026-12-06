@@ -17,6 +17,7 @@ public partial class CommandHandler
         new { command = "watchlist", description = "View watched listings" },
         new { command = "profit", description = "Flips and profit tracker" },
         new { command = "budget", description = "Set or view flip budget" },
+        new { command = "searchstats", description = "Silent searches (14d+) with delete buttons" },
         new { command = "tuneup", description = "Run weekly report & tune-up suggestions" },
         new { command = "settings", description = "Settings, language, filters" },
         new { command = "pause", description = "Pause or snooze notifications" },
@@ -318,7 +319,7 @@ public partial class CommandHandler
             "• Reply <code>watch 80</code>, <code>bought 50</code>, or <code>block</code> on any listing\n" +
             "• Send a <code>.zip</code> backup or <code>searches.txt</code> to restore\n\n" +
             "<b>All commands</b>\n" +
-            "/menu · /add · /list · /find · /price · /watchlist · /stale · /stats\n" +
+            "/menu · /add · /list · /find · /price · /watchlist · /stale · /stats · /searchstats\n" +
             "/settings · /ai · /block · /profit · /budget · /tuneup · /today · /backup\n" +
             "/pause · /snooze 2h · /resume · /status · /test\n" +
             ownerExtra;

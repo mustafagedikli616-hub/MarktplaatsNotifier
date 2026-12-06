@@ -12,8 +12,12 @@ public class SearchStatEntry
     public int FilteredOut { get; set; }
     public double TotalSentPrice { get; set; }
     public int SentWithPriceCount { get; set; }
+    public DateTime FirstTrackedAt { get; set; } = DateTime.MinValue;
     public DateTime LastMatchAt { get; set; } = DateTime.MinValue;
+    public DateTime LastSentAt { get; set; } = DateTime.MinValue;
 }
+
+public record QuietSearchInfo(SearchRule Rule, SearchStatEntry Stat, int SilentDays, bool NeverSent);
 
 public class SearchStats
 {
@@ -23,8 +27,8 @@ public class SearchStats
     private readonly object syncLock = new object();
     private readonly Dictionary<string, SearchStatEntry> stats =
         new Dictionary<string, SearchStatEntry>(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, List<double>> speedMinutesBySource =
-        new Dictionary<string, List<double>>(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, List<(DateTime RecordedAtUtc, double DelayMin)>> speedSamplesBySource =
+        new Dictionary<string, List<(DateTime, double)>>(StringComparer.OrdinalIgnoreCase);
     private DateTime lastSave = DateTime.Now;
 
     public SearchStats(string? dataDir = null)
@@ -52,6 +56,12 @@ public class SearchStats
                     {
                         if (!string.IsNullOrWhiteSpace(entry.Query))
                         {
+                            if (entry.FirstTrackedAt == DateTime.MinValue)
+                            {
+                                entry.FirstTrackedAt = entry.LastSentAt != DateTime.MinValue
+                                    ? entry.LastSentAt
+                                    : (entry.LastMatchAt != DateTime.MinValue ? entry.LastMatchAt : DateTime.Now);
+                            }
                             stats[entry.Query] = entry;
                         }
                     }
@@ -68,6 +78,11 @@ public class SearchStats
     {
         lock (syncLock)
         {
+            string? dir = Path.GetDirectoryName(filePath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
             string tempPath = filePath + ".tmp";
             File.WriteAllText(tempPath, JsonSerializer.Serialize(stats.Values.ToList(), JsonOptions));
             File.Move(tempPath, filePath, overwrite: true);
@@ -104,13 +119,19 @@ public class SearchStats
         }
     }
 
-    public void RecordSent(string query, double price)
+    public void RecordSent(string query, double price, DateTime? sentAtOverride = null)
     {
         lock (syncLock)
         {
+            DateTime when = sentAtOverride ?? DateTime.Now;
             SearchStatEntry entry = GetOrCreateUnlocked(query);
             entry.Sent++;
-            entry.LastMatchAt = DateTime.Now;
+            entry.LastMatchAt = when;
+            entry.LastSentAt = when;
+            if (entry.FirstTrackedAt == DateTime.MinValue || when < entry.FirstTrackedAt)
+            {
+                entry.FirstTrackedAt = when;
+            }
             if (price > 0)
             {
                 entry.TotalSentPrice += price;
@@ -129,7 +150,7 @@ public class SearchStats
         lock (syncLock) { stats.Remove(query); }
     }
 
-    public void RecordAlertSpeed(string source, double delayMinutes)
+    public void RecordAlertSpeed(string source, double delayMinutes, DateTime? recordedAtUtc = null)
     {
         if (string.IsNullOrWhiteSpace(source) || delayMinutes < 0 || delayMinutes > 1440)
         {
@@ -138,16 +159,16 @@ public class SearchStats
 
         lock (syncLock)
         {
-            if (!speedMinutesBySource.TryGetValue(source, out List<double>? list))
+            if (!speedSamplesBySource.TryGetValue(source, out var list))
             {
-                list = new List<double>();
-                speedMinutesBySource[source] = list;
+                list = new List<(DateTime, double)>();
+                speedSamplesBySource[source] = list;
             }
 
-            list.Add(Math.Round(delayMinutes, 1));
-            if (list.Count > 200)
+            list.Add((recordedAtUtc ?? DateTime.UtcNow, Math.Round(delayMinutes, 1)));
+            if (list.Count > 400)
             {
-                list.RemoveRange(0, list.Count - 200);
+                list.RemoveRange(0, list.Count - 400);
             }
         }
     }
@@ -157,19 +178,105 @@ public class SearchStats
         Dictionary<string, (double, int)> res = new Dictionary<string, (double, int)>(StringComparer.OrdinalIgnoreCase);
         lock (syncLock)
         {
-            foreach (var kv in speedMinutesBySource)
+            foreach (var kv in speedSamplesBySource)
             {
                 if (kv.Value.Count == 0)
                 {
                     continue;
                 }
 
-                List<double> sorted = kv.Value.OrderBy(x => x).ToList();
+                List<double> sorted = kv.Value.Select(s => s.DelayMin).OrderBy(x => x).ToList();
                 res[kv.Key] = (sorted[sorted.Count / 2], sorted.Count);
             }
         }
 
         return res;
+    }
+
+    // Returns median alert age per source restricted to recent alerts (e.g. last 2 hours for /status).
+    public Dictionary<string, (double MedianMin, int Samples)> GetRecentSourceSpeedMedians(TimeSpan window, DateTime? nowUtcOverride = null)
+    {
+        Dictionary<string, (double, int)> res = new Dictionary<string, (double, int)>(StringComparer.OrdinalIgnoreCase);
+        DateTime cutoffUtc = (nowUtcOverride ?? DateTime.UtcNow) - window;
+        lock (syncLock)
+        {
+            foreach (var kv in speedSamplesBySource)
+            {
+                List<double> recent = kv.Value
+                    .Where(s => s.RecordedAtUtc >= cutoffUtc)
+                    .Select(s => s.DelayMin)
+                    .OrderBy(x => x)
+                    .ToList();
+                if (recent.Count == 0)
+                {
+                    continue;
+                }
+
+                res[kv.Key] = (recent[recent.Count / 2], recent.Count);
+            }
+        }
+
+        return res;
+    }
+
+    // Finds active searches with no Telegram alert in at least silentDays (default 14 days) for /searchstats cleanup.
+    public List<QuietSearchInfo> GetQuietSearches(IReadOnlyList<SearchRule> activeRules, int silentDays = 14, DateTime? nowOverride = null)
+    {
+        DateTime now = nowOverride ?? DateTime.Now;
+        List<QuietSearchInfo> quiet = new List<QuietSearchInfo>();
+
+        lock (syncLock)
+        {
+            foreach (SearchRule rule in activeRules)
+            {
+                SearchStatEntry entry = stats.TryGetValue(rule.Key, out SearchStatEntry? exact)
+                    ? exact
+                    : (stats.TryGetValue(rule.Query, out SearchStatEntry? legacy) ? legacy : new SearchStatEntry { Query = rule.Key });
+
+                if (entry.LastSentAt != DateTime.MinValue)
+                {
+                    int days = Math.Max(0, (int)(now - entry.LastSentAt).TotalDays);
+                    if (days >= silentDays)
+                    {
+                        quiet.Add(new QuietSearchInfo(rule, entry, days, NeverSent: false));
+                    }
+                    continue;
+                }
+
+                if (entry.Sent == 0)
+                {
+                    DateTime trackedSince = entry.FirstTrackedAt != DateTime.MinValue
+                        ? entry.FirstTrackedAt
+                        : entry.LastMatchAt;
+                    int daysTracked = trackedSince != DateTime.MinValue
+                        ? Math.Max(0, (int)(now - trackedSince).TotalDays)
+                        : -1;
+
+                    if ((daysTracked >= silentDays) || entry.Checks >= 10)
+                    {
+                        quiet.Add(new QuietSearchInfo(rule, entry, daysTracked, NeverSent: true));
+                    }
+                    continue;
+                }
+
+                // Legacy stats.json entry where Sent > 0 existed before LastSentAt was added: use LastMatchAt fallback.
+                if (entry.LastMatchAt != DateTime.MinValue)
+                {
+                    int days = Math.Max(0, (int)(now - entry.LastMatchAt).TotalDays);
+                    if (days >= silentDays)
+                    {
+                        quiet.Add(new QuietSearchInfo(rule, entry, days, NeverSent: false));
+                    }
+                }
+            }
+        }
+
+        return quiet
+            .OrderByDescending(q => q.NeverSent)
+            .ThenByDescending(q => q.SilentDays)
+            .ThenByDescending(q => q.Stat.Checks)
+            .ThenBy(q => q.Rule.Query, StringComparer.OrdinalIgnoreCase)
+            .ToList();
     }
 
     public SearchStatEntry? GetFor(string query)
@@ -247,17 +354,17 @@ public class SearchStats
 
         DateTime deadCutoff = DateTime.Now.AddDays(-14);
         List<SearchStatEntry> dead = activeStats
-            .Where(s => s.Checks >= 5 && (s.LastMatchAt == DateTime.MinValue || s.LastMatchAt < deadCutoff))
+            .Where(s => s.Checks >= 5 && (s.LastSentAt == DateTime.MinValue ? (s.LastMatchAt == DateTime.MinValue || s.LastMatchAt < deadCutoff) : s.LastSentAt < deadCutoff))
             .OrderByDescending(s => s.Checks)
             .Take(8)
             .ToList();
 
         if (dead.Count > 0)
         {
-            sb.AppendLine("💤 No matches in 14+ days:");
+            sb.AppendLine("💤 No alerts in 14+ days (send /searchstats to prune):");
             foreach (SearchStatEntry s in dead)
             {
-                sb.AppendLine($"• {s.Query} ({s.Checks} checks, 0 recent)");
+                sb.AppendLine($"• {s.Query} ({s.Checks} checks, {s.Sent} sent)");
             }
         }
         else if (top.Count == 0 && noisy.Count == 0)
@@ -282,7 +389,11 @@ public class SearchStats
     {
         if (!stats.TryGetValue(query, out SearchStatEntry? entry))
         {
-            entry = new SearchStatEntry { Query = query };
+            entry = new SearchStatEntry
+            {
+                Query = query,
+                FirstTrackedAt = DateTime.Now
+            };
             stats[query] = entry;
         }
 

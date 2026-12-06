@@ -298,6 +298,7 @@ EventLog.Init(AppFiles.DataDirectory);
 Filters.LoadCustomAliases(AppFiles.DataDirectory);
 AdaptiveHtmlExtractor.Init(AppFiles.DataDirectory);
 ParserHealthMonitor parserHealth = new ParserHealthMonitor(AppFiles.DataDirectory);
+BlindBucketTracker blindBuckets = new BlindBucketTracker();
 DomainThrottler domainThrottler = new DomainThrottler();
 domainThrottler.Configure("Marktplaats", minDelayMs: 6000, maxDelayMs: RequestLimiter.MaxDelayMs, initialDelayMs: 6000);
 domainThrottler.Configure("eBay.de", minDelayMs: 12000, maxDelayMs: 120000, initialDelayMs: 16000);
@@ -384,15 +385,19 @@ string BuildStatusText(UserSession user)
     string pauseNote = DateTime.Now < limiter.PausedUntil
         ? $"\n🛑 Cooling down until {limiter.PausedUntil:HH:mm}"
         : "";
-    var speedMedians = user.Stats.GetSourceSpeedMedians();
+    var speedMedians = user.Stats.GetRecentSourceSpeedMedians(TimeSpan.FromHours(2));
     string alertAgeLine = speedMedians.Count > 0
-        ? "\n⏱️ Alert age (median): " + string.Join(" · ", speedMedians
+        ? "\n⏱️ Alert age (last 2h): " + string.Join(" · ", speedMedians
             .OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
             .Select(kv => $"{kv.Key} {(kv.Value.MedianMin < 1.0 ? "<1m" : $"{kv.Value.MedianMin:0.0}m")} ({kv.Value.Samples})"))
-        : "\n⏱️ Alert age: no timed alerts yet";
+        : "\n⏱️ Alert age (last 2h): no timed alerts yet";
     List<string> degradedSources = parserHealth.GetDegradedSources();
     string parserStatus = degradedSources.Count > 0
         ? $"\n🚨 Parser alarm: {string.Join(", ", degradedSources)}"
+        : "";
+    List<string> blindList = blindBuckets.GetBlindSummaries();
+    string blindStatus = blindList.Count > 0
+        ? $"\n🙈 Blind buckets (keyword mode): {string.Join(", ", blindList)}"
         : "";
     List<string> throttleWarnings = domainThrottler.GetStatusWarnings();
     string throttleStatus = throttleWarnings.Count > 0
@@ -411,6 +416,7 @@ string BuildStatusText(UserSession user)
         aiStatus +
         ebayStatus +
         parserStatus +
+        blindStatus +
         throttleStatus +
         detailsStatus;
 }
@@ -436,7 +442,7 @@ async Task<string> CheckSearchNow(UserSession user, SearchRule rule)
         }
         if (rule.SubCategory != 0)
         {
-            url += $"&l2CategoryId={rule.SubCategory}";
+            url += $"&l2CategoryIds={rule.SubCategory}";
         }
 
         string cacheKey = $"{rule.Query.ToLowerInvariant()}|{rule.Category}|{rule.SubCategory}|{user.Postcode}";
@@ -879,6 +885,7 @@ catch (Exception ex)
 }
 
 BotLog.Write($"Data folder: {AppFiles.DataDirectory}");
+BotLog.Write($"Local time: {DateTime.Now:yyyy-MM-dd HH:mm} ({TimeZoneInfo.Local.Id})");
 BotLog.Write($"Watching {owner.SearchList.Count} searches for owner ({userManager.AllUsers.Count} total user(s)).");
 if (ebaySource.IsConfigured)
 {
@@ -2424,7 +2431,8 @@ int userTurnOffset = 0;
 
         candidate.Scheduler.EnsureFirehoseBackupScheduled(
             candidate.SearchList.GetRulesSnapshot(),
-            candidate.Settings.FastCategoryMode);
+            candidate.Settings.FastCategoryMode,
+            blindFeedKeys: blindBuckets.GetBlindFeedKeys());
 
         string due = candidate.Scheduler.NextDue(candidate.SearchList.GetKeysSnapshot());
         if (due != "")
@@ -2558,12 +2566,14 @@ async Task CheckCategoryFirehose()
 
         List<(UserSession User, List<SearchRule> Rules)> catUsers = new List<(UserSession, List<SearchRule>)>();
         bool hasUrgentRule = false;
+        bool allSlow = true;
         foreach (var (u, rules) in userRules)
         {
             List<SearchRule> matching = rules.Where(r => bucket.MatchesRule(r, hotFeedKeys)).ToList();
             if (matching.Count > 0)
             {
                 if (matching.Any(r => r.Urgent)) hasUrgentRule = true;
+                if (matching.Any(r => !r.Slow || r.Urgent)) allSlow = false;
                 catUsers.Add((u, matching));
             }
         }
@@ -2579,16 +2589,19 @@ async Task CheckCategoryFirehose()
             quiet = !newestIdPerCategory.TryGetValue(feedKey, out newest) || newest <= 0;
         }
         long highest = newest;
-        int newCountInCat = 0;
-        int totalCountInCat = 0;
+        int normalNewInCat = 0;
+        int normalTotalInCat = 0;
+        int totalAdsInCat = 0;
 
         try
         {
-            string url = bucket.L2SubCategory > 0
-                ? $"https://www.marktplaats.nl/lrp/api/search?l1CategoryId={bucket.L1Category}&l2CategoryId={bucket.L2SubCategory}&limit=100&sortBy=SORT_INDEX&sortOrder=DECREASING&postcode={Uri.EscapeDataString(owner.Postcode)}"
-                : $"https://www.marktplaats.nl/lrp/api/search?l1CategoryId={bucket.L1Category}&limit=100&sortBy=SORT_INDEX&sortOrder=DECREASING&postcode={Uri.EscapeDataString(owner.Postcode)}";
+            string url =
+                $"https://www.marktplaats.nl/lrp/api/search?l1CategoryId={bucket.L1Category}&l2CategoryIds={bucket.L2SubCategory}&limit=30&sortBy=SORT_INDEX&sortOrder=DECREASING&postcode={Uri.EscapeDataString(owner.Postcode)}";
             List<Listing> ads = await FetchListings(url, $"cat|{feedKey}|{owner.Postcode}", bypassCache: true);
-            totalCountInCat = ads.Count;
+            totalAdsInCat = ads.Count;
+
+            // Self-check: warn on Telegram if >50% of ads come from another category (API parameter drift)
+            parserHealth.CheckSubcategoryMatch(feedKey, bucket.L2SubCategory, ads);
 
             foreach (Listing ad in ads)
             {
@@ -2600,9 +2613,13 @@ async Task CheckCategoryFirehose()
                 }
 
                 bool isOld = quiet || (hasNum && idNumber <= newest);
-                if (!isOld)
+                if (!ad.IsBumped)
                 {
-                    newCountInCat++;
+                    normalTotalInCat++;
+                    if (!isOld)
+                    {
+                        normalNewInCat++;
+                    }
                 }
 
                 foreach (var (u, catRules) in catUsers)
@@ -2674,21 +2691,68 @@ async Task CheckCategoryFirehose()
             await HandleError($"category {feedKey}", ex);
         }
 
-        // Smart per-category timing: 30-60s for busy/valuable categories, 3-5m when quiet,
-        // overflow speedup if all ~100 ads are new, and 5-8m at night (±20% jitter).
+        // Blind-bucket auto-detection: if a subcategory feed returns <3 normal (non-DAGTOPPER) ads 3x in a row
+        // (e.g. Monitors 322/336 returning 30/30 DAGTOPPERs), mark it blind, stop wasting firehose calls on it
+        // (probe once every 6h), and immediately wake up its searches onto the normal keyword schedule.
+        bool isBlindBucket = blindBuckets.RecordBatch(
+            feedKey,
+            normalTotalInCat,
+            totalAdsInCat,
+            out bool newlyMarkedBlind,
+            out bool recoveredFromBlind);
+        if (newlyMarkedBlind)
+        {
+            BotLog.Write($"Category {feedKey} marked BLIND ({normalTotalInCat}/{totalAdsInCat} normal ads, {BlindBucketTracker.BlindThreshold}x in a row — filled with DAGTOPPERs): switching its searches back to normal keyword polling.");
+            foreach (var (u, catRules) in catUsers)
+            {
+                u.Scheduler.WakeUpSearches(catRules.Select(r => r.Key));
+            }
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await owner.Telegram.SendText(
+                        $"🙈 <b>Blind category bucket ({WebUtility.HtmlEncode(feedKey)}):</b> only {normalTotalInCat}/{totalAdsInCat} normal ads ({BlindBucketTracker.BlindThreshold}× in a row — filled with DAGTOPPERs). Switched its searches back to normal keyword polling automatically.",
+                        parseMode: "HTML",
+                        silent: true);
+                }
+                catch (Exception ex)
+                {
+                    BotLog.Write($"Blind-bucket Telegram notification failed ({feedKey}): {ex.Message}");
+                }
+            });
+        }
+        else if (recoveredFromBlind)
+        {
+            BotLog.Write($"Category {feedKey} recovered from blind state ({normalTotalInCat}/{totalAdsInCat} normal ads) — resuming firehose.");
+        }
+
+        if (isBlindBucket)
+        {
+            categoryWaitSeconds[feedKey] = 21600;
+            nextCategoryCheck[feedKey] = DateTime.Now.AddHours(6);
+            continue;
+        }
+
+        // Smart per-category timing (limit=30, normal non-DAGTOPPER ads):
+        // - Urgent buckets: no quiet backoff (~60s day, ~2m night)
+        // - Normal buckets: ~60s active, up to 3m quiet, 5m night
+        // - Slow buckets: 3-5m day, 8m night
+        // - Overflow speedup when all normal (non-DAGTOPPER) ads are newer than watermark
         double prevWait = categoryWaitSeconds.GetValueOrDefault(feedKey, 0);
         double waitSec = SearchScheduler.ComputeFirehoseWaitSeconds(
             bucket,
             hasUrgentRule,
             isNight,
             quiet,
-            newCountInCat,
-            totalCountInCat,
+            normalNewInCat,
+            normalTotalInCat,
             prevWait,
-            out bool overflowed);
+            out bool overflowed,
+            allSlow: allSlow);
         if (overflowed)
         {
-            BotLog.Write($"Category {feedKey} overflowed ({newCountInCat}/{totalCountInCat} new) — checking sooner ({waitSec:0}s).");
+            BotLog.Write($"Category {feedKey} overflowed ({normalNewInCat}/{normalTotalInCat} normal ads new) — checking sooner ({waitSec:0}s).");
         }
 
         categoryWaitSeconds[feedKey] = waitSec;
@@ -2736,7 +2800,7 @@ async Task CheckDailyUncappedSurvey()
                 string url =
                     $"https://www.marktplaats.nl/lrp/api/search?query={Uri.EscapeDataString(rule.Query)}&limit=30&sortBy=SORT_INDEX&sortOrder=DECREASING&postcode={Uri.EscapeDataString(u.Postcode)}";
                 if (rule.Category != "") url += $"&l1CategoryId={rule.Category}";
-                if (rule.SubCategory != 0) url += $"&l2CategoryId={rule.SubCategory}";
+                if (rule.SubCategory != 0) url += $"&l2CategoryIds={rule.SubCategory}";
 
                 List<Listing> ads = await FetchListings(url, $"survey|{rule.Key}|{u.Postcode}");
                 foreach (Listing ad in ads)
@@ -3165,7 +3229,7 @@ Task marktplaatsLoop = Task.Run(async () =>
                 }
                 if (rule.SubCategory != 0)
                 {
-                    url += $"&l2CategoryId={rule.SubCategory}";
+                    url += $"&l2CategoryIds={rule.SubCategory}";
                 }
 
                 string cacheKey = $"{rule.Query.ToLowerInvariant()}|{rule.Category}|{rule.SubCategory}|{activeUser.Postcode}";
@@ -3223,8 +3287,11 @@ Task marktplaatsLoop = Task.Run(async () =>
                 await HandleError(rule.Query, ex);
             }
 
-            bool coveredByFirehose = activeUser.Settings.FastCategoryMode && rule.Category != "";
-            activeUser.Scheduler.Done(rule.Key, foundNew, rule.Urgent, Filters.IsNight(activeUser.Settings), quiet, coveredByFirehose);
+            HashSet<string> coveredFeeds = activeUser.Settings.FastCategoryMode
+                ? SearchScheduler.GetCoveredFeedKeys(activeUser.SearchList.GetRulesSnapshot(), blindFeedKeys: blindBuckets.GetBlindFeedKeys())
+                : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool coveredByFirehose = SearchScheduler.IsCoveredByFirehose(rule, coveredFeeds, activeUser.Settings.FastCategoryMode);
+            activeUser.Scheduler.Done(rule.Key, foundNew, rule.Urgent, Filters.IsNight(activeUser.Settings), quiet, coveredByFirehose, slow: rule.Slow);
             await Task.Delay(250);
         }
         catch (Exception ex)
