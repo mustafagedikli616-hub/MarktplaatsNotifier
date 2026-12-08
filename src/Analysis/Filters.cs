@@ -870,6 +870,12 @@ public static class Filters
         "pc", "laptop", "desktop", "thinkpad", "optiplex", "elitedesk", "prodesk", "tiny", "micro", "nuc", "macbook"
     };
 
+    public static bool IsWholeComputerQuery(string query)
+    {
+        string qLower = (query ?? "").ToLowerInvariant();
+        return qLower != "" && ComputerSearchMarkers.Any(m => HasWholeWord(qLower, m));
+    }
+
     // Catches 1st-5th gen Intel Core (e.g. i5-4570, i7 3770, i5 750) plus ancient Intel/AMD CPUs
     private static readonly Regex OldIntelGenRegex = new Regex(
         @"\bi[357][\s\-]?(?:[2345]\d{3}[a-z]{0,2}|[56789]\d{2}[a-z]?)\b",

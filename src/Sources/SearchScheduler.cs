@@ -660,8 +660,14 @@ public class SearchScheduler
         return slots;
     }
 
-    // Hardware L1 category (322: Computers en Software) or CPU/motherboard rules get 1.5x max headroom
-    // on the Marktplaats API PriceCents filter so valuable bundle bonuses (e.g. CPU + free motherboard) aren't hidden.
+    private static readonly string[] GpuBonusHeadroomMarkers =
+    {
+        "rtx", "gtx", "rx 5", "rx 6", "rx 7", "rx 9", "radeon", "geforce", "videokaart", "arc a", "arc b"
+    };
+
+    // Gives 1.5x PriceCents API headroom ONLY where a valuable hardware bundle bonus is actually possible
+    // (CPU, motherboard, and GPU searches). Whole PCs (gaming pc), MacBooks/laptops, monitors, consoles,
+    // phones, and cars use their exact 1.0x max so shop DAGTOPPERs above max are filtered out cleanly.
     public static bool UsesHardwareBonusHeadroom(SearchRule rule)
     {
         if (rule.IsCarRule)
@@ -669,8 +675,31 @@ public class SearchScheduler
             return false;
         }
 
-        return rule.Category.Equals("322", StringComparison.OrdinalIgnoreCase) ||
-               Filters.CanHaveHiddenValuableBonus(rule);
+        if (Filters.CanHaveHiddenValuableBonus(rule))
+        {
+            return true;
+        }
+
+        string qLower = (rule.Query ?? "").ToLowerInvariant();
+        if (qLower == "" || Filters.IsWholeComputerQuery(qLower))
+        {
+            return false;
+        }
+
+        if (rule.SubCategory == 353)
+        {
+            return true;
+        }
+
+        foreach (string kw in GpuBonusHeadroomMarkers)
+        {
+            if (qLower.Contains(kw, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     // Computes the highest API max price (in whole euros) for a firehose bucket or keyword slot,
