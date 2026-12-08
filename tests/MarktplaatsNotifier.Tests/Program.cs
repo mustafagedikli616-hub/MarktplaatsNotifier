@@ -1777,6 +1777,35 @@ try
     Check("RequestLimiter.GetHourlyBreakdown reports rolling 1h counts per request kind",
         bd.GetValueOrDefault("firehose") == 2 && bd.GetValueOrDefault("keyword") == 1 && bd.GetValueOrDefault("detail") == 1);
 
+    // 20.4 Marktplaats PriceCents:0:max filter (1.0x for consoles/cars, 1.5x for hardware bonus headroom, 0 lower bound keeps Bieden)
+    int ps5BucketMax = SearchScheduler.ComputeApiMaxPriceEuros(new[]
+    {
+        (new SearchRule { Query = "ps5 defect", MaxPrice = 180, Category = "356", SubCategory = 2954 }, 180),
+        (new SearchRule { Query = "ps5", MaxPrice = 450, Category = "356", SubCategory = 2954 }, 450)
+    });
+    int cpuBucketMax = SearchScheduler.ComputeApiMaxPriceEuros(new[]
+    {
+        (new SearchRule { Query = "ryzen 5 5600", MaxPrice = 100, Category = "322", SubCategory = 343 }, 100),
+        (new SearchRule { Query = "i5 13600k", MaxPrice = 200, Category = "322", SubCategory = 343 }, 200)
+    });
+    int carRuleMax = SearchScheduler.ComputeApiMaxPriceEuros(new[]
+    {
+        (new SearchRule { Query = "vw golf", MaxPrice = 5000, Category = "91" }, 5000)
+    });
+    int freeRuleMax = SearchScheduler.ComputeApiMaxPriceEuros(new[]
+    {
+        (new SearchRule { Query = "gratis bureau", MaxPrice = 0, Category = "504" }, 0)
+    });
+    Check("SearchScheduler builds PriceCents:0:max correctly (1x consoles/cars, 1.5x hardware, 0 floor keeps Bieden)",
+        ps5BucketMax == 450 &&
+        SearchScheduler.BuildPriceRangeQueryParam(ps5BucketMax) == "&attributeRanges[]=PriceCents:0:45000" &&
+        cpuBucketMax == 300 &&
+        SearchScheduler.BuildPriceRangeQueryParam(cpuBucketMax) == "&attributeRanges[]=PriceCents:0:30000" &&
+        carRuleMax == 5000 &&
+        SearchScheduler.BuildPriceRangeQueryParam(carRuleMax) == "&attributeRanges[]=PriceCents:0:500000" &&
+        freeRuleMax == 0 &&
+        SearchScheduler.BuildPriceRangeQueryParam(freeRuleMax) == "&attributeRanges[]=PriceCents:0:0");
+
     Console.WriteLine($"\n=== RESULT: {passed} passed, {failed} failed ===");
     Environment.Exit(failed == 0 ? 0 : 1);
 }

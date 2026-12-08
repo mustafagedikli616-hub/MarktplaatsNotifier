@@ -660,6 +660,50 @@ public class SearchScheduler
         return slots;
     }
 
+    // Hardware L1 category (322: Computers en Software) or CPU/motherboard rules get 1.5x max headroom
+    // on the Marktplaats API PriceCents filter so valuable bundle bonuses (e.g. CPU + free motherboard) aren't hidden.
+    public static bool UsesHardwareBonusHeadroom(SearchRule rule)
+    {
+        if (rule.IsCarRule)
+        {
+            return false;
+        }
+
+        return rule.Category.Equals("322", StringComparison.OrdinalIgnoreCase) ||
+               Filters.CanHaveHiddenValuableBonus(rule);
+    }
+
+    // Computes the highest API max price (in whole euros) for a firehose bucket or keyword slot,
+    // using 1.5x max on hardware rules for bundle bonuses and 1.0x max on non-hardware (e.g. consoles, cars).
+    public static int ComputeApiMaxPriceEuros(IEnumerable<(SearchRule Rule, int EffectiveMax)> rulesWithMax)
+    {
+        int best = -1;
+        foreach (var (rule, effMax) in rulesWithMax)
+        {
+            int baseMax = Math.Max(rule.MaxPrice, effMax);
+            int allowed = baseMax > 0 && UsesHardwareBonusHeadroom(rule)
+                ? (int)Math.Ceiling(baseMax * 1.5)
+                : baseMax;
+            if (allowed > best)
+            {
+                best = allowed;
+            }
+        }
+        return best;
+    }
+
+    // Builds Marktplaats's native price-cap query parameter with lower bound 0 so "Bieden" (€0) ads stay included.
+    public static string BuildPriceRangeQueryParam(int maxEuros)
+    {
+        if (maxEuros < 0)
+        {
+            return "";
+        }
+
+        long cents = (long)maxEuros * 100L;
+        return $"&attributeRanges[]=PriceCents:0:{cents}";
+    }
+
     // Smart per-category firehose timing (limit=30, normal non-DAGTOPPER ads only):
     // - Urgent buckets (e.g. GPUs, MacBooks): active ~45-60s, gentle quiet backoff 60s -> 80s -> 100s -> 120s
     //   when 0 new ads arrive (snaps right back to 45-60s on first new ad), ~2 min (120s) at night.

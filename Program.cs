@@ -456,6 +456,8 @@ async Task<string> CheckSearchNow(UserSession user, SearchRule rule)
 {
     try
     {
+        int effectiveMax = user.AutoPrices.GetEffectiveMaxPrice(rule);
+        int apiMaxEuros = SearchScheduler.ComputeApiMaxPriceEuros(new[] { (rule, effectiveMax) });
         string url =
             $"https://www.marktplaats.nl/lrp/api/search?query={Uri.EscapeDataString(rule.Query)}&limit=30&sortBy=SORT_INDEX&sortOrder=DECREASING&postcode={Uri.EscapeDataString(user.Postcode)}";
         if (rule.Category != "")
@@ -466,11 +468,11 @@ async Task<string> CheckSearchNow(UserSession user, SearchRule rule)
         {
             url += $"&l2CategoryIds={rule.SubCategory}";
         }
+        url += SearchScheduler.BuildPriceRangeQueryParam(apiMaxEuros);
 
-        string cacheKey = $"{rule.Query.ToLowerInvariant()}|{rule.Category}|{rule.SubCategory}|{user.Postcode}";
+        string cacheKey = $"{rule.Query.ToLowerInvariant()}|{rule.Category}|{rule.SubCategory}|{user.Postcode}|max:{apiMaxEuros}";
         List<Listing> ads = await FetchListings(url, cacheKey, bypassCache: true, requestKind: "manual");
         string[] globalSkip = user.Blocklist.GetGlobalSkipWordsArray();
-        int effectiveMax = user.AutoPrices.GetEffectiveMaxPrice(rule);
         int effectiveMaxKm = rule.MaxKm > 0 ? rule.MaxKm : user.Settings.PickupKm;
 
         List<Listing> matches = new List<Listing>();
@@ -2754,11 +2756,16 @@ async Task CheckCategoryFirehose()
         int normalTotalInCat = 0;
         int totalAdsInCat = 0;
 
+        int bucketMaxEuros = SearchScheduler.ComputeApiMaxPriceEuros(
+            catUsers.SelectMany(cu => cu.Rules.Select(r => (r, cu.User.AutoPrices.GetEffectiveMaxPrice(r)))));
+        bool bucketIsPriceCapped = bucketMaxEuros >= 0;
+
         try
         {
             string url =
-                $"https://www.marktplaats.nl/lrp/api/search?l1CategoryId={bucket.L1Category}&l2CategoryIds={bucket.L2SubCategory}&limit=30&sortBy=SORT_INDEX&sortOrder=DECREASING&postcode={Uri.EscapeDataString(owner.Postcode)}";
-            List<Listing> ads = await FetchListings(url, $"cat|{feedKey}|{owner.Postcode}", bypassCache: true, requestKind: "firehose");
+                $"https://www.marktplaats.nl/lrp/api/search?l1CategoryId={bucket.L1Category}&l2CategoryIds={bucket.L2SubCategory}&limit=30&sortBy=SORT_INDEX&sortOrder=DECREASING&postcode={Uri.EscapeDataString(owner.Postcode)}" +
+                SearchScheduler.BuildPriceRangeQueryParam(bucketMaxEuros);
+            List<Listing> ads = await FetchListings(url, $"cat|{feedKey}|{owner.Postcode}|max:{bucketMaxEuros}", bypassCache: true, requestKind: "firehose");
             totalAdsInCat = ads.Count;
 
             // Self-check: warn on Telegram if >50% of ads come from another category (API parameter drift)
@@ -2795,13 +2802,22 @@ async Task CheckCategoryFirehose()
                             continue;
                         }
 
-                        if (!Filters.MatchesSearch(rule.Query, ad))
+                        bool matchesRule = Filters.MatchesSearch(rule.Query, ad) ||
+                                           ((rule.Defect || !Filters.QueryHasFaultWords(rule.Query)) &&
+                                            Filters.MatchesTitle(rule.Query, ad.Title));
+                        if (!matchesRule)
                         {
                             continue;
                         }
 
-                        // Record all matching firehose ads (at all prices) as uncapped so auto-pricing never drifts downward
-                        u.History.Remember(ad, rule.Key, uncapped: true);
+                        // Only mark History entries uncapped when no PriceCents cap was applied (DailyUncappedSurvey supplies uncapped medians)
+                        double oldPrice = u.History.Remember(ad, rule.Key, uncapped: !bucketIsPriceCapped);
+                        if (oldPrice > 0 && ad.Price > 0 && ad.Price <= oldPrice * 0.90)
+                        {
+                            ad.OldPrice = oldPrice;
+                            await EnqueueAlert(u, ad, new List<string> { rule.Key }, "PRICE DROP", markDropCheckedOnSkip: true);
+                            continue;
+                        }
 
                         if (alreadySeen)
                         {
@@ -3386,6 +3402,8 @@ Task marktplaatsLoop = Task.Run(async () =>
 
             try
             {
+                int slotMaxEuros = SearchScheduler.ComputeApiMaxPriceEuros(
+                    slot.Rules.Select(r => (r, activeUser.AutoPrices.GetEffectiveMaxPrice(r))));
                 string url =
                     $"https://www.marktplaats.nl/lrp/api/search?query={Uri.EscapeDataString(slot.FetchQuery)}&limit=30&sortBy=SORT_INDEX&sortOrder=DECREASING&postcode={Uri.EscapeDataString(activeUser.Postcode)}";
                 if (slot.Category != "")
@@ -3396,8 +3414,9 @@ Task marktplaatsLoop = Task.Run(async () =>
                 {
                     url += $"&l2CategoryIds={slot.SubCategory}";
                 }
+                url += SearchScheduler.BuildPriceRangeQueryParam(slotMaxEuros);
 
-                string cacheKey = $"{slot.FetchQuery.ToLowerInvariant()}|{slot.Category}|{slot.SubCategory}|{activeUser.Postcode}";
+                string cacheKey = $"{slot.FetchQuery.ToLowerInvariant()}|{slot.Category}|{slot.SubCategory}|{activeUser.Postcode}|max:{slotMaxEuros}";
                 List<Listing> ads = await FetchListings(url, cacheKey, requestKind: "keyword");
                 activeUser.ChecksDone++;
                 activeUser.Digest.RecordCheck();
