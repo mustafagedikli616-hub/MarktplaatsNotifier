@@ -1352,17 +1352,21 @@ try
     Check("RequestLimiter.AcquireSingleLaneAsync guarantees strictly 1 Marktplaats request in flight at a time",
         maxConcurrent == 1 && laneLim.MinDelayMs == 3000);
 
-    // 17.3 Smart category timing (limit=30 normal ads only, no quiet backoff for urgent, ~2m night for urgent)
+    // 17.3 Smart category timing (limit=30 normal ads only, gentle quiet backoff 60->80->120s for urgent, ~2m night for urgent)
     FirehoseBucket gpuBucket = new FirehoseBucket("322/353", "322", 353, IsHotSubCategory: true);
     FirehoseBucket quietBucket = new FirehoseBucket("504/123", "504", 123, IsHotSubCategory: false);
     double gpuUrgentQuiet = SearchScheduler.ComputeFirehoseWaitSeconds(gpuBucket, hasUrgentRule: true, isNight: false, quietFirstRun: false, normalNewCount: 0, normalTotalCount: 22, previousWaitSeconds: 60, out bool ov1);
+    double gpuUrgentQuietCap = SearchScheduler.ComputeFirehoseWaitSeconds(gpuBucket, hasUrgentRule: true, isNight: false, quietFirstRun: false, normalNewCount: 0, normalTotalCount: 22, previousWaitSeconds: 110, out _);
+    double gpuUrgentActiveSnap = SearchScheduler.ComputeFirehoseWaitSeconds(gpuBucket, hasUrgentRule: true, isNight: false, quietFirstRun: false, normalNewCount: 1, normalTotalCount: 22, previousWaitSeconds: 120, out _);
     double gpuUrgentNight = SearchScheduler.ComputeFirehoseWaitSeconds(gpuBucket, hasUrgentRule: true, isNight: true, quietFirstRun: false, normalNewCount: 0, normalTotalCount: 22, previousWaitSeconds: 60, out bool ov2);
     double gpuUrgentOverflow = SearchScheduler.ComputeFirehoseWaitSeconds(gpuBucket, hasUrgentRule: true, isNight: false, quietFirstRun: false, normalNewCount: 22, normalTotalCount: 22, previousWaitSeconds: 60, out bool ov3);
     double gpuNormalQuiet = SearchScheduler.ComputeFirehoseWaitSeconds(gpuBucket, hasUrgentRule: false, isNight: false, quietFirstRun: false, normalNewCount: 0, normalTotalCount: 22, previousWaitSeconds: 150, out bool ov4);
     double slowDay = SearchScheduler.ComputeFirehoseWaitSeconds(gpuBucket, hasUrgentRule: false, isNight: false, quietFirstRun: false, normalNewCount: 1, normalTotalCount: 22, previousWaitSeconds: 180, out bool ov5, allSlow: true);
     double quietNight = SearchScheduler.ComputeFirehoseWaitSeconds(quietBucket, hasUrgentRule: false, isNight: true, quietFirstRun: false, normalNewCount: 0, normalTotalCount: 20, previousWaitSeconds: 90, out bool ov6);
-    Check("SearchScheduler.ComputeFirehoseWaitSeconds keeps urgent buckets at 60s day / 120s night with normal-ad overflow",
-        gpuUrgentQuiet == 60 && !ov1 &&
+    Check("SearchScheduler.ComputeFirehoseWaitSeconds ramps urgent quiet buckets gently (60->80->120s), snaps back on activity, and keeps 2m night",
+        gpuUrgentQuiet == 80 && !ov1 &&
+        gpuUrgentQuietCap == 120 &&
+        gpuUrgentActiveSnap == 60 &&
         gpuUrgentNight == 120 && !ov2 &&
         ov3 && gpuUrgentOverflow == 30 &&
         gpuNormalQuiet == 180 && !ov4 &&
@@ -1577,7 +1581,12 @@ try
         MatchedSearch = "ryzen 5 5600",
         BonusInfo = "moederbord erbij"
     }, "", dutch: false);
-    Check("Filters.FindBundleBonus boosts only valuable extras, tags-only small extras, skips stock/Wraith coolers, and scopes speculative fetches",
+    RequestLimiter bonusCapLim = new RequestLimiter(600);
+    DateTime bonusT0 = new DateTime(2026, 12, 8, 12, 0, 0, DateTimeKind.Utc);
+    bool first20Ok = Enumerable.Range(0, 20).All(_ => bonusCapLim.TryConsumeBonusPageBudget(20, bonusT0));
+    bool twentyFirstBlocked = !bonusCapLim.TryConsumeBonusPageBudget(20, bonusT0.AddMinutes(30));
+    bool recoveredAfterHour = bonusCapLim.TryConsumeBonusPageBudget(20, bonusT0.AddMinutes(61));
+    Check("Filters.FindBundleBonus boosts only valuable extras, skips stock/Wraith coolers, and scopes speculative fetches to CPU/mobo + 20/h cap",
         bonusMobo == "moederbord erbij" && moboBoost &&
         bonusMoboRam.Contains("moederbord") && bonusMoboRam.Contains("ram") && moboRamBoost &&
         bonusPs5Small.Contains("controller") && bonusPs5Small.Contains("games") && !ps5Boost &&
@@ -1588,8 +1597,11 @@ try
         bonusCliche == "" &&
         bonusPcSpecs == "" &&
         Filters.CanHaveHiddenValuableBonus(new SearchRule { Query = "i5 13600k", Category = "322", SubCategory = 343 }) &&
+        Filters.CanHaveHiddenValuableBonus(new SearchRule { Query = "b550 moederbord", Category = "322" }) &&
+        !Filters.CanHaveHiddenValuableBonus(new SearchRule { Query = "rx 6700 xt", Category = "322", SubCategory = 353 }) &&
         !Filters.CanHaveHiddenValuableBonus(new SearchRule { Query = "ps5", Category = "356", SubCategory = 2954 }) &&
         !Filters.CanHaveHiddenValuableBonus(new SearchRule { Query = "game pc", Category = "322" }) &&
+        first20Ok && twentyFirstBlocked && recoveredAfterHour &&
         bonusBody.Contains("🎁") && bonusBody.Contains("moederbord erbij"));
 
     // 19.4 eBay Auctions-only mode: SearchList flag, fetch slots, URL, JSON parse, Telegram display & 10m reminder
@@ -1705,6 +1717,65 @@ try
         shortRepostMatch?.Id == "m8801" && shortCross &&
         fastFound != null && fastFound.Value.Title == "PS5 Slim" && fastFound.Value.Search == "ps5" &&
         rateResp.IsSuccessStatusCode && lim.MaxRequestsPerHourCeiling == 450);
+
+    Console.WriteLine("\n=== 20. Zero-403 Speed Refinements (Root Grouping, Tier Priority, Hourly Request Breakdown) ===");
+
+    // 20.1 Root-word grouping collapses blind-bucket & uncovered searches into shared limit=30 slots, and splits back if blind
+    HashSet<string> blindSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "356/2954", "322/336" };
+    List<SearchRule> groupInput = new List<SearchRule>
+    {
+        new SearchRule { Query = "ps5", Category = "356", SubCategory = 2954, Urgent = true },
+        new SearchRule { Query = "ps5 defect", Category = "356", SubCategory = 2954, Defect = true },
+        new SearchRule { Query = "ps5 slim", Category = "356", SubCategory = 2954 },
+        new SearchRule { Query = "monitor geen beeld", Category = "322", SubCategory = 336 },
+        new SearchRule { Query = "monitor gaat niet aan", Category = "322", SubCategory = 336 },
+        new SearchRule { Query = "defect monitor", Category = "322", SubCategory = 336 },
+        new SearchRule { Query = "rtx 3070", Category = "322", SubCategory = 353, Urgent = true },
+        new SearchRule { Query = "rtx 4070", Category = "322", SubCategory = 353 }
+    };
+    List<KeywordFetchSlot> groupedSlots = SearchScheduler.PlanKeywordSlots(groupInput, fastCategoryMode: true, hotSubCategoryThreshold: 2, blindFeedKeys: blindSet);
+    KeywordFetchSlot? ps5Slot = groupedSlots.FirstOrDefault(s => s.FetchQuery == "ps5");
+    KeywordFetchSlot? monSlot = groupedSlots.FirstOrDefault(s => s.FetchQuery == "monitor");
+    HashSet<string> blindWithGroup = new HashSet<string>(blindSet, StringComparer.OrdinalIgnoreCase) { "grp:322/336:monitor" };
+    List<KeywordFetchSlot> splitSlots = SearchScheduler.PlanKeywordSlots(groupInput, fastCategoryMode: true, hotSubCategoryThreshold: 2, blindFeedKeys: blindWithGroup);
+    Check("SearchScheduler.PlanKeywordSlots groups blind-bucket PS5/Monitor searches into 1 slot each, keeps healthy L2 separate, and splits blind groups",
+        groupedSlots.Count == 4 && // 1 ps5 group (3 rules) + 1 monitor group (3 rules) + 2 healthy-firehose backup slots (322/353)
+        ps5Slot != null && ps5Slot.IsGrouped && ps5Slot.Rules.Count == 3 && ps5Slot.Urgent && !ps5Slot.CoveredByFirehose &&
+        monSlot != null && monSlot.IsGrouped && monSlot.Rules.Count == 3 && !monSlot.Urgent &&
+        groupedSlots.Count(s => s.CoveredByFirehose) == 2 &&
+        splitSlots.Count == 6 && !splitSlots.Any(s => s.SlotKey == "grp:322/336:monitor"));
+
+    // 20.2 Tier-prioritized NextDueSlot puts Urgent 2:1 ahead of Normal and Slow last
+    SearchScheduler prioSched = new SearchScheduler();
+    List<KeywordFetchSlot> prioSlots = new List<KeywordFetchSlot>
+    {
+        new KeywordFetchSlot("slow1", "synth", "31", 0, new[] { new SearchRule { Query = "synth", Slow = true } }, Urgent: false, Slow: true, CoveredByFirehose: false),
+        new KeywordFetchSlot("norm1", "ddr4", "322", 0, new[] { new SearchRule { Query = "ddr4" } }, Urgent: false, Slow: false, CoveredByFirehose: false),
+        new KeywordFetchSlot("urg1", "ps5", "356", 2954, new[] { new SearchRule { Query = "ps5", Urgent = true } }, Urgent: true, Slow: false, CoveredByFirehose: false),
+        new KeywordFetchSlot("urg2", "rtx", "322", 353, new[] { new SearchRule { Query = "rtx", Urgent = true } }, Urgent: true, Slow: false, CoveredByFirehose: false)
+    };
+    List<string> prioOrder = new List<string>();
+    for (int i = 0; i < 4; i++)
+    {
+        KeywordFetchSlot? pickedSlot = prioSched.NextDueSlot(prioSlots);
+        if (pickedSlot == null) break;
+        prioOrder.Add(pickedSlot.SlotKey);
+        prioSched.Done(pickedSlot.SlotKey, foundNew: false, pickedSlot.Urgent, night: false, quiet: false, coveredByFirehose: false, slow: pickedSlot.Slow);
+    }
+    Check("SearchScheduler.NextDueSlot prioritizes Urgent 2:1 over Normal and runs Slow last",
+        prioOrder.Count == 4 &&
+        prioOrder[0].StartsWith("urg") && prioOrder[1].StartsWith("urg") &&
+        prioOrder[2] == "norm1" && prioOrder[3] == "slow1");
+
+    // 20.3 RequestLimiter hourly breakdown tracks firehose, keyword, and detail counts accurately
+    RequestLimiter bdLim = new RequestLimiter(600);
+    bdLim.LogRequest("firehose");
+    bdLim.LogRequest("firehose");
+    bdLim.LogRequest("keyword");
+    bdLim.LogRequest("detail");
+    var bd = bdLim.GetHourlyBreakdown();
+    Check("RequestLimiter.GetHourlyBreakdown reports rolling 1h counts per request kind",
+        bd.GetValueOrDefault("firehose") == 2 && bd.GetValueOrDefault("keyword") == 1 && bd.GetValueOrDefault("detail") == 1);
 
     Console.WriteLine($"\n=== RESULT: {passed} passed, {failed} failed ===");
     Environment.Exit(failed == 0 ? 0 : 1);

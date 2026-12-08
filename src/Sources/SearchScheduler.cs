@@ -26,6 +26,19 @@ public record FirehoseBucket(string FeedKey, string L1Category, int L2SubCategor
     }
 }
 
+public record KeywordFetchSlot(
+    string SlotKey,
+    string FetchQuery,
+    string Category,
+    int SubCategory,
+    IReadOnlyList<SearchRule> Rules,
+    bool Urgent,
+    bool Slow,
+    bool CoveredByFirehose)
+{
+    public bool IsGrouped => Rules.Count > 1;
+}
+
 public class BlindBucketTracker
 {
     public const int MinNormalAdsPerPoll = 3;
@@ -145,11 +158,16 @@ public class SearchScheduler
     private const double SlowFirehoseBackupMinSeconds = 10800;  // 3h safety sweep for slow tier
     private const double SlowFirehoseBackupMaxSeconds = 14400;  // 4h safety sweep for slow tier
 
+    private const int UrgentSlotsPerNormalSlot = 2;
+    private const int NormalSlotsPerSlowSlot = 5;
+
     private readonly object syncLock = new object();
     private readonly Dictionary<string, DateTime> nextCheck =
         new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, double> waitSeconds =
         new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+    private int urgentStreak;
+    private int normalStreak;
 
     public string NextDue(IEnumerable<string> searches)
     {
@@ -174,6 +192,84 @@ public class SearchScheduler
             }
 
             return "";
+        }
+    }
+
+    // Tier-prioritized slot picker: Urgent jumps the queue (2 Urgent : 1 Normal so Normal never starves),
+    // and Slow runs when no Urgent/Normal is due (or 1 Slow after 5 Normal slots).
+    public KeywordFetchSlot? NextDueSlot(IReadOnlyList<KeywordFetchSlot> slots)
+    {
+        if (slots.Count == 0)
+        {
+            return null;
+        }
+
+        DateTime now = DateTime.Now;
+        KeywordFetchSlot? bestUrgent = null;
+        KeywordFetchSlot? bestNormal = null;
+        KeywordFetchSlot? bestSlow = null;
+        DateTime oldestUrgent = DateTime.MaxValue;
+        DateTime oldestNormal = DateTime.MaxValue;
+        DateTime oldestSlow = DateTime.MaxValue;
+
+        lock (syncLock)
+        {
+            foreach (KeywordFetchSlot slot in slots)
+            {
+                DateTime due = nextCheck.GetValueOrDefault(slot.SlotKey, DateTime.MinValue);
+                if (due > now)
+                {
+                    continue;
+                }
+
+                if (slot.Urgent)
+                {
+                    if (due < oldestUrgent)
+                    {
+                        oldestUrgent = due;
+                        bestUrgent = slot;
+                    }
+                }
+                else if (slot.Slow)
+                {
+                    if (due < oldestSlow)
+                    {
+                        oldestSlow = due;
+                        bestSlow = slot;
+                    }
+                }
+                else if (due < oldestNormal)
+                {
+                    oldestNormal = due;
+                    bestNormal = slot;
+                }
+            }
+
+            KeywordFetchSlot? bestNonUrgent = bestNormal != null && (bestSlow == null || normalStreak < NormalSlotsPerSlowSlot)
+                ? bestNormal
+                : (bestSlow ?? bestNormal);
+
+            if (bestUrgent != null && (bestNonUrgent == null || urgentStreak < UrgentSlotsPerNormalSlot))
+            {
+                urgentStreak++;
+                return bestUrgent;
+            }
+
+            if (bestNonUrgent != null)
+            {
+                urgentStreak = 0;
+                if (bestNonUrgent == bestSlow)
+                {
+                    normalStreak = 0;
+                }
+                else
+                {
+                    normalStreak++;
+                }
+                return bestNonUrgent;
+            }
+
+            return null;
         }
     }
 
@@ -410,8 +506,163 @@ public class SearchScheduler
                coveredFeedKeys.Contains($"{rule.Category}/{rule.SubCategory}");
     }
 
+    private static readonly char[] RootWordSeparators = { ' ', '-', '_', '/', ',', '.', '(', ')', '+', '&' };
+
+    private static readonly HashSet<string> GenericGroupingStopWords = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "defect", "defecte", "kapot", "kapotte", "stuk", "broken", "faulty", "geen", "beeld",
+        "gaat", "niet", "aan", "zonder", "voet", "met", "voor", "van", "een", "the", "and",
+        "pro", "max", "mini", "plus", "ultra", "lite", "slim", "disc", "digital", "edition",
+        "gaming", "game", "pc", "tv", "auto", "fiets", "set", "combi", "bundel", "goed",
+        "nieuw", "los", "alleen", "parts", "onderdelen", "scherm", "barst", "stickdrift",
+        "drift", "wit", "zwart", "grijs", "zilver", "blauw", "rood", "inch", "oled", "qled",
+        "led", "ips", "core", "intel", "amd", "sony", "apple", "samsung", "dell", "asus",
+        "msi", "acer", "philips", "series", "super", "ti", "xt", "xtx", "ddr", "ram", "gpu", "cpu"
+    };
+
+    private static List<string> ExtractRootCandidates(string query)
+    {
+        string[] raw = (query ?? "").Trim().ToLowerInvariant().Split(RootWordSeparators, StringSplitOptions.RemoveEmptyEntries);
+        List<string> candidates = new List<string>();
+        foreach (string tok in raw)
+        {
+            if (tok.Length < 3 || !char.IsLetter(tok[0]) || GenericGroupingStopWords.Contains(tok))
+            {
+                continue;
+            }
+            if (!candidates.Contains(tok, StringComparer.OrdinalIgnoreCase))
+            {
+                candidates.Add(tok);
+            }
+        }
+        return candidates;
+    }
+
+    // Plans Marktplaats keyword fetch slots:
+    // - Rules covered by a healthy L2 firehose bucket remain individual 1-rule backup slots (1-2h / 3-4h slow).
+    // - Uncovered rules (including blind-bucket rules like Monitors/PS5) in the same (Category, SubCategory)
+    //   that share a distinctive root keyword (e.g. "ps5", "monitor", "rtx", "ddr4", "ryzen") are collapsed into
+    //   a single shared keyword fetch slot (same safe limit=30 browser URL, far fewer requests/cycle).
+    // - If a grouped slot is ever marked blind in blindFeedKeys, it splits back to individual queries automatically.
+    public static List<KeywordFetchSlot> PlanKeywordSlots(
+        IReadOnlyList<SearchRule> allRules,
+        bool fastCategoryMode,
+        int hotSubCategoryThreshold = 3,
+        IReadOnlySet<string>? blindFeedKeys = null)
+    {
+        List<KeywordFetchSlot> slots = new List<KeywordFetchSlot>();
+        if (allRules.Count == 0)
+        {
+            return slots;
+        }
+
+        HashSet<string> coveredFeeds = fastCategoryMode
+            ? GetCoveredFeedKeys(allRules, hotSubCategoryThreshold, blindFeedKeys)
+            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        List<SearchRule> uncovered = new List<SearchRule>();
+        foreach (SearchRule rule in allRules)
+        {
+            if (IsCoveredByFirehose(rule, coveredFeeds, fastCategoryMode))
+            {
+                slots.Add(new KeywordFetchSlot(
+                    SlotKey: rule.Key,
+                    FetchQuery: rule.Query,
+                    Category: rule.Category,
+                    SubCategory: rule.SubCategory,
+                    Rules: new[] { rule },
+                    Urgent: rule.Urgent,
+                    Slow: rule.Slow && !rule.Urgent,
+                    CoveredByFirehose: true));
+            }
+            else
+            {
+                uncovered.Add(rule);
+            }
+        }
+
+        foreach (var catGroup in uncovered.GroupBy(r => (Cat: (r.Category ?? "").Trim().ToLowerInvariant(), Sub: r.SubCategory)))
+        {
+            List<SearchRule> remaining = catGroup.ToList();
+            string cat = remaining[0].Category;
+            int sub = remaining[0].SubCategory;
+
+            while (remaining.Count >= 2)
+            {
+                Dictionary<string, List<SearchRule>> tokenToRules = new Dictionary<string, List<SearchRule>>(StringComparer.OrdinalIgnoreCase);
+                foreach (SearchRule r in remaining)
+                {
+                    foreach (string tok in ExtractRootCandidates(r.Query))
+                    {
+                        string candidateKey = $"grp:{cat}/{sub}:{tok}";
+                        if (blindFeedKeys != null && blindFeedKeys.Contains(candidateKey))
+                        {
+                            continue;
+                        }
+
+                        if (!tokenToRules.TryGetValue(tok, out List<SearchRule>? list))
+                        {
+                            list = new List<SearchRule>();
+                            tokenToRules[tok] = list;
+                        }
+                        list.Add(r);
+                    }
+                }
+
+                var best = tokenToRules
+                    .Where(kv => kv.Value.Count >= 2)
+                    .OrderByDescending(kv => kv.Value.Count)
+                    .ThenByDescending(kv => kv.Key.Length)
+                    .ThenBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+                    .FirstOrDefault();
+
+                if (string.IsNullOrEmpty(best.Key))
+                {
+                    break;
+                }
+
+                List<SearchRule> chunk = best.Value
+                    .OrderByDescending(r => r.Urgent)
+                    .ThenBy(r => r.Slow)
+                    .ToList();
+
+                bool anyUrgent = chunk.Any(r => r.Urgent);
+                bool allSlow = !anyUrgent && chunk.All(r => r.Slow);
+                string slotKey = $"grp:{cat}/{sub}:{best.Key}";
+                slots.Add(new KeywordFetchSlot(
+                    SlotKey: slotKey,
+                    FetchQuery: best.Key,
+                    Category: cat,
+                    SubCategory: sub,
+                    Rules: chunk,
+                    Urgent: anyUrgent,
+                    Slow: allSlow,
+                    CoveredByFirehose: false));
+
+                HashSet<string> usedKeys = new HashSet<string>(chunk.Select(r => r.Key), StringComparer.OrdinalIgnoreCase);
+                remaining.RemoveAll(r => usedKeys.Contains(r.Key));
+            }
+
+            foreach (SearchRule solo in remaining)
+            {
+                slots.Add(new KeywordFetchSlot(
+                    SlotKey: solo.Key,
+                    FetchQuery: solo.Query,
+                    Category: solo.Category,
+                    SubCategory: solo.SubCategory,
+                    Rules: new[] { solo },
+                    Urgent: solo.Urgent,
+                    Slow: solo.Slow && !solo.Urgent,
+                    CoveredByFirehose: false));
+            }
+        }
+
+        return slots;
+    }
+
     // Smart per-category firehose timing (limit=30, normal non-DAGTOPPER ads only):
-    // - Urgent buckets (e.g. GPUs, MacBooks): NO quiet backoff -> ~60s daytime (~45s brisk, 30s overflow) and ~2 min (120s) at night.
+    // - Urgent buckets (e.g. GPUs, MacBooks): active ~45-60s, gentle quiet backoff 60s -> 80s -> 100s -> 120s
+    //   when 0 new ads arrive (snaps right back to 45-60s on first new ad), ~2 min (120s) at night.
     // - Normal buckets: ~60s active, backs off up to 3m (180s) when quiet, 5m (300s) at night.
     // - Slow-only buckets: 3-5m daytime, 8m (480s) at night.
     // - Overflow protection: based strictly on normal (non-DAGTOPPER) ads — if all normal ads (>= 5) are newer than watermark,
@@ -441,8 +692,20 @@ public class SearchScheduler
                 return 30;
             }
 
-            // No quiet backoff for urgent buckets: stay at ~60s even when quiet (~45s when brisk)
-            return normalNewCount >= 5 ? 45 : 60;
+            if (normalNewCount >= 5)
+            {
+                return 45;
+            }
+
+            if (quietFirstRun || normalNewCount > 0)
+            {
+                return 60;
+            }
+
+            // Gentle quiet backoff on urgent buckets (60 -> 80 -> 100 -> 120s) so quiet subcategories
+            // don't starve uncovered keyword searches; snaps back to 45-60s as soon as a new ad lands.
+            double prevUrg = previousWaitSeconds > 0 ? previousWaitSeconds : 60;
+            return Math.Min(120, Math.Max(60, prevUrg + 20));
         }
 
         if (allSlow)
@@ -536,18 +799,18 @@ public class SearchScheduler
             }
         }
 
-        foreach (SearchRule rule in rules)
+        List<KeywordFetchSlot> keywordSlots = PlanKeywordSlots(rules, fastCategoryMode, hotSubCategoryThreshold, blindFeedKeys);
+        foreach (KeywordFetchSlot slot in keywordSlots)
         {
-            bool covered = IsCoveredByFirehose(rule, coveredFeeds, fastCategoryMode);
-            if (covered)
+            if (slot.CoveredByFirehose)
             {
-                reqPerHour += rule.Slow && !rule.Urgent ? 0.3 : 0.75; // 1-2h (or 3-4h slow) safety sweep
+                reqPerHour += slot.Slow && !slot.Urgent ? 0.3 : 0.75; // 1-2h (or 3-4h slow) safety sweep
             }
-            else if (rule.Urgent)
+            else if (slot.Urgent)
             {
-                reqPerHour += 30.0; // ~2m cadence
+                reqPerHour += 24.0; // ~2.5m cadence
             }
-            else if (rule.Slow)
+            else if (slot.Slow)
             {
                 reqPerHour += 2.0;  // ~30m avg cadence
             }

@@ -647,6 +647,12 @@ public static class Filters
         return false;
     }
 
+    public static bool QueryHasFaultWords(string searchText)
+    {
+        CachedQueryTokens q = GetCachedQuery(searchText);
+        return q.CoreWords.Length < q.AllWords.Length;
+    }
+
     // Light title check for Marktplaats: every non-fault word in the search query must appear in the title.
     public static bool MatchesTitle(string searchText, string title)
     {
@@ -972,42 +978,47 @@ public static class Filters
         @"\b(?:originele?|stock|wraith|boxed?|standaard|meegeleverde)\b",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
-    private static readonly string[] ConsoleOrPhoneMarkers =
+    private static readonly string[] CpuOrMotherboardMarkers =
     {
-        "ps5", "ps4", "playstation", "xbox", "switch", "nintendo", "steam deck", "gameboy", "game boy",
-        "iphone", "galaxy s", "galaxy a", "pixel", "oneplus", "ipad", "airpods"
+        "ryzen", "core i3", "core i5", "core i7", "core i9", "core ultra", "processor",
+        "5600", "5700", "5800", "5900", "5950", "7500f", "7600", "7700", "7800", "7900", "7950",
+        "9600", "9700", "9800", "9900", "9950",
+        "12400", "12600", "12700", "12900", "13400", "13600", "13700", "13900", "14400", "14600", "14700", "14900",
+        "moederbord", "mainboard", "motherboard", "b450", "b550", "b650", "b850",
+        "x570", "x670", "x870", "z690", "z790", "am4", "am5", "lga1700", "lga1851"
     };
 
-    // Whether a listing priced between max and 1.5x max is worth fetching the full page to check for
-    // a hidden valuable bonus (e.g. "gratis moederbord" lower in the description). Excludes consoles,
-    // phones, cars, bikes, and whole PCs so we don't waste requests on ordinary market-priced listings.
+    // Whether a listing priced between max and 1.5x max is worth a speculative full-page fetch to
+    // look for a valuable bonus buried lower in the description (e.g. "gratis moederbord").
+    // Scoped strictly to CPU & motherboard searches so GPUs, consoles, phones, monitors, and whole PCs
+    // never burn request budget on market-priced listings. (Bonuses visible in title/snippet still work everywhere.)
     public static bool CanHaveHiddenValuableBonus(SearchRule rule)
     {
-        if (rule.IsCarRule || rule.Category is "356" or "820" or "445")
+        if (rule.IsCarRule || rule.SubCategory == 353 || rule.Category is "356" or "820" or "445")
         {
             return false;
         }
 
         string qLower = (rule.Query ?? "").ToLowerInvariant();
-        if (qLower == "")
+        if (qLower == "" || ComputerSearchMarkers.Any(m => HasWholeWord(qLower, m)))
         {
             return false;
         }
 
-        if (ComputerSearchMarkers.Any(m => HasWholeWord(qLower, m)))
+        if (rule.SubCategory == 343 || HasWholeWord(qLower, "cpu"))
         {
-            return false;
+            return true;
         }
 
-        foreach (string marker in ConsoleOrPhoneMarkers)
+        foreach (string marker in CpuOrMotherboardMarkers)
         {
             if (qLower.Contains(marker, StringComparison.Ordinal))
             {
-                return false;
+                return true;
             }
         }
 
-        return true;
+        return false;
     }
 
     private static readonly Regex BonusPrefixRegex = new Regex(

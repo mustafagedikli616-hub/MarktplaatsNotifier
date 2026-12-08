@@ -15,6 +15,8 @@ public class RequestLimiter
     private readonly object statsLock = new object();
     private readonly SemaphoreSlim singleLane = new SemaphoreSlim(1, 1);
     private readonly Queue<DateTime> recentRequests = new Queue<DateTime>();
+    private readonly Queue<(DateTime Utc, string Kind)> recentRequestsByKind = new Queue<(DateTime, string)>();
+    private readonly Queue<DateTime> recentBonusChecks = new Queue<DateTime>();
 
     private int maxRequestsPerHour = DefaultMaxRequestsPerHour;
     private int minDelayMs = 6000;
@@ -72,7 +74,7 @@ public class RequestLimiter
         }
     }
 
-    public void LogRequest()
+    public void LogRequest(string kind = "other")
     {
         lock (statsLock)
         {
@@ -80,6 +82,70 @@ public class RequestLimiter
             RolloverDayUnlocked(nowUtc);
             recentRequests.Enqueue(nowUtc);
             PruneRequestsUnlocked(nowUtc);
+            string normalizedKind = string.IsNullOrWhiteSpace(kind) ? "other" : kind.Trim().ToLowerInvariant();
+            recentRequestsByKind.Enqueue((nowUtc, normalizedKind));
+            PruneRequestsByKindUnlocked(nowUtc);
+        }
+    }
+
+    public Dictionary<string, int> GetHourlyBreakdown(DateTime? utcNowOverride = null)
+    {
+        Dictionary<string, int> counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        lock (statsLock)
+        {
+            DateTime nowUtc = utcNowOverride ?? DateTime.UtcNow;
+            PruneRequestsByKindUnlocked(nowUtc);
+            foreach (var (_, k) in recentRequestsByKind)
+            {
+                counts[k] = counts.GetValueOrDefault(k, 0) + 1;
+            }
+        }
+        return counts;
+    }
+
+    private void PruneRequestsByKindUnlocked(DateTime nowUtc)
+    {
+        DateTime cutoff = nowUtc.AddHours(-1);
+        while (recentRequestsByKind.Count > 0 && recentRequestsByKind.Peek().Utc < cutoff)
+        {
+            recentRequestsByKind.Dequeue();
+        }
+    }
+
+    // Rolling 1-hour cap on speculative detail-page fetches for ads priced between max and 1.5x max
+    // (checking for hidden valuable bonuses in the full description) so alert latency stays low.
+    public bool HasBonusPageBudget(int maxPerHour = 20, DateTime? utcNowOverride = null)
+    {
+        lock (statsLock)
+        {
+            DateTime nowUtc = utcNowOverride ?? DateTime.UtcNow;
+            PruneBonusChecksUnlocked(nowUtc);
+            return recentBonusChecks.Count < maxPerHour;
+        }
+    }
+
+    public bool TryConsumeBonusPageBudget(int maxPerHour = 20, DateTime? utcNowOverride = null)
+    {
+        lock (statsLock)
+        {
+            DateTime nowUtc = utcNowOverride ?? DateTime.UtcNow;
+            PruneBonusChecksUnlocked(nowUtc);
+            if (recentBonusChecks.Count >= maxPerHour)
+            {
+                return false;
+            }
+
+            recentBonusChecks.Enqueue(nowUtc);
+            return true;
+        }
+    }
+
+    private void PruneBonusChecksUnlocked(DateTime nowUtc)
+    {
+        DateTime cutoff = nowUtc.AddHours(-1);
+        while (recentBonusChecks.Count > 0 && recentBonusChecks.Peek() < cutoff)
+        {
+            recentBonusChecks.Dequeue();
         }
     }
 
