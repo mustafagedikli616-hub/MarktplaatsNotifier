@@ -670,7 +670,7 @@ public class SearchScheduler
     // phones, and cars use their exact 1.0x max so shop DAGTOPPERs above max are filtered out cleanly.
     public static bool UsesHardwareBonusHeadroom(SearchRule rule)
     {
-        if (rule.IsCarRule)
+        if (rule.IsCarRule || rule.SubCategory is 339 or 325 or 328 or 336)
         {
             return false;
         }

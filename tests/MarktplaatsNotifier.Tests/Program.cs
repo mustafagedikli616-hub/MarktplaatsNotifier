@@ -1798,7 +1798,12 @@ try
     });
     int macbookBucketMax = SearchScheduler.ComputeApiMaxPriceEuros(new[]
     {
-        (new SearchRule { Query = "macbook air m1", MaxPrice = 320, Category = "322", SubCategory = 322 }, 320)
+        (new SearchRule { Query = "macbook air m1", MaxPrice = 320, Category = "322", SubCategory = 325 }, 320)
+    });
+    int laptopBucketMax = SearchScheduler.ComputeApiMaxPriceEuros(new[]
+    {
+        (new SearchRule { Query = "legion rtx", MaxPrice = 500, Category = "322", SubCategory = 339 }, 500),
+        (new SearchRule { Query = "xps 15", MaxPrice = 650, Category = "322", SubCategory = 339 }, 650)
     });
     int monitorBucketMax = SearchScheduler.ComputeApiMaxPriceEuros(new[]
     {
@@ -1812,7 +1817,7 @@ try
     {
         (new SearchRule { Query = "gratis bureau", MaxPrice = 0, Category = "504" }, 0)
     });
-    Check("SearchScheduler builds PriceCents:0:max correctly (1.5x CPU/mobo/GPU; 1x desktops, MacBooks, monitors, consoles, cars)",
+    Check("SearchScheduler builds PriceCents:0:max correctly (1.5x CPU/mobo/GPU; 1x desktops, laptops, MacBooks, monitors, consoles, cars)",
         ps5BucketMax == 450 &&
         SearchScheduler.BuildPriceRangeQueryParam(ps5BucketMax) == "&attributeRanges[]=PriceCents:0:45000" &&
         cpuBucketMax == 300 &&
@@ -1820,6 +1825,7 @@ try
         gpuBucketMax == 300 &&
         desktopBucketMax == 600 &&
         macbookBucketMax == 320 &&
+        laptopBucketMax == 650 &&
         monitorBucketMax == 250 &&
         carRuleMax == 5000 &&
         SearchScheduler.BuildPriceRangeQueryParam(carRuleMax) == "&attributeRanges[]=PriceCents:0:500000" &&

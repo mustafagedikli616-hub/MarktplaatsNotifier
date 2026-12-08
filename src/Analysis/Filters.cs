@@ -1000,7 +1000,7 @@ public static class Filters
     // never burn request budget on market-priced listings. (Bonuses visible in title/snippet still work everywhere.)
     public static bool CanHaveHiddenValuableBonus(SearchRule rule)
     {
-        if (rule.IsCarRule || rule.SubCategory == 353 || rule.Category is "356" or "820" or "445")
+        if (rule.IsCarRule || rule.SubCategory is 353 or 339 or 325 or 328 or 336 || rule.Category is "356" or "820" or "445")
         {
             return false;
         }
