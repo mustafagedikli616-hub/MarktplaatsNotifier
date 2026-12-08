@@ -1956,13 +1956,19 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
         return Skip(earlyCarSkip, "other", $"Skipped ({earlyCarSkip}): {ad.Title}");
     }
 
+    bool earlyBonusBoost = false;
     if (!rule.IsCarRule)
     {
-        ad.BonusInfo = Filters.FindBundleBonus(ad.Title + "\n" + ad.Description, rule.Query);
+        ad.BonusInfo = Filters.FindBundleBonus(ad.Title + "\n" + ad.Description, rule.Query, out earlyBonusBoost);
     }
-    int earlyPriceLimit = (ad.BonusInfo != "" && effectiveMax > 0)
-        ? (int)Math.Ceiling(effectiveMax * 1.5)
-        : effectiveMax;
+    int bonusMax = effectiveMax > 0 ? (int)Math.Ceiling(effectiveMax * 1.5) : effectiveMax;
+    // For hardware/parts ads priced between max and 1.5x max, defer the price skip until after
+    // AddPageDetails so valuable extras buried lower in the full description (e.g. "gratis moederbord")
+    // are still caught without wasting requests on consoles/phones/cars or while throttled.
+    bool canDeferForHiddenBonus = isMarktplaats && effectiveMax > 0 &&
+                                  Filters.CanHaveHiddenValuableBonus(rule) &&
+                                  limiter.CurrentMaxRequestsPerHour >= 300;
+    int earlyPriceLimit = (earlyBonusBoost || canDeferForHiddenBonus) ? bonusMax : effectiveMax;
 
     if (ad.Price > earlyPriceLimit)
     {
@@ -2065,15 +2071,12 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
         return Skip(lateCarSkip, "other", $"Skipped ({lateCarSkip}): {ad.Title}");
     }
 
+    bool allowBonusBoost = false;
     if (!rule.IsCarRule)
     {
-        string fullBonus = Filters.FindBundleBonus(ad.Title + "\n" + ad.Description, rule.Query);
-        if (fullBonus != "")
-        {
-            ad.BonusInfo = fullBonus;
-        }
+        ad.BonusInfo = Filters.FindBundleBonus(ad.Title + "\n" + ad.Description, rule.Query, out allowBonusBoost);
     }
-    int priceLimit = (ad.BonusInfo != "" && effectiveMax > 0)
+    int priceLimit = (allowBonusBoost && effectiveMax > 0)
         ? (int)Math.Ceiling(effectiveMax * 1.5)
         : effectiveMax;
 

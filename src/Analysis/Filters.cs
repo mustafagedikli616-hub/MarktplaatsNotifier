@@ -949,25 +949,69 @@ public static class Filters
         return string.Join(" · ", signs);
     }
 
-    private static readonly (string Label, string[] Patterns, string[] QueryExcludeTokens)[] BonusComponents =
+    private static readonly (string Label, bool Valuable, string[] Patterns, string[] QueryExcludeTokens)[] BonusComponents =
     {
-        ("moederbord", new[] { "moederbord", "mainboard", "motherboard" }, new[] { "moederbord", "mainboard", "motherboard", "b450", "b550", "b650", "x570", "x670", "z690", "z790", "am4", "am5" }),
-        ("ram", new[] { "werkgeheugen", "ddr5", "ddr4", "ram" }, new[] { "ram", "werkgeheugen", "ddr4", "ddr5", "sodimm", "geheugen" }),
-        ("koeler", new[] { "waterkoeling", "cpu koeler", "cpu-koeler", "koeler", "aio" }, new[] { "koeler", "waterkoeling", "aio", "noctua" }),
-        ("voeding", new[] { "voeding", "psu" }, new[] { "voeding", "psu" }),
-        ("kast", new[] { "behuizing", "kast" }, new[] { "kast", "behuizing", "pc case" }),
-        ("ssd", new[] { "nvme", "ssd" }, new[] { "ssd", "nvme", "m.2" }),
-        ("processor", new[] { "processor", "cpu" }, new[] { "cpu", "processor", "ryzen", "core i", "5600", "5700", "5800", "7600", "7800", "9800", "12400", "12600", "12700", "13600", "13700", "14600", "14700" }),
-        ("videokaart", new[] { "videokaart", "gpu" }, new[] { "gpu", "videokaart", "rtx", "gtx", "rx ", "radeon", "geforce" }),
-        ("controller", new[] { "controllers", "controller" }, new[] { "controller", "dualsense", "joycon", "joy-con" }),
-        ("games", new[] { "spellen", "games" }, new[] { "game", "games", "spel", "spellen" }),
-        ("monitor", new[] { "monitor" }, new[] { "monitor", "odyssey", "ultragear", "ultrawide" }),
-        ("toetsenbord", new[] { "toetsenbord" }, new[] { "toetsenbord", "keyboard" }),
-        ("muis", new[] { "muis" }, new[] { "muis", "mouse" })
+        // Valuable extras -> 🎁 tag + 1.5x max price boost
+        ("moederbord", true, new[] { "moederbord", "mainboard", "motherboard" }, new[] { "moederbord", "mainboard", "motherboard", "b450", "b550", "b650", "x570", "x670", "z690", "z790", "am4", "am5" }),
+        ("ram", true, new[] { "werkgeheugen", "ddr5", "ddr4", "ram" }, new[] { "ram", "werkgeheugen", "ddr4", "ddr5", "sodimm", "geheugen" }),
+        ("ssd", true, new[] { "nvme", "ssd" }, new[] { "ssd", "nvme", "m.2" }),
+        ("videokaart", true, new[] { "videokaart", "gpu" }, new[] { "gpu", "videokaart", "rtx", "gtx", "rx ", "radeon", "geforce" }),
+        ("voeding", true, new[] { "voeding", "psu" }, new[] { "voeding", "psu" }),
+        ("monitor", true, new[] { "monitor" }, new[] { "monitor", "odyssey", "ultragear", "ultrawide" }),
+        ("processor", true, new[] { "processor", "cpu" }, new[] { "cpu", "processor", "ryzen", "core i", "5600", "5700", "5800", "7600", "7800", "9800", "12400", "12600", "12700", "13600", "13700", "14600", "14700" }),
+        // Small extras -> 🎁 tag only, no max price boost
+        ("koeler", false, new[] { "waterkoeling", "cpu koeler", "cpu-koeler", "koeler", "aio" }, new[] { "koeler", "waterkoeling", "aio", "noctua" }),
+        ("kast", false, new[] { "behuizing", "kast" }, new[] { "kast", "behuizing", "pc case" }),
+        ("controller", false, new[] { "controllers", "controller" }, new[] { "controller", "dualsense", "joycon", "joy-con" }),
+        ("games", false, new[] { "spellen", "games" }, new[] { "game", "games", "spel", "spellen" }),
+        ("toetsenbord", false, new[] { "toetsenbord" }, new[] { "toetsenbord", "keyboard" }),
+        ("muis", false, new[] { "muis" }, new[] { "muis", "mouse" })
     };
 
+    private static readonly Regex StockCoolerRegex = new Regex(
+        @"\b(?:originele?|stock|wraith|boxed?|standaard|meegeleverde)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly string[] ConsoleOrPhoneMarkers =
+    {
+        "ps5", "ps4", "playstation", "xbox", "switch", "nintendo", "steam deck", "gameboy", "game boy",
+        "iphone", "galaxy s", "galaxy a", "pixel", "oneplus", "ipad", "airpods"
+    };
+
+    // Whether a listing priced between max and 1.5x max is worth fetching the full page to check for
+    // a hidden valuable bonus (e.g. "gratis moederbord" lower in the description). Excludes consoles,
+    // phones, cars, bikes, and whole PCs so we don't waste requests on ordinary market-priced listings.
+    public static bool CanHaveHiddenValuableBonus(SearchRule rule)
+    {
+        if (rule.IsCarRule || rule.Category is "356" or "820" or "445")
+        {
+            return false;
+        }
+
+        string qLower = (rule.Query ?? "").ToLowerInvariant();
+        if (qLower == "")
+        {
+            return false;
+        }
+
+        if (ComputerSearchMarkers.Any(m => HasWholeWord(qLower, m)))
+        {
+            return false;
+        }
+
+        foreach (string marker in ConsoleOrPhoneMarkers)
+        {
+            if (qLower.Contains(marker, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     private static readonly Regex BonusPrefixRegex = new Regex(
-        @"(?:\b(?:inclusief|incl\.?|met|gratis|cadeau|kado|extra|plus)\b|\+)\s*(?:(?:een|de|het|ook|nog|extra|nieuwe|goede|originele|stock|\d+x?)\s+){0,3}(?<rest>[a-z0-9][a-z0-9\-\s/+]{1,48})",
+        @"(?:\b(?:inclusief|incl\.?|met|gratis|cadeau|kado|extra|plus)\b|\+)\s*(?:(?:een|de|het|ook|nog|extra|nieuwe|goede|originele|stock|wraith|\d+x?)\s+){0,3}(?<rest>[a-z0-9][a-z0-9\-\s/+]{1,48})",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly Regex BonusSuffixRegex = new Regex(
@@ -988,13 +1032,21 @@ public static class Filters
         "gekregen", "gehad", "gekocht", "gedaan", "gegeven", "tip", "doen", "op", "te", "voor", "als",
         "doos", "bon", "factuur", "garantie", "kabel", "kabels", "boekje", "handleiding", "stroomkabel",
         "af", "thuis", "proberen", "kijken", "bieden", "info", "advies", "hulp", "check",
-        "erbij", "bij", "mee", "van", "een", "het", "de", "ook", "nog", "wel", "niet", "geen"
+        "erbij", "bij", "mee", "van", "een", "het", "de", "ook", "nog", "wel", "niet", "geen",
+        "originele", "stock", "wraith", "box", "boxed"
     };
 
-    // Detects bundle/freebie extras in title or description (e.g. "inclusief moederbord", "met ram en voeding",
-    // "koeler erbij", "gratis games") so callers can raise max price by 1.5x and highlight the bonus.
-    public static string FindBundleBonus(string description, string searchQuery = "")
+    // Detects bundle/freebie extras in title or description.
+    public static string FindBundleBonus(string description, string searchQuery = "") =>
+        FindBundleBonus(description, searchQuery, out _);
+
+    // Splits bonuses into two tiers:
+    // - Valuable extras (moederbord, RAM, SSD, videokaart, voeding, monitor, processor) -> 🎁 tag + allowPriceBoost = true (1.5x limit)
+    // - Small extras (koeler, kast, controller, games, toetsenbord, muis, generic freebies) -> 🎁 tag only, allowPriceBoost = false
+    // Stock/boxed/Wraith coolers are ignored completely.
+    public static string FindBundleBonus(string description, string searchQuery, out bool allowPriceBoost)
     {
+        allowPriceBoost = false;
         if (string.IsNullOrWhiteSpace(description))
         {
             return "";
@@ -1004,6 +1056,7 @@ public static class Filters
         string qLower = (searchQuery ?? "").ToLowerInvariant();
         bool isWholeComputerSearch = qLower != "" && ComputerSearchMarkers.Any(m => HasWholeWord(qLower, m));
         List<string> found = new List<string>();
+        bool hasValuable = false;
 
         bool IsQueryItem(string label, string[] queryExcludes)
         {
@@ -1034,14 +1087,18 @@ public static class Filters
             return BonusNegationTailRegex.IsMatch(before);
         }
 
-        void TryAddComponent(string textFragment, int matchStartIndex)
+        void TryAddComponent(string textFragment, int matchStartIndex, int matchLength)
         {
             if (IsNegatedBefore(matchStartIndex))
             {
                 return;
             }
 
-            foreach (var (label, patterns, queryExcludes) in BonusComponents)
+            int ctxStart = Math.Max(0, matchStartIndex - 20);
+            int ctxEnd = Math.Min(lower.Length, matchStartIndex + matchLength + 20);
+            string localContext = lower.Substring(ctxStart, ctxEnd - ctxStart);
+
+            foreach (var (label, valuable, patterns, queryExcludes) in BonusComponents)
             {
                 if (found.Contains(label) || IsQueryItem(label, queryExcludes))
                 {
@@ -1050,11 +1107,23 @@ public static class Filters
 
                 foreach (string pat in patterns)
                 {
-                    if (HasWholeWord(textFragment, pat))
+                    if (!HasWholeWord(textFragment, pat))
                     {
-                        found.Add(label);
+                        continue;
+                    }
+
+                    // Ignore stock/boxed/Wraith coolers (standard CPU box contents, not a real extra)
+                    if (label == "koeler" && pat != "waterkoeling" && pat != "aio" && StockCoolerRegex.IsMatch(localContext))
+                    {
                         break;
                     }
+
+                    found.Add(label);
+                    if (valuable)
+                    {
+                        hasValuable = true;
+                    }
+                    break;
                 }
             }
         }
@@ -1068,21 +1137,22 @@ public static class Filters
             if (negSplit >= 0) rest = rest.Substring(0, negSplit);
             int exclSplit = rest.IndexOf(" excl", StringComparison.Ordinal);
             if (exclSplit >= 0) rest = rest.Substring(0, exclSplit);
-            TryAddComponent(rest, m.Index);
+            TryAddComponent(rest, m.Index, m.Length);
         }
 
         // 2. Suffix patterns: "moederbord erbij", "koeler gratis", "voeding cadeau", "ram meegeleverd"
         foreach (Match m in BonusSuffixRegex.Matches(lower))
         {
-            TryAddComponent(m.Groups["item"].Value, m.Index);
+            TryAddComponent(m.Groups["item"].Value, m.Index, m.Length);
         }
 
         if (found.Count > 0)
         {
+            allowPriceBoost = hasValuable;
             return string.Join(" + ", found.Take(3)) + " erbij";
         }
 
-        // 3. Fallback for explicit "gratis <item>" / "cadeau <item>" when not a cliché like "gratis verzending" / "cadeau gekregen"
+        // 3. Fallback for explicit "gratis <item>" / "cadeau <item>" (tag only, never boosts max price)
         foreach (Match m in GenericGratisBonusRegex.Matches(lower))
         {
             if (IsNegatedBefore(m.Index))
@@ -1101,6 +1171,12 @@ public static class Filters
                 rawItem = words[0];
             }
             if (rawItem.Length < 3 || NonBonusWords.Contains(rawItem))
+            {
+                continue;
+            }
+            // Ignore stock coolers here too
+            if (rawItem.Contains("koeler", StringComparison.Ordinal) &&
+                StockCoolerRegex.IsMatch(lower.Substring(Math.Max(0, m.Index - 15), Math.Min(lower.Length - Math.Max(0, m.Index - 15), m.Length + 30))))
             {
                 continue;
             }

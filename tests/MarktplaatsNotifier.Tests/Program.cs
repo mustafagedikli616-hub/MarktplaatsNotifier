@@ -1442,7 +1442,7 @@ try
         addSlowMsg.Contains("slow") &&
         loadedSlow != null && loadedSlow.Slow && !loadedSlow.Urgent && loadedSlow.Tier == "slow" &&
         slowDirectSec >= 700 && slowDirectSec <= 1150 &&
-        slowFhSec >= 5700 && slowFhSec <= 8700 &&
+        slowFhSec >= 8500 && slowFhSec <= 13200 &&
         ebaySlowWait.TotalSeconds == 180 &&
         firstPick == "urgent item" && secondPick == "normal item" && thirdPick == "slow item");
 
@@ -1557,12 +1557,16 @@ try
     Check("Telegram sspd callback switches existing search between Urgent, Slow, and Normal directly",
         nowUrgent && nowSlow && nowNormal);
 
-    // 19.3 Bonus detector (Filters.FindBundleBonus) + Telegram 🎁 Bonus line
-    string bonusMobo = Filters.FindBundleBonus("Ryzen 5 5600 inclusief moederbord en 16gb ram", "ryzen 5 5600");
-    string bonusCooler = Filters.FindBundleBonus("i7-12700k, koeler erbij", "i7 12700k");
-    string bonusNegated = Filters.FindBundleBonus("Ryzen 5 5600 zonder koeler en geen moederbord", "ryzen 5 5600");
-    string bonusCliche = Filters.FindBundleBonus("PS5 cadeau gekregen, gratis verzending, doos erbij", "ps5");
-    string bonusPcSpecs = Filters.FindBundleBonus("Game PC met 16GB RAM, voeding en moederbord", "game pc");
+    // 19.3 Bonus detector (valuable vs small extras, stock cooler skip, hidden-bonus page fetch eligibility) + Telegram 🎁 Bonus line
+    string bonusMobo = Filters.FindBundleBonus("13600KF, gratis moederbord erbij", "i5 13600k", out bool moboBoost);
+    string bonusMoboRam = Filters.FindBundleBonus("Ryzen 5 5600 inclusief moederbord en 16gb ram", "ryzen 5 5600", out bool moboRamBoost);
+    string bonusPs5Small = Filters.FindBundleBonus("PS5 disc met 2 controllers en 3 games", "ps5", out bool ps5Boost);
+    string bonusXboxSmall = Filters.FindBundleBonus("Xbox Series X met controller en kabels", "xbox series x", out bool xboxBoost);
+    string bonusStockCooler = Filters.FindBundleBonus("5600 met originele Wraith koeler in doos", "ryzen 5 5600", out bool stockCoolerBoost);
+    string bonusAftermarketCooler = Filters.FindBundleBonus("i7-12700k, Noctua koeler erbij", "i7 12700k", out bool coolerBoost);
+    string bonusNegated = Filters.FindBundleBonus("Ryzen 5 5600 zonder koeler en geen moederbord", "ryzen 5 5600", out bool negBoost);
+    string bonusCliche = Filters.FindBundleBonus("PS5 cadeau gekregen, gratis verzending, doos erbij", "ps5", out _);
+    string bonusPcSpecs = Filters.FindBundleBonus("Game PC met 16GB RAM, voeding en moederbord", "game pc", out _);
     string bonusBody = Telegram.BuildListingMessageBody(new Listing
     {
         Title = "Ryzen 5 5600",
@@ -1573,12 +1577,19 @@ try
         MatchedSearch = "ryzen 5 5600",
         BonusInfo = "moederbord erbij"
     }, "", dutch: false);
-    Check("Filters.FindBundleBonus catches hardware extras, ignores negations/clichés/PC specs, and formats alert line",
-        bonusMobo.Contains("moederbord") && bonusMobo.Contains("ram") &&
-        bonusCooler == "koeler erbij" &&
-        bonusNegated == "" &&
+    Check("Filters.FindBundleBonus boosts only valuable extras, tags-only small extras, skips stock/Wraith coolers, and scopes speculative fetches",
+        bonusMobo == "moederbord erbij" && moboBoost &&
+        bonusMoboRam.Contains("moederbord") && bonusMoboRam.Contains("ram") && moboRamBoost &&
+        bonusPs5Small.Contains("controller") && bonusPs5Small.Contains("games") && !ps5Boost &&
+        bonusXboxSmall == "controller erbij" && !xboxBoost &&
+        bonusStockCooler == "" && !stockCoolerBoost &&
+        bonusAftermarketCooler == "koeler erbij" && !coolerBoost &&
+        bonusNegated == "" && !negBoost &&
         bonusCliche == "" &&
         bonusPcSpecs == "" &&
+        Filters.CanHaveHiddenValuableBonus(new SearchRule { Query = "i5 13600k", Category = "322", SubCategory = 343 }) &&
+        !Filters.CanHaveHiddenValuableBonus(new SearchRule { Query = "ps5", Category = "356", SubCategory = 2954 }) &&
+        !Filters.CanHaveHiddenValuableBonus(new SearchRule { Query = "game pc", Category = "322" }) &&
         bonusBody.Contains("🎁") && bonusBody.Contains("moederbord erbij"));
 
     // 19.4 eBay Auctions-only mode: SearchList flag, fetch slots, URL, JSON parse, Telegram display & 10m reminder

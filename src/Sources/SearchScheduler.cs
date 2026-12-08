@@ -140,9 +140,10 @@ public class SearchScheduler
     private const double SlowStartSeconds = 900;       // 15 min
     private const double SlowMaxSeconds = 3600;        // 60 min
     private const double NightMinSeconds = 600;        // 10 min
-    private const double FirehoseBackupMinSeconds = 3600; // 60 min (1h) safety sweep
-    private const double FirehoseBackupMaxSeconds = 7200; // 120 min (2h) safety sweep
-    private const double SlowFirehoseBackupSeconds = 7200; // 120 min safety sweep for slow tier
+    private const double FirehoseBackupMinSeconds = 3600;       // 1h safety sweep
+    private const double FirehoseBackupMaxSeconds = 7200;       // 2h safety sweep
+    private const double SlowFirehoseBackupMinSeconds = 10800;  // 3h safety sweep for slow tier
+    private const double SlowFirehoseBackupMaxSeconds = 14400;  // 4h safety sweep for slow tier
 
     private readonly object syncLock = new object();
     private readonly Dictionary<string, DateTime> nextCheck =
@@ -206,7 +207,7 @@ public class SearchScheduler
                 // Spread initial backup checks across ~10 min to ~55 min so startup doesn't hammer Marktplaats
                 double delaySec = ApplyJitter(600 + (idx % 45) * 60);
                 nextCheck[key] = DateTime.Now.AddSeconds(delaySec);
-                waitSeconds[key] = rule.Slow ? SlowFirehoseBackupSeconds : FirehoseBackupMinSeconds;
+                waitSeconds[key] = rule.Slow ? SlowFirehoseBackupMinSeconds : FirehoseBackupMinSeconds;
                 idx++;
             }
         }
@@ -244,7 +245,21 @@ public class SearchScheduler
                 double wait;
                 if (slow && !urgent)
                 {
-                    wait = SlowFirehoseBackupSeconds;
+                    if (!waitSeconds.TryGetValue(search, out double prevSlow))
+                    {
+                        wait = SlowFirehoseBackupMinSeconds;
+                    }
+                    else
+                    {
+                        wait = foundNew
+                            ? SlowFirehoseBackupMinSeconds
+                            : Math.Min(SlowFirehoseBackupMaxSeconds, Math.Max(SlowFirehoseBackupMinSeconds, prevSlow * 1.25));
+                    }
+
+                    if (night)
+                    {
+                        wait = SlowFirehoseBackupMaxSeconds;
+                    }
                 }
                 else
                 {
@@ -526,7 +541,7 @@ public class SearchScheduler
             bool covered = IsCoveredByFirehose(rule, coveredFeeds, fastCategoryMode);
             if (covered)
             {
-                reqPerHour += rule.Slow && !rule.Urgent ? 0.5 : 0.75; // 1-2h (or 2h slow) safety sweep
+                reqPerHour += rule.Slow && !rule.Urgent ? 0.3 : 0.75; // 1-2h (or 3-4h slow) safety sweep
             }
             else if (rule.Urgent)
             {
