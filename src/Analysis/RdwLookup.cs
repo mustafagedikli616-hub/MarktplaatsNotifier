@@ -276,6 +276,28 @@ public static class RdwLookup
         }
     }
 
+    private static readonly HashSet<string> GenericModelTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "tdi", "tsi", "tfsi", "gti", "gte", "rs", "gt", "pro", "van", "com", "eco", "air", "sport",
+        "auto", "car", "hybrid", "hybride", "plus", "line", "max", "touring", "avant", "sedan",
+        "hatchback", "station", "cabrio", "coupe", "estate", "variant", "sw", "alltrack", "cross",
+        "electric", "elektro", "ev", "phev", "amg", "sline", "business", "edition", "comfort",
+        "highline", "trendline", "comfortline", "life", "style", "active", "dynamic", "executive",
+        "pure", "tech", "blue", "motion", "start", "stop", "dsg", "automaat", "handgeschakeld",
+        "benzine", "diesel", "lpg", "4x4", "awd", "fwd", "rwd", "quattro", "4matic", "xdrive",
+        "deurs", "personen", "combi", "limousine", "mpv", "suv", "bus", "bestel", "pick", "up"
+    };
+
+    private static bool ContainsWholeWord(string text, string word)
+    {
+        if (string.IsNullOrEmpty(word))
+        {
+            return false;
+        }
+
+        return Regex.IsMatch(text, @"(?<![a-z0-9])" + Regex.Escape(word) + @"(?![a-z0-9])", RegexOptions.IgnoreCase);
+    }
+
     public static string CheckTitleAgainstRdw(string adTitle, string rdwBrand, string rdwModel)
     {
         if (string.IsNullOrWhiteSpace(adTitle) || string.IsNullOrWhiteSpace(rdwBrand))
@@ -286,20 +308,42 @@ public static class RdwLookup
         string lowerTitle = adTitle.ToLowerInvariant();
         string normBrand = rdwBrand.Trim().ToUpperInvariant();
 
-        // Check if the RDW brand (or known alias like VW for VOLKSWAGEN) appears in the title
-        bool brandMatches = lowerTitle.Contains(rdwBrand.ToLowerInvariant(), StringComparison.Ordinal);
+        // Check if the RDW brand (or known alias like VW for VOLKSWAGEN) appears as a whole word in the title
+        bool brandMatches = ContainsWholeWord(lowerTitle, rdwBrand.Trim());
         if (!brandMatches && BrandAliases.TryGetValue(normBrand, out string[]? aliases))
         {
-            brandMatches = aliases.Any(a => lowerTitle.Contains(a, StringComparison.Ordinal));
+            brandMatches = aliases.Any(a => ContainsWholeWord(lowerTitle, a));
         }
 
-        // Also check if the title mentions the RDW model name (e.g. "Golf 1.4 TSI" without writing "Volkswagen")
+        // If the title explicitly names a DIFFERENT known car brand and does NOT mention the RDW brand, flag mismatch
+        if (!brandMatches)
+        {
+            foreach (var kv in BrandAliases)
+            {
+                if (kv.Key.Equals(normBrand, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (kv.Value.Any(a => ContainsWholeWord(lowerTitle, a)))
+                {
+                    return $"Plate belongs to {rdwBrand} {rdwModel} (doesn't match ad title!)";
+                }
+            }
+        }
+
+        // Also check if the title mentions a distinctive RDW model token (e.g. "Golf 1.4 TSI" without writing "Volkswagen")
         bool modelMatches = false;
-        if (!string.IsNullOrWhiteSpace(rdwModel))
+        if (!brandMatches && !string.IsNullOrWhiteSpace(rdwModel))
         {
             foreach (string token in rdwModel.ToLowerInvariant().Split(new[] { ' ', '-', '/' }, StringSplitOptions.RemoveEmptyEntries))
             {
-                if (token.Length >= 3 && lowerTitle.Contains(token, StringComparison.Ordinal))
+                if (token.Length < 3 || GenericModelTokens.Contains(token) || token.All(c => char.IsDigit(c) || c == '.'))
+                {
+                    continue;
+                }
+
+                if (ContainsWholeWord(lowerTitle, token))
                 {
                     modelMatches = true;
                     break;

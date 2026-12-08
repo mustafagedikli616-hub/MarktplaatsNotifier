@@ -186,7 +186,8 @@ public static class EventLog
         return records;
     }
 
-    // Looks up metadata for a previously sent alert ID from recent JSONL logs (fallback for feedback buttons after restart)
+    // Looks up metadata for a previously sent alert ID from recent JSONL logs (fallback for feedback buttons after restart).
+    // Scans files newest-first and pre-filters raw lines before JSON parsing so Telegram callbacks never stall.
     public static (string Title, string Search, double Price, int Category, string Source)? FindRecentSent(string itemId, int days = 14)
     {
         if (string.IsNullOrWhiteSpace(itemId))
@@ -194,28 +195,82 @@ public static class EventLog
             return null;
         }
 
-        List<EventRecord> recent = ReadRecent(days);
-        for (int i = recent.Count - 1; i >= 0; i--)
+        days = Math.Clamp(days, 1, 60);
+        string? dir;
+        lock (WriteLock)
         {
-            EventRecord rec = recent[i];
-            if (rec.Type != "sent")
+            dir = folder;
+        }
+        if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
+        {
+            return null;
+        }
+
+        for (int i = 0; i < days; i++)
+        {
+            string file = Path.Combine(dir, $"{DateTime.Now.AddDays(-i):yyyy-MM-dd}.jsonl");
+            if (!File.Exists(file))
             {
                 continue;
             }
 
-            string id = ReadStr(rec.Data, "id");
-            if (!id.Equals(itemId, StringComparison.OrdinalIgnoreCase))
+            string[] lines;
+            try
+            {
+                lock (WriteLock)
+                {
+                    lines = File.ReadAllLines(file);
+                }
+            }
+            catch
             {
                 continue;
             }
 
-            return (
-                ReadStr(rec.Data, "title"),
-                ReadStr(rec.Data, "search"),
-                ReadDouble(rec.Data, "price"),
-                ReadInt(rec.Data, "category"),
-                ReadStr(rec.Data, "source")
-            );
+            for (int j = lines.Length - 1; j >= 0; j--)
+            {
+                string line = lines[j];
+                if (line.Length == 0 ||
+                    !line.Contains("\"sent\"", StringComparison.Ordinal) ||
+                    !line.Contains(itemId, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    using JsonDocument doc = JsonDocument.Parse(line);
+                    JsonElement root = doc.RootElement;
+                    if (!root.TryGetProperty("type", out JsonElement tEl) ||
+                        tEl.ValueKind != JsonValueKind.String ||
+                        !string.Equals(tEl.GetString(), "sent", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    if (!root.TryGetProperty("data", out JsonElement dataEl))
+                    {
+                        continue;
+                    }
+
+                    string id = ReadStr(dataEl, "id");
+                    if (!id.Equals(itemId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    return (
+                        ReadStr(dataEl, "title"),
+                        ReadStr(dataEl, "search"),
+                        ReadDouble(dataEl, "price"),
+                        ReadInt(dataEl, "category"),
+                        ReadStr(dataEl, "source")
+                    );
+                }
+                catch
+                {
+                }
+            }
         }
 
         return null;

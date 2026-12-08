@@ -19,6 +19,7 @@ public partial class CommandHandler
         new { command = "budget", description = "Set or view flip budget" },
         new { command = "searchstats", description = "Silent searches (14d+) with delete buttons" },
         new { command = "tuneup", description = "Run weekly report & tune-up suggestions" },
+        new { command = "cars", description = "Car search settings (brand, price, km, fuel, APK/NAP)" },
         new { command = "settings", description = "Settings, language, filters" },
         new { command = "pause", description = "Pause or snooze notifications" },
         new { command = "export", description = "Export recent event logs as .zip (owner)" },
@@ -53,6 +54,9 @@ public partial class CommandHandler
                     break;
                 case "settings":
                     await SendSettingsMenu(messageId);
+                    break;
+                case "cars":
+                    await SendCarsMenu(messageId);
                     break;
                 case "ai":
                     await SendAiMenu(messageId);
@@ -230,7 +234,8 @@ public partial class CommandHandler
             new[]
             {
                 Telegram.CallbackButton(L("💰 Flips & Profit", "💰 Flips & Winst"), "flip:home"),
-                Telegram.CallbackButton(L("🎁 Starter Packs", "🎁 Startpakketten"), "menu:packs")
+                Telegram.CallbackButton(L("🚗 Cars", "🚗 Auto's"), "menu:cars"),
+                Telegram.CallbackButton(L("🎁 Packs", "🎁 Pakketten"), "menu:packs")
             },
             new[]
             {
@@ -319,7 +324,7 @@ public partial class CommandHandler
             "• Reply <code>watch 80</code>, <code>bought 50</code>, or <code>block</code> on any listing\n" +
             "• Send a <code>.zip</code> backup or <code>searches.txt</code> to restore\n\n" +
             "<b>All commands</b>\n" +
-            "/menu · /add · /list · /find · /price · /watchlist · /stale · /stats · /searchstats\n" +
+            "/menu · /add · /list · /find · /cars · /price · /watchlist · /stale · /stats · /searchstats\n" +
             "/settings · /ai · /block · /profit · /budget · /tuneup · /today · /backup\n" +
             "/pause · /snooze 2h · /resume · /status · /test\n" +
             ownerExtra;

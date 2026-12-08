@@ -72,6 +72,9 @@ public class Listing
     public string CategoryName { get; set; } = "";
     public string FaultReason { get; set; } = "";
     public string ScamWarning { get; set; } = "";
+    public string BonusInfo { get; set; } = "";
+    public bool IsAuction { get; set; } = false;
+    public DateTime AuctionEndsAtUtc { get; set; } = DateTime.MinValue;
     public bool OverBudget { get; set; } = false;
     public double UserBudget { get; set; } = 0;
     public string AiVerdict { get; set; } = "";

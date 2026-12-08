@@ -319,9 +319,17 @@ public class Telegram
         string replyMarkup = ListingButtons(fullUrl, ad.Id, isWatched, dutch, ad.Source);
 
         bool silent = night && alert == "";
-        int plainLength = PlainTextLength(message);
+        string photoCaption = message;
+        if (ad.Photo != "" && PlainTextLength(photoCaption) > MaxCaptionLength)
+        {
+            photoCaption = BuildListingMessageBody(ad, alert, dutch, aiPending, maxDescriptionLength: 60);
+        }
+        if (ad.Photo != "" && PlainTextLength(photoCaption) > MaxCaptionLength)
+        {
+            photoCaption = BuildListingMessageBody(ad, alert, dutch, aiPending, maxDescriptionLength: 0);
+        }
 
-        if (ad.Photo != "" && plainLength <= MaxCaptionLength)
+        if (ad.Photo != "" && PlainTextLength(photoCaption) <= MaxCaptionLength)
         {
             try
             {
@@ -329,7 +337,7 @@ public class Telegram
                 {
                     ["chat_id"] = chatId,
                     ["photo"] = ad.Photo,
-                    ["caption"] = message,
+                    ["caption"] = photoCaption,
                     ["parse_mode"] = "HTML",
                     ["reply_markup"] = replyMarkup
                 };
@@ -418,9 +426,12 @@ public class Telegram
         }
 
         StringBuilder sb = new StringBuilder();
+        bool isCheckSellerAlert = alert.Contains("CHECK SELLER", StringComparison.OrdinalIgnoreCase);
         if (alert != "")
         {
-            sb.Append($"🚨 <b>{Encode(alert)}</b> 🚨\n\n");
+            sb.Append(alert.StartsWith("⚠", StringComparison.Ordinal)
+                ? $"<b>{Encode(alert)}</b>\n\n"
+                : $"🚨 <b>{Encode(alert)}</b> 🚨\n\n");
         }
 
         string sourceHeader = ad.Source.ToLowerInvariant() switch
@@ -429,6 +440,7 @@ public class Telegram
             "2dehands.be" => "🇧🇪 <b>2dehands.be</b>\n",
             "coolblue tweedekans" => "🔵 <b>Coolblue Tweedekans</b>\n",
             "vinted" => "🛍️ <b>Vinted</b>" + (ad.CountryCode != "" ? $" ({Encode(ad.CountryCode)})" : "") + "\n",
+            "ebay.de" when ad.IsAuction => "🔨 <b>eBay.de Auction</b>\n",
             "ebay.de" => "🇩🇪 <b>eBay.de</b>\n",
             _ => ""
         };
@@ -459,7 +471,9 @@ public class Telegram
                 : $"⚠️ <b>Fallback parse{note}</b> — verify price on site\n");
         }
 
-        if (ad.Price > 0 && ad.TypicalPrice > 0 && !ad.UsedFallbackParse && !ad.LikelyBusiness && ad.SellerType != "TRADER" && !Filters.IsRiskyNewAccount(ad) && !ad.CrossSellerRepost)
+        if (ad.Price > 0 && ad.TypicalPrice > 0 && !ad.UsedFallbackParse && !ad.LikelyBusiness &&
+            ad.SellerType != "TRADER" && !Filters.IsRiskyNewAccount(ad) && !ad.CrossSellerRepost &&
+            !isCheckSellerAlert && !Filters.IsTooGoodToBeTrue(ad))
         {
             int pctUnder = (int)Math.Round((ad.TypicalPrice - ad.Price) / ad.TypicalPrice * 100);
             if (pctUnder >= 30)
@@ -479,6 +493,25 @@ public class Telegram
             sb.Append($" · 🏷️ {Encode(ad.Condition)}");
         }
         sb.Append('\n');
+
+        if (ad.IsAuction && ad.AuctionEndsAtUtc > DateTime.MinValue)
+        {
+            DateTime localEnd = ad.AuctionEndsAtUtc.ToLocalTime();
+            TimeSpan left = ad.AuctionEndsAtUtc - DateTime.UtcNow;
+            string leftText = left.TotalMinutes <= 0
+                ? (dutch ? "afgelopen" : "ended")
+                : (left.TotalHours >= 1
+                    ? $"{(int)left.TotalHours}h {left.Minutes}m" + (dutch ? " resterend" : " left")
+                    : $"{Math.Max(1, (int)Math.Ceiling(left.TotalMinutes))}m" + (dutch ? " resterend" : " left"));
+            sb.Append(dutch
+                ? $"⏳ Eindigt om <b>{localEnd:HH:mm}</b> ({leftText})\n"
+                : $"⏳ Ends at <b>{localEnd:HH:mm}</b> ({leftText})\n");
+        }
+
+        if (ad.BonusInfo != "")
+        {
+            sb.Append($"🎁 <b>Bonus:</b> {Encode(ad.BonusInfo)}\n");
+        }
 
         string carLine = ad.FormatCarSummaryLine();
         if (carLine != "")
@@ -575,6 +608,14 @@ public class Telegram
         {
             string rev = ad.SellerReviewCount >= 0 ? $" ({ad.SellerReviewCount})" : "";
             sb.Append($" · ⭐ {ad.SellerRating.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)}{rev}");
+        }
+        else if (ad.SellerReviewCount >= 0)
+        {
+            sb.Append($" · {ad.SellerReviewCount} reviews");
+        }
+        else if (ad.SellerYears == 0)
+        {
+            sb.Append(" · 0 reviews");
         }
         if (ad.SellerYears >= 0)
         {

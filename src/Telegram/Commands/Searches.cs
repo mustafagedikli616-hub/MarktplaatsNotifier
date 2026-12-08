@@ -170,6 +170,11 @@ public partial class CommandHandler
     }
     private async Task HandleStepInput(string text)
     {
+        if (await TryHandleCarStepInput(text))
+        {
+            return;
+        }
+
         if (step == "add_search")
         {
             if (MarktplaatsUrlParser.IsMarktplaatsSearchUrl(text))
@@ -799,7 +804,8 @@ public partial class CommandHandler
         if (rule.Locked) extraFlags.Add("lock");
         if (rule.Vinted) extraFlags.Add("vinted");
         if (rule.Tweedehands) extraFlags.Add("2dehands");
-        if (rule.Ebay) extraFlags.Add("ebay");
+        if (rule.Ebay && !rule.EbayAuction) extraFlags.Add("ebay");
+        if (rule.EbayAuction) extraFlags.Add(rule.EbayAuctionHours > 0 ? $"auction={rule.EbayAuctionHours}h" : "auction");
         if (rule.MaxKm > 0) extraFlags.Add($"maxkm={rule.MaxKm}");
         if (rule.MaxMileage > 0) extraFlags.Add($"maxmileage={rule.MaxMileage}");
         if (rule.MinYear > 0) extraFlags.Add($"minyear={rule.MinYear}");
@@ -816,7 +822,11 @@ public partial class CommandHandler
             sb.Append($"\n🎯 Intent: <i>{Encode(rule.Intent)}</i>");
         }
 
-        string markup = Telegram.InlineKeyboard(new[]
+        string speedBtnLabel = rule.Urgent
+            ? L("⚡ Speed: Urgent 🚨", "⚡ Snelheid: Urgent 🚨")
+            : (rule.Slow ? L("⚡ Speed: Slow 🐢", "⚡ Snelheid: Slow 🐢") : L("⚡ Speed: Normal ⚖️", "⚡ Snelheid: Normal ⚖️"));
+
+        List<object[]> detailRows = new List<object[]>
         {
             new[]
             {
@@ -825,15 +835,23 @@ public partial class CommandHandler
             },
             new[]
             {
-                Telegram.CallbackButton(rule.Urgent ? "🚨 Tier: Urgent" : (rule.Slow ? "🐢 Tier: Slow" : "⚖️ Tier: Normal"), $"turg:{rule.Id}:{returnPage}"),
+                Telegram.CallbackButton(speedBtnLabel, $"espd:{rule.Id}:{returnPage}"),
                 Telegram.CallbackButton(L("🚫 Skip words", "🚫 Skipwoorden"), $"edits:{rule.Id}:{returnPage}")
-            },
-            new[]
-            {
-                Telegram.CallbackButton(L("🗑️ Delete", "🗑️ Verwijder"), $"del:{rule.Id}:{returnPage}"),
-                Telegram.CallbackButton(L("⬅️ Back to list", "⬅️ Terug"), $"list:{returnPage}")
             }
+        };
+        if (rule.IsCarRule)
+        {
+            detailRows.Add(new[]
+            {
+                Telegram.CallbackButton(L("🚗 Edit car filters", "🚗 Auto-filters bewerken"), $"car:edit:{rule.Id}")
+            });
+        }
+        detailRows.Add(new[]
+        {
+            Telegram.CallbackButton(L("🗑️ Delete", "🗑️ Verwijder"), $"del:{rule.Id}:{returnPage}"),
+            Telegram.CallbackButton(L("⬅️ Back to list", "⬅️ Terug"), $"list:{returnPage}")
         });
+        string markup = Telegram.InlineKeyboard(detailRows);
 
         if (editMessageId.HasValue)
         {
@@ -842,6 +860,37 @@ public partial class CommandHandler
         else
         {
             await session.Telegram.SendText(sb.ToString(), markup, parseMode: "HTML");
+        }
+    }
+
+    private async Task SendEditSpeedPicker(SearchRule rule, int returnPage, long? editMessageId = null)
+    {
+        string uMark = rule.Urgent ? " ✓" : "";
+        string nMark = !rule.Urgent && !rule.Slow ? " ✓" : "";
+        string sMark = rule.Slow ? " ✓" : "";
+        string text =
+            $"⚡ <b>{L("Edit speed for", "Snelheid aanpassen voor")} {Encode(rule.Query)}</b>\n\n" +
+            $"• <b>🚨 Urgent{uMark}</b>: {L("fast (~60s day / ~2m night) + loud alerts", "snel (~60s dag / ~2m nacht) + geluid")}\n" +
+            $"• <b>⚖️ Normal{nMark}</b>: {L("standard cadence", "normale snelheid")}\n" +
+            $"• <b>🐢 Slow{sMark}</b>: {L("low-priority (saves request budget)", "lage prioriteit (bespaart requests)")}";
+        string markup = Telegram.InlineKeyboard(new[]
+        {
+            new[]
+            {
+                Telegram.CallbackButton($"🚨 Urgent{uMark}", $"sspd:{rule.Id}:urgent:{returnPage}"),
+                Telegram.CallbackButton($"⚖️ Normal{nMark}", $"sspd:{rule.Id}:normal:{returnPage}"),
+                Telegram.CallbackButton($"🐢 Slow{sMark}", $"sspd:{rule.Id}:slow:{returnPage}")
+            },
+            new[] { Telegram.CallbackButton(L("⬅️ Back", "⬅️ Terug"), $"item:{rule.Id}:{returnPage}") }
+        });
+
+        if (editMessageId.HasValue)
+        {
+            await session.Telegram.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
+        }
+        else
+        {
+            await session.Telegram.SendText(text, markup, parseMode: "HTML");
         }
     }
     private string FormatCategory(string category, int subCategory)

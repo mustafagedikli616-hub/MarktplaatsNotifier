@@ -16,6 +16,8 @@ public class SearchRule
     public bool Vinted { get; set; }
     public bool Tweedehands { get; set; }
     public bool Ebay { get; set; }
+    public bool EbayAuction { get; set; }
+    public int EbayAuctionHours { get; set; }
     public bool Bieden { get; set; }
     public bool Locked { get; set; }
     public int MinPrice { get; set; }
@@ -43,6 +45,26 @@ public class SearchList
         new Dictionary<string, SearchRule>(StringComparer.OrdinalIgnoreCase);
 
     public DateTime LastFileWriteUtc { get; private set; } = DateTime.MinValue;
+    public bool LastReloadKeptPrevious { get; private set; } = false;
+    private List<string> lastLoadWarnings = new List<string>();
+
+    public List<string> GetLoadWarningsSnapshot()
+    {
+        lock (rulesLock)
+        {
+            return new List<string>(lastLoadWarnings);
+        }
+    }
+
+    public List<string> ConsumeLoadWarnings()
+    {
+        lock (rulesLock)
+        {
+            List<string> copy = new List<string>(lastLoadWarnings);
+            lastLoadWarnings.Clear();
+            return copy;
+        }
+    }
 
     public int Count
     {
@@ -189,8 +211,11 @@ public class SearchList
         }
     }
 
-    public bool UpdateRule(SearchRule rule)
+    public bool UpdateRule(SearchRule rule) => UpdateRule(rule, out _);
+
+    public bool UpdateRule(SearchRule rule, out string previousKey)
     {
+        previousKey = "";
         if (!TryNormalizeRule(rule, out _))
         {
             return false;
@@ -230,6 +255,7 @@ public class SearchList
                 return false;
             }
 
+            previousKey = oldKey;
             rule.Id = existing.Id;
             if (!string.Equals(oldKey, newKey, StringComparison.OrdinalIgnoreCase))
             {
@@ -363,11 +389,9 @@ public class SearchList
                     "# One search per line: search words;max price;category;skip words;urgent\n# Example: defect monitor;60;322;barst,strepen\n");
             }
 
-            string error = ParseLines(File.ReadAllLines(filePath), out Dictionary<string, SearchRule> parsed);
-            if (error != "")
-            {
-                return error;
-            }
+            ParseLines(File.ReadAllLines(filePath), out Dictionary<string, SearchRule> parsed, out List<string> errors);
+            lastLoadWarnings = errors;
+            LastReloadKeptPrevious = false;
 
             Rules.Clear();
             foreach (SearchRule rule in parsed.Values)
@@ -411,11 +435,20 @@ public class SearchList
 
             LastFileWriteUtc = writeUtc;
 
-            string parseError = ParseLines(lines, out Dictionary<string, SearchRule> parsed);
-            if (parseError != "")
+            ParseLines(lines, out Dictionary<string, SearchRule> parsed, out List<string> errors);
+            lastLoadWarnings = errors;
+
+            if (errors.Count > 0 && parsed.Count == 0 && Rules.Count > 0)
             {
-                error = parseError;
+                LastReloadKeptPrevious = true;
+                error = string.Join("\n", errors);
                 return true;
+            }
+
+            LastReloadKeptPrevious = false;
+            if (errors.Count > 0)
+            {
+                error = string.Join("\n", errors);
             }
 
             foreach (string existingKey in Rules.Keys)
@@ -446,12 +479,17 @@ public class SearchList
     public static string ValidateContent(string content)
     {
         string[] lines = content.Replace("\r\n", "\n").Split('\n');
-        return ParseLines(lines, out _);
+        ParseLines(lines, out _, out List<string> errors);
+        return string.Join("\n", errors);
     }
 
-    private static string ParseLines(IEnumerable<string> lines, out Dictionary<string, SearchRule> parsed)
+    private static void ParseLines(
+        IEnumerable<string> lines,
+        out Dictionary<string, SearchRule> parsed,
+        out List<string> errors)
     {
         parsed = new Dictionary<string, SearchRule>(StringComparer.OrdinalIgnoreCase);
+        errors = new List<string>();
         int lineNumber = 0;
 
         foreach (string line in lines)
@@ -465,7 +503,9 @@ public class SearchList
 
             if (!TryParseLine(line, $"Line {lineNumber} in searches.txt: ", out SearchRule? rule, out string error))
             {
-                return error;
+                errors.Add(error);
+                BotLog.Write($"Warning: skipping invalid line in searches.txt — {error.Replace('\n', ' ')}");
+                continue;
             }
 
             string key = rule!.Key;
@@ -477,8 +517,6 @@ public class SearchList
 
             parsed.Add(key, rule);
         }
-
-        return "";
     }
 
     private void WriteLinesAtomic(IEnumerable<string> lines)
@@ -528,6 +566,15 @@ public class SearchList
         if (rule.Urgent)
         {
             rule.Slow = false;
+        }
+        if (rule.EbayAuction)
+        {
+            rule.Ebay = true;
+            rule.EbayAuctionHours = Math.Clamp(rule.EbayAuctionHours, 0, 168);
+        }
+        else
+        {
+            rule.EbayAuctionHours = 0;
         }
         rule.SubCategory = Math.Max(0, rule.SubCategory);
         rule.MinPrice = Math.Max(0, rule.MinPrice);
@@ -652,6 +699,8 @@ public class SearchList
         bool vinted = false;
         bool tweedehands = false;
         bool ebay = false;
+        bool ebayAuction = false;
+        int ebayAuctionHours = 0;
         bool bieden = false;
         bool locked = false;
         int minPrice = 0;
@@ -673,6 +722,18 @@ public class SearchList
             else if (f == "vinted") { vinted = true; }
             else if (f == "2dehands") { tweedehands = true; }
             else if (f == "ebay") { ebay = true; }
+            else if (f == "auction") { ebayAuction = true; ebay = true; }
+            else if (f.StartsWith("auction=", StringComparison.Ordinal))
+            {
+                string hrsPart = f.Substring(8).TrimEnd('h', 'u').Trim();
+                if (!int.TryParse(hrsPart, out ebayAuctionHours) || ebayAuctionHours < 1 || ebayAuctionHours > 168)
+                {
+                    error = $"{prefix}\"{rawFlag}\" is not a valid auction window. Use e.g. auction or auction=6 (1-168 hours).";
+                    return false;
+                }
+                ebayAuction = true;
+                ebay = true;
+            }
             else if (f == "bieden") { bieden = true; }
             else if (f == "lock") { locked = true; }
             else if (f == "apk") { requireApk = true; }
@@ -730,7 +791,7 @@ public class SearchList
             }
             else
             {
-                error = $"{prefix}\"{rawFlag}\" is not valid. Use urgent, normal, slow, defect, vinted, 2dehands, ebay, bieden, lock, apk, nap, min=N, maxkm=N, maxmileage=N, minyear=N, fuel=..., gearbox=..., intent=..., or leave it out.";
+                error = $"{prefix}\"{rawFlag}\" is not valid. Use urgent, normal, slow, defect, vinted, 2dehands, ebay, auction, auction=N, bieden, lock, apk, nap, min=N, maxkm=N, maxmileage=N, minyear=N, fuel=..., gearbox=..., intent=..., or leave it out.";
                 return false;
             }
         }
@@ -748,6 +809,8 @@ public class SearchList
             Vinted = vinted,
             Tweedehands = tweedehands,
             Ebay = ebay,
+            EbayAuction = ebayAuction,
+            EbayAuctionHours = ebayAuctionHours,
             Bieden = bieden,
             Locked = locked,
             MinPrice = minPrice,
@@ -778,7 +841,8 @@ public class SearchList
         if (rule.Defect) flagList.Add("defect");
         if (rule.Vinted) flagList.Add("vinted");
         if (rule.Tweedehands) flagList.Add("2dehands");
-        if (rule.Ebay) flagList.Add("ebay");
+        if (rule.Ebay && !rule.EbayAuction) flagList.Add("ebay");
+        if (rule.EbayAuction) flagList.Add(rule.EbayAuctionHours > 0 ? $"auction={rule.EbayAuctionHours}" : "auction");
         if (rule.Bieden) flagList.Add("bieden");
         if (rule.Locked) flagList.Add("lock");
         if (rule.RequireApk) flagList.Add("apk");

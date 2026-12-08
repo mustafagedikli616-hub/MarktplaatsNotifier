@@ -313,7 +313,7 @@ TweedehandsSource tweedehandsSource = new TweedehandsSource { Health = parserHea
 CoolblueSource coolblueSource = new CoolblueSource { Health = parserHealth, Throttler = domainThrottler };
 VintedSource vintedSource = new VintedSource { Health = parserHealth, Throttler = domainThrottler };
 var (ebayClientId, ebayClientSecret) = EbaySource.LoadCredentials(secretsPath);
-EbaySource ebaySource = new EbaySource(ebayClientId, ebayClientSecret);
+EbaySource ebaySource = new EbaySource(ebayClientId, ebayClientSecret) { Throttler = domainThrottler };
 DateTime skipDetailsUntil = DateTime.MinValue;
 ConcurrentDictionary<string, SemaphoreSlim> tgSendGates = new ConcurrentDictionary<string, SemaphoreSlim>(StringComparer.Ordinal);
 ConcurrentDictionary<string, DateTime> lastTgSendUtc = new ConcurrentDictionary<string, DateTime>(StringComparer.Ordinal);
@@ -332,6 +332,8 @@ Dictionary<string, long> newestIdPerCategory = new Dictionary<string, long>(Stri
 Dictionary<string, DateTime> nextCategoryCheck = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
 Dictionary<string, double> categoryWaitSeconds = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
 
+bool settingsFileExistedBeforeInit = File.Exists(Path.Combine(AppFiles.DataDirectory, "settings.json"));
+
 UserSession owner = new UserSession(
     ownerChatId,
     isOwner: true,
@@ -345,7 +347,7 @@ UserSession owner = new UserSession(
     marktplaatsClient: browserOtherClient);
 owner.Telegram.SetPollClient(telegramPollClient);
 
-if (pickupKmExplicitlyConfigured && !File.Exists(Path.Combine(AppFiles.DataDirectory, "settings.json")))
+if (pickupKmExplicitlyConfigured && !settingsFileExistedBeforeInit)
 {
     owner.Settings.PickupKm = ownerPickupKm;
     owner.PickupKm = ownerPickupKm;
@@ -878,6 +880,22 @@ try
         string usersNote = userManager.AllUsers.Count > 1 ? $" ({userManager.AllUsers.Count} users)" : "";
         await owner.Telegram.SendText($"✅ Bot started, watching {owner.SearchList.Count} searches{usersNote}. Send /menu for options.");
     }
+
+    // Warn each user on Telegram if any invalid lines in their searches.txt were skipped at startup
+    foreach (UserSession u in userManager.AllUsers)
+    {
+        List<string> loadWarnings = u.SearchList.ConsumeLoadWarnings();
+        if (loadWarnings.Count > 0)
+        {
+            string joined = string.Join("\n", loadWarnings.Take(10));
+            if (loadWarnings.Count > 10)
+            {
+                joined += $"\n… and {loadWarnings.Count - 10} more.";
+            }
+            await u.Telegram.SendText(
+                $"⚠️ Skipped {loadWarnings.Count} invalid line(s) in searches.txt (loaded {u.SearchList.Count} valid searches):\n{joined}");
+        }
+    }
 }
 catch (Exception ex)
 {
@@ -1035,7 +1053,7 @@ async Task CheckAutoReload()
         {
             if (user.SearchList.ReloadIfChanged(out string reloadError, out List<string> removedKeys))
             {
-                if (reloadError != "")
+                if (user.SearchList.LastReloadKeptPrevious)
                 {
                     BotLog.Write($"Couldn't reload searches.txt for {user.Name}: {reloadError}");
                     await user.Telegram.SendText($"⚠️ Couldn't reload searches.txt:\n{reloadError}\n\nKeeping previous searches.");
@@ -1047,11 +1065,21 @@ async Task CheckAutoReload()
                         user.RemoveWatermark(key);
                         user.Scheduler.Remove(key);
                         user.Stats.Remove(key);
+                        user.AutoPrices.RemoveOverride(key);
                     }
 
-                    string msg = $"🔄 Reloaded searches.txt ({user.SearchList.Count} searches).";
-                    BotLog.Write(msg);
-                    await user.Telegram.SendText(msg, silent: true);
+                    if (reloadError != "")
+                    {
+                        BotLog.Write($"Reloaded searches.txt for {user.Name} ({user.SearchList.Count} valid), skipped invalid lines: {reloadError}");
+                        await user.Telegram.SendText(
+                            $"⚠️ Reloaded searches.txt ({user.SearchList.Count} valid searches), skipped invalid line(s):\n{reloadError}");
+                    }
+                    else
+                    {
+                        string msg = $"🔄 Reloaded searches.txt ({user.SearchList.Count} searches).";
+                        BotLog.Write(msg);
+                        await user.Telegram.SendText(msg, silent: true);
+                    }
                 }
             }
         }
@@ -1112,6 +1140,45 @@ async Task CheckPeriodicTasks()
         catch (Exception ex)
         {
             BotLog.Write($"Periodic task error ({user.Name}): {ex.Message}");
+        }
+    }
+
+    // Send ~10 min last-call alerts for tracked eBay auctions ending soon
+    List<EbayAuctionReminder> dueAuctions = ebaySource.PopDueAuctionReminders(leadMinutes: 10);
+    foreach (EbayAuctionReminder rem in dueAuctions)
+    {
+        UserSession? targetUser = userManager.GetByChatId(rem.UserChatId);
+        if (targetUser == null || targetUser.Paused || !targetUser.Settings.EnableEbay)
+        {
+            continue;
+        }
+
+        try
+        {
+            int minsLeft = Math.Max(1, (int)Math.Ceiling((rem.EndsAtUtc - DateTime.UtcNow).TotalMinutes));
+            DateTime localEnd = rem.EndsAtUtc.ToLocalTime();
+            bool dutch = targetUser.Settings.IsDutch;
+            string header = dutch
+                ? $"⏰ <b>VEILING EINDIGT OVER {minsLeft} MIN!</b>"
+                : $"⏰ <b>AUCTION ENDING IN {minsLeft} MIN!</b>";
+            string bidLine = dutch
+                ? $"💶 Laatst geziene bod: {WebUtility.HtmlEncode(rem.PriceText)} · Eindigt om <b>{localEnd:HH:mm}</b>"
+                : $"💶 Last seen bid: {WebUtility.HtmlEncode(rem.PriceText)} · Ends at <b>{localEnd:HH:mm}</b>";
+            string msg =
+                $"{header}\n\n" +
+                $"🔨 <b>{WebUtility.HtmlEncode(rem.Title)}</b>\n" +
+                $"{bidLine}\n" +
+                $"🔍 via: {WebUtility.HtmlEncode(rem.MatchedSearch)}";
+            string markup = Telegram.InlineKeyboard(new[]
+            {
+                new[] { Telegram.UrlButton(dutch ? "🔗 Open op eBay.de" : "🔗 Open on eBay.de", rem.Link) }
+            });
+            await targetUser.Telegram.SendText(msg, markup, parseMode: "HTML", silent: false);
+            BotLog.Write($"Sent 10-min auction reminder ({targetUser.Name}): {rem.Title}");
+        }
+        catch (Exception ex)
+        {
+            BotLog.Write($"Couldn't send eBay auction reminder for '{rem.Title}': {ex.Message}");
         }
     }
 }
@@ -1182,7 +1249,7 @@ async Task<List<Listing>> FetchListings(string url, string cacheKey, bool bypass
             json = await searchResp.Content.ReadAsStringAsync();
         }
 
-        if (errorsInARow >= 5)
+        if (Interlocked.Exchange(ref errorsInARow, 0) >= 5)
         {
             try
             {
@@ -1193,7 +1260,6 @@ async Task<List<Listing>> FetchListings(string url, string cacheKey, bool bypass
             }
         }
 
-        errorsInARow = 0;
         limiter.Success();
         lock (searchCacheLock)
         {
@@ -1775,6 +1841,7 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
     ad.CrossSellerRepost = false;
     ad.FaultReason = "";
     ad.ScamWarning = "";
+    ad.BonusInfo = "";
     ad.AiVerdict = "";
     ad.AiReason = "";
     ad.AiResale = "";
@@ -1786,6 +1853,11 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
     ad.OverBudget = false;
     ad.UserBudget = 0;
     ad.RdwInfo = null;
+    ad.CarYear = 0;
+    ad.CarMileageKm = -1;
+    ad.CarFuel = "";
+    ad.CarGearbox = "";
+    ad.PopulateCarFieldsFromAttributes();
 
     bool Skip(string reason, string category = "other", string? logLine = null)
     {
@@ -1884,9 +1956,17 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
         return Skip(earlyCarSkip, "other", $"Skipped ({earlyCarSkip}): {ad.Title}");
     }
 
-    if (ad.Price > effectiveMax)
+    if (!rule.IsCarRule)
     {
-        return Skip($"Over max price ({Listing.FormatEuro(ad.Price)} > €{effectiveMax})", "price");
+        ad.BonusInfo = Filters.FindBundleBonus(ad.Title + "\n" + ad.Description, rule.Query);
+    }
+    int earlyPriceLimit = (ad.BonusInfo != "" && effectiveMax > 0)
+        ? (int)Math.Ceiling(effectiveMax * 1.5)
+        : effectiveMax;
+
+    if (ad.Price > earlyPriceLimit)
+    {
+        return Skip($"Over max price ({Listing.FormatEuro(ad.Price)} > €{earlyPriceLimit})", "price");
     }
 
     if (rule.MinPrice > 0 && ad.Price > 0 && ad.Price < rule.MinPrice)
@@ -1902,10 +1982,10 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
         {
             if (earlyMentioned > 0)
             {
-                if (effectiveMax > 0 && earlyMentioned > effectiveMax)
+                if (earlyPriceLimit > 0 && earlyMentioned > earlyPriceLimit)
                 {
-                    return Skip($"Bieden mentions {Listing.FormatEuro(earlyMentioned)} > max €{effectiveMax}", "price",
-                        $"Skipped (snippet mentions {Listing.FormatEuro(earlyMentioned)} > max €{effectiveMax}): {ad.Title}");
+                    return Skip($"Bieden mentions {Listing.FormatEuro(earlyMentioned)} > max €{earlyPriceLimit}", "price",
+                        $"Skipped (snippet mentions {Listing.FormatEuro(earlyMentioned)} > max €{earlyPriceLimit}): {ad.Title}");
                 }
                 if (rule.MinPrice > 0 && earlyMentioned < rule.MinPrice)
                 {
@@ -1917,12 +1997,12 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
                 return Skip("Bieden with no price (add 'bieden' flag to allow)", "price");
             }
         }
-        else if (earlyMentioned > 0 && effectiveMax > 0 &&
+        else if (earlyMentioned > 0 && earlyPriceLimit > 0 &&
                  user.Settings.SkipHighDescriptionPrice &&
-                 earlyMentioned > effectiveMax * 1.35)
+                 earlyMentioned > earlyPriceLimit * 1.35)
         {
             return Skip($"Description mentions {Listing.FormatEuro(earlyMentioned)}", "price",
-                $"Skipped (snippet mentions {Listing.FormatEuro(earlyMentioned)} > max €{effectiveMax}): {ad.Title}");
+                $"Skipped (snippet mentions {Listing.FormatEuro(earlyMentioned)} > max €{earlyPriceLimit}): {ad.Title}");
         }
     }
 
@@ -1951,7 +2031,7 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
         if (ad.CountryCode == "")
         {
             string foreignLang = VintedSource.DetectNonNlBeLanguage(ad.Title + " " + ad.Description);
-            if (foreignLang != "")
+            if (VintedSource.IsDefinitelyNonNlBeLanguage(foreignLang))
             {
                 return Skip($"Vinted foreign-language listing ({foreignLang})", "other",
                     $"Skipped (Vinted {foreignLang} pre-filter): {ad.Title}");
@@ -1985,10 +2065,22 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
         return Skip(lateCarSkip, "other", $"Skipped ({lateCarSkip}): {ad.Title}");
     }
 
-    if (ad.Price > effectiveMax)
+    if (!rule.IsCarRule)
     {
-        return Skip($"Over max price ({Listing.FormatEuro(ad.Price)} > €{effectiveMax})", "price",
-            $"Skipped (page price {Listing.FormatEuro(ad.Price)} > max €{effectiveMax}): {ad.Title}");
+        string fullBonus = Filters.FindBundleBonus(ad.Title + "\n" + ad.Description, rule.Query);
+        if (fullBonus != "")
+        {
+            ad.BonusInfo = fullBonus;
+        }
+    }
+    int priceLimit = (ad.BonusInfo != "" && effectiveMax > 0)
+        ? (int)Math.Ceiling(effectiveMax * 1.5)
+        : effectiveMax;
+
+    if (ad.Price > priceLimit)
+    {
+        return Skip($"Over max price ({Listing.FormatEuro(ad.Price)} > €{priceLimit})", "price",
+            $"Skipped (page price {Listing.FormatEuro(ad.Price)} > max €{priceLimit}): {ad.Title}");
     }
 
     if (rule.MinPrice > 0 && ad.Price > 0 && ad.Price < rule.MinPrice)
@@ -1996,10 +2088,10 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
         return Skip($"Under min price ({Listing.FormatEuro(ad.Price)} < €{rule.MinPrice})", "price");
     }
 
-    if (ad.HighestBid > effectiveMax)
+    if (ad.HighestBid > priceLimit)
     {
-        return Skip($"Highest bid {Listing.FormatEuro(ad.HighestBid)} > max €{effectiveMax}", "other",
-            $"Skipped (highest bid {Listing.FormatEuro(ad.HighestBid)} > max €{effectiveMax}): {ad.Title}");
+        return Skip($"Highest bid {Listing.FormatEuro(ad.HighestBid)} > max €{priceLimit}", "other",
+            $"Skipped (highest bid {Listing.FormatEuro(ad.HighestBid)} > max €{priceLimit}): {ad.Title}");
     }
 
     // "Bieden" with no price (including MIN_BID with priceCents 0; excludes FREE): only allow when
@@ -2013,22 +2105,22 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
             {
                 return Skip("Bieden with no price (add 'bieden' flag to allow)", "price");
             }
-            if (ad.MentionedPrice > effectiveMax)
+            if (priceLimit > 0 && ad.MentionedPrice > priceLimit)
             {
-                return Skip($"Bieden mentions {Listing.FormatEuro(ad.MentionedPrice)} > max €{effectiveMax}", "price",
-                    $"Skipped (mentions {Listing.FormatEuro(ad.MentionedPrice)} > max €{effectiveMax}): {ad.Title}");
+                return Skip($"Bieden mentions {Listing.FormatEuro(ad.MentionedPrice)} > max €{priceLimit}", "price",
+                    $"Skipped (mentions {Listing.FormatEuro(ad.MentionedPrice)} > max €{priceLimit}): {ad.Title}");
             }
             if (rule.MinPrice > 0 && ad.MentionedPrice < rule.MinPrice)
             {
                 return Skip($"Bieden mentions {Listing.FormatEuro(ad.MentionedPrice)} < min €{rule.MinPrice}", "price");
             }
         }
-        else if (ad.MentionedPrice > 0 && effectiveMax > 0 &&
+        else if (ad.MentionedPrice > 0 && priceLimit > 0 &&
                  user.Settings.SkipHighDescriptionPrice &&
-                 ad.MentionedPrice > effectiveMax * 1.35)
+                 ad.MentionedPrice > priceLimit * 1.35)
         {
             return Skip($"Description mentions {Listing.FormatEuro(ad.MentionedPrice)}", "price",
-                $"Skipped (description mentions {Listing.FormatEuro(ad.MentionedPrice)} > max €{effectiveMax}): {ad.Title}");
+                $"Skipped (description mentions {Listing.FormatEuro(ad.MentionedPrice)} > max €{priceLimit}): {ad.Title}");
         }
     }
 
@@ -2233,7 +2325,7 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
                     ad.CarFuel = ad.RdwInfo.Fuel;
                 }
                 if (ad.CarYear <= 0 && ad.RdwInfo.FirstRegistration.Length >= 4 &&
-                    int.TryParse(ad.RdwInfo.FirstRegistration.Substring(ad.RdwInfo.FirstRegistration.Length - 4), out int rdwYear))
+                    int.TryParse(ad.RdwInfo.FirstRegistration.Substring(0, 4), out int rdwYear))
                 {
                     ad.CarYear = rdwYear;
                 }
@@ -2294,6 +2386,10 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
 
     user.MarkSeen(ad.Id);
     user.RememberSentMessage(ad, sentMessageId);
+    if (ad.IsAuction && ad.AuctionEndsAtUtc > DateTime.UtcNow)
+    {
+        ebaySource.TrackAuctionReminder(user.ChatId, ad);
+    }
     user.History.MarkPriceAlerted(ad.Id, ad.Price);
     user.Digest.RecordSent(ad, alert, wasSilent: night && alert == "");
     user.Feed.RecordSent(ad, alert);
@@ -2351,6 +2447,18 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
                     {
                         ad.LicensePlate = RdwLookup.FormatPlate(ad.AiPlate);
                         ad.RdwInfo = await RdwLookup.LookupAsync(browserOtherClient, ad.LicensePlate, ad.Title);
+                        if (ad.RdwInfo != null)
+                        {
+                            if (ad.CarFuel == "" && ad.RdwInfo.Fuel != "")
+                            {
+                                ad.CarFuel = ad.RdwInfo.Fuel;
+                            }
+                            if (ad.CarYear <= 0 && ad.RdwInfo.FirstRegistration.Length >= 4 &&
+                                int.TryParse(ad.RdwInfo.FirstRegistration.Substring(0, 4), out int bgRdwYear))
+                            {
+                                ad.CarYear = bgRdwYear;
+                            }
+                        }
                     }
 
                     user.RememberSentMessage(ad, sentMessageId);
@@ -2397,8 +2505,7 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
 async Task HandleError(string what, Exception ex)
 {
     BotLog.Write($"Error with '{what}': {ex.Message}");
-    errorsInARow++;
-    if (errorsInARow == 5)
+    if (Interlocked.Increment(ref errorsInARow) == 5)
     {
         try
         {
@@ -2844,7 +2951,9 @@ List<SearchRule> CollectActiveRules(
             }
 
             int effMax = u.AutoPrices.GetEffectiveMaxPrice(r);
-            string mergeKey = separateCategories ? r.Key : r.Query;
+            string mergeKey = separateCategories
+                ? (r.EbayAuction ? $"{r.Key}|auction" : r.Key)
+                : r.Query;
             if (!merged.TryGetValue(mergeKey, out SearchRule? existing))
             {
                 merged[mergeKey] = new SearchRule
@@ -2853,7 +2962,11 @@ List<SearchRule> CollectActiveRules(
                     MaxPrice = effMax,
                     Category = r.Category,
                     SubCategory = r.SubCategory,
-                    Urgent = r.Urgent
+                    Urgent = r.Urgent,
+                    Slow = r.Slow,
+                    Ebay = r.Ebay,
+                    EbayAuction = r.EbayAuction,
+                    EbayAuctionHours = r.EbayAuctionHours
                 };
             }
             else
@@ -2861,6 +2974,8 @@ List<SearchRule> CollectActiveRules(
                 bool anyUnlimited = existing.MaxPrice <= 0 || effMax <= 0;
                 existing.MaxPrice = anyUnlimited ? 0 : Math.Max(existing.MaxPrice, effMax);
                 existing.Urgent = existing.Urgent || r.Urgent;
+                existing.Slow = !existing.Urgent && existing.Slow && r.Slow;
+                existing.EbayAuctionHours = Math.Max(existing.EbayAuctionHours, r.EbayAuctionHours);
             }
         }
     }
@@ -3100,7 +3215,7 @@ async Task CheckEbaySource()
         eQuery,
         eAds,
         s => s.EnableEbay,
-        (_, ad, r) => r.Ebay && Filters.MatchesSearch(r.Query, ad),
+        (_, ad, r) => r.Ebay && (!r.EbayAuction || ad.IsAuction) && Filters.MatchesSearch(r.Query, ad),
         recordHistory: false,
         ruleSelector: r => r.Ebay && EbaySource.SlotCoversRule(eQuery, r));
 

@@ -287,6 +287,10 @@ public partial class CommandHandler
         {
             await SendSettingsMenu();
         }
+        else if (text == "/cars" || text == "/car" || text == "/autos")
+        {
+            await SendCarsMenu();
+        }
         else if (text == "/ai")
         {
             await SendAiMenu();
@@ -437,6 +441,7 @@ public partial class CommandHandler
                 session.RemoveWatermark(removedKey);
                 session.Scheduler.Remove(removedKey);
                 session.Stats.Remove(removedKey);
+                session.AutoPrices.RemoveOverride(removedKey);
                 await session.Telegram.SendText(reply, UndoMarkup("undo:search", "list:0", L("📋 Searches", "📋 Zoekopdrachten")));
             }
             else
@@ -506,6 +511,13 @@ public partial class CommandHandler
         if (action == "flip" && parts.Length >= 2)
         {
             await HandleFlipCallback(callbackId, messageId, parts);
+            return;
+        }
+
+        // Button-driven Car Settings UI (/cars)
+        if (action == "car" && parts.Length >= 2)
+        {
+            await HandleCarCallback(callbackId, messageId, parts);
             return;
         }
 
@@ -733,9 +745,40 @@ public partial class CommandHandler
                 session.RemoveWatermark(removedKey);
                 session.Scheduler.Remove(removedKey);
                 session.Stats.Remove(removedKey);
+                session.AutoPrices.RemoveOverride(removedKey);
             }
             await RunWithCallbackAck(callbackId, () => SendSearchStatsQuietPage(ssDelPage, ssDelDays, messageId, showUndo: true), $"Deleted {rule.Query}");
             return;
+        }
+        else if (action == "espd" && parts.Length >= 3 &&
+                 int.TryParse(parts[1], out int espdId) && int.TryParse(parts[2], out int espdPage))
+        {
+            SearchRule? rule = session.SearchList.FindById(espdId);
+            if (rule == null)
+            {
+                await session.Telegram.AnswerCallbackQuery(callbackId, "Search not found");
+                return;
+            }
+
+            await RunWithCallbackAck(callbackId, () => SendEditSpeedPicker(rule, espdPage, messageId));
+        }
+        else if (action == "sspd" && parts.Length >= 4 &&
+                 int.TryParse(parts[1], out int sspdId) && int.TryParse(parts[3], out int sspdPage))
+        {
+            SearchRule? rule = session.SearchList.FindById(sspdId);
+            if (rule == null)
+            {
+                await session.Telegram.AnswerCallbackQuery(callbackId, "Search not found");
+                return;
+            }
+
+            string tierChoice = parts[2].ToLowerInvariant();
+            rule.Urgent = tierChoice == "urgent";
+            rule.Slow = tierChoice == "slow";
+            session.SearchList.UpdateRule(rule);
+            session.Scheduler.Remove(rule.Key);
+            string toast = rule.Urgent ? "Speed: Urgent 🚨" : (rule.Slow ? "Speed: Slow 🐢" : "Speed: Normal ⚖️");
+            await RunWithCallbackAck(callbackId, () => SendSearchDetail(rule, sspdPage, messageId), toast);
         }
         else if (action == "turg" && parts.Length >= 3 &&
                  int.TryParse(parts[1], out int turgId) && int.TryParse(parts[2], out int turgPage))
@@ -747,7 +790,7 @@ public partial class CommandHandler
                 return;
             }
 
-            // Cycle 3 tiers cleanly: normal -> urgent -> slow -> normal
+            // Legacy cycle support for already-sent buttons: normal -> urgent -> slow -> normal
             if (!rule.Urgent && !rule.Slow)
             {
                 rule.Urgent = true;
@@ -765,6 +808,7 @@ public partial class CommandHandler
             }
 
             session.SearchList.UpdateRule(rule);
+            session.Scheduler.Remove(rule.Key);
             string toast = rule.Urgent ? "Tier: Urgent 🚨" : (rule.Slow ? "Tier: Slow 🐢" : "Tier: Normal ⚖️");
             await RunWithCallbackAck(callbackId, () => SendSearchDetail(rule, turgPage, messageId), toast);
         }

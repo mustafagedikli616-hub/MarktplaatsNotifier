@@ -383,7 +383,7 @@ public class ListingHistory
         crossSeller = false;
         string title = Clean(ad.Title).ToLowerInvariant();
         string normTitle = NormalizeTitleForRepost(ad.Title);
-        bool eligibleForCrossSeller = normTitle.Length >= 12 && normTitle.Split(' ').Length >= 3;
+        bool eligibleForCrossSeller = normTitle.Length >= 8 && normTitle.Split(' ').Length >= 2;
         string seller = Clean(ad.SellerName).ToLowerInvariant();
         string photoHash = ad.PhotoHash;
 
@@ -406,16 +406,19 @@ public class ListingHistory
                 bool exactTitleSeller = ageHours >= 24 && title != "" && sameSeller &&
                                         entry.Title.ToLowerInvariant() == title;
 
-                bool photoMatch = !exactTitleSeller && ageHours >= 24 &&
+                // Same photo under a DIFFERENT seller catches same-day scammer reposts immediately;
+                // same seller requires >=24h so ordinary listing edits aren't flagged.
+                bool photoAgeOk = sameSeller ? ageHours >= 24 : (ageHours >= 0 && ageHours <= 24 * 14);
+                bool photoMatch = !exactTitleSeller && photoAgeOk &&
                                   photoHash != "" &&
                                   entry.PhotoHash != "" &&
                                   (ad.CategoryId == 0 || entry.Category == 0 || entry.Category == ad.CategoryId) &&
                                   ImageHasher.AreSimilar(photoHash, entry.PhotoHash);
 
-                // Cross-seller normalized title repost within 14 days (catches scam/copied ads under new IDs/accounts)
+                // Cross-seller normalized title repost within 14 days (catches fast delete-and-repost scammers too)
                 bool crossSellerTitleMatch = !exactTitleSeller && !photoMatch &&
                                              eligibleForCrossSeller &&
-                                             ageHours >= 0.15 && ageHours <= 24 * 14 &&
+                                             ageHours >= 0 && ageHours <= 24 * 14 &&
                                              (ad.CategoryId == 0 || entry.Category == 0 || entry.Category == ad.CategoryId) &&
                                              NormalizeTitleForRepost(entry.Title) == normTitle;
 

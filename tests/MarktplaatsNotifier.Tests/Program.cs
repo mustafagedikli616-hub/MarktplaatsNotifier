@@ -272,8 +272,8 @@ try
     SearchScheduler sched = new SearchScheduler();
     sched.Done("ddr5 32gb", foundNew: false, urgent: true, night: false, quiet: false, coveredByFirehose: true);
     int backupSec = sched.SecondsUntil("ddr5 32gb");
-    Check("SearchScheduler spaces firehose-covered searches to ~30 min backup (±20% jitter)",
-        backupSec >= 1400 && backupSec <= 2200);
+    Check("SearchScheduler spaces firehose-covered searches to ~1h backup (1-2h sweep ±20% jitter)",
+        backupSec >= 2800 && backupSec <= 4400);
 
     ListingHistory hist = new ListingHistory(simDir);
     Listing dropAd = new Listing { Id = "m1001", Title = "Odyssey", SellerName = "Jan", CategoryId = 322, Price = 80 };
@@ -1520,6 +1520,180 @@ try
         sleepingSec > 1000 && wokenSec == 0 &&
         blindSummary.Contains("322/336 (0/30 normal)") &&
         !afterRecover && recBlind);
+
+    Console.WriteLine("\n=== 19. Resilient SearchList, Speed Editor, Bonus Detector, eBay Auctions, Cars Menu & Bug Fixes ===");
+
+    // 19.1 Resilient SearchList.Load() skips invalid lines, collects warnings, and loads the rest
+    string badLineDir = Path.Combine(simDir, "resilient_searches");
+    Directory.CreateDirectory(badLineDir);
+    File.WriteAllText(Path.Combine(badLineDir, "searches.txt"),
+        "rtx 4070;300;322/353;;urgent\n" +
+        "broken line missing price\n" +
+        "ddr5 32gb;75;322/331;;invalidflag\n" +
+        "ps5 slim;250;356/2954;;slow\n");
+    SearchList resList = new SearchList(badLineDir);
+    string resLoadErr = resList.Load();
+    List<string> resWarnings = resList.ConsumeLoadWarnings();
+    Check("SearchList.Load skips invalid lines, loads valid rules, and collects line-numbered warnings",
+        resLoadErr == "" &&
+        resList.Count == 2 &&
+        resList.TryGetRule("rtx 4070|322/353", out _) &&
+        resList.TryGetRule("ps5 slim|356/2954", out _) &&
+        resWarnings.Count == 2 &&
+        resWarnings[0].Contains("Line 2") &&
+        resWarnings[1].Contains("Line 3") &&
+        resList.ConsumeLoadWarnings().Count == 0);
+
+    // 19.2 Telegram Edit Speed buttons (espd/sspd) on existing search
+    owner.SearchList.Add("speed edit test;150;322");
+    owner.SearchList.TryGetRule("speed edit test|322", out SearchRule? speedRule);
+    await owner.Commands!.HandleCallback("cb-sspd1", 10, $"sspd:{speedRule!.Id}:urgent:0");
+    bool nowUrgent = speedRule.Urgent && !speedRule.Slow;
+    await owner.Commands!.HandleCallback("cb-sspd2", 10, $"sspd:{speedRule.Id}:slow:0");
+    bool nowSlow = !speedRule.Urgent && speedRule.Slow;
+    await owner.Commands!.HandleCallback("cb-sspd3", 10, $"sspd:{speedRule.Id}:normal:0");
+    bool nowNormal = !speedRule.Urgent && !speedRule.Slow;
+    owner.SearchList.Remove("speed edit test|322", out _);
+    Check("Telegram sspd callback switches existing search between Urgent, Slow, and Normal directly",
+        nowUrgent && nowSlow && nowNormal);
+
+    // 19.3 Bonus detector (Filters.FindBundleBonus) + Telegram 🎁 Bonus line
+    string bonusMobo = Filters.FindBundleBonus("Ryzen 5 5600 inclusief moederbord en 16gb ram", "ryzen 5 5600");
+    string bonusCooler = Filters.FindBundleBonus("i7-12700k, koeler erbij", "i7 12700k");
+    string bonusNegated = Filters.FindBundleBonus("Ryzen 5 5600 zonder koeler en geen moederbord", "ryzen 5 5600");
+    string bonusCliche = Filters.FindBundleBonus("PS5 cadeau gekregen, gratis verzending, doos erbij", "ps5");
+    string bonusPcSpecs = Filters.FindBundleBonus("Game PC met 16GB RAM, voeding en moederbord", "game pc");
+    string bonusBody = Telegram.BuildListingMessageBody(new Listing
+    {
+        Title = "Ryzen 5 5600",
+        Price = 140,
+        PriceText = "€140",
+        City = "Utrecht",
+        Link = "/v/m1",
+        MatchedSearch = "ryzen 5 5600",
+        BonusInfo = "moederbord erbij"
+    }, "", dutch: false);
+    Check("Filters.FindBundleBonus catches hardware extras, ignores negations/clichés/PC specs, and formats alert line",
+        bonusMobo.Contains("moederbord") && bonusMobo.Contains("ram") &&
+        bonusCooler == "koeler erbij" &&
+        bonusNegated == "" &&
+        bonusCliche == "" &&
+        bonusPcSpecs == "" &&
+        bonusBody.Contains("🎁") && bonusBody.Contains("moederbord erbij"));
+
+    // 19.4 eBay Auctions-only mode: SearchList flag, fetch slots, URL, JSON parse, Telegram display & 10m reminder
+    string aucAddRes = sl.Add("rtx 3080;250;322/353;;auction=4");
+    sl.TryGetRule("rtx 3080|322/353", out SearchRule? aucRule);
+    List<SearchRule> mixedEbayRules = new List<SearchRule>
+    {
+        new SearchRule { Query = "rtx 3070", MaxPrice = 200, Category = "322", SubCategory = 353, Ebay = true },
+        new SearchRule { Query = "rtx 3080", MaxPrice = 250, Category = "322", SubCategory = 353, Ebay = true, EbayAuction = true, EbayAuctionHours = 4 },
+        new SearchRule { Query = "epyc", MaxPrice = 300, Category = "322", Ebay = true, EbayAuction = true }
+    };
+    List<SearchRule> mixedSlots = EbaySource.BuildFetchSlots(mixedEbayRules);
+    SearchRule? aucCatSlot = mixedSlots.FirstOrDefault(s => s.Query == "ebayauccat:27386");
+    SearchRule? aucQuerySlot = mixedSlots.FirstOrDefault(s => s.Query == "ebayauc:epyc");
+    string aucUrl = EbaySource.BuildSearchRequestUrl(aucCatSlot!, new DateTime(2026, 12, 8, 12, 0, 0, DateTimeKind.Utc));
+    string ebayAuctionJson = """
+    {
+      "itemSummaries": [
+        {
+          "itemId": "v1|987654321|0",
+          "title": "MSI RTX 3080 Gaming X Trio 10GB",
+          "buyingOptions": [ "AUCTION" ],
+          "currentBidPrice": { "value": "195.00", "currency": "EUR" },
+          "bidCount": 7,
+          "itemEndDate": "2026-12-08T15:30:00Z",
+          "shippingOptions": [ { "shippingCost": { "value": "15.00", "currency": "EUR" } } ],
+          "condition": "Used",
+          "itemWebUrl": "https://www.ebay.de/itm/987654321",
+          "itemLocation": { "city": "Hamburg", "country": "DE" }
+        }
+      ]
+    }
+    """;
+    List<Listing> parsedAuctions = EbaySource.ParseBrowseJson(ebayAuctionJson);
+    string aucAlertHtml = parsedAuctions.Count == 1
+        ? Telegram.BuildListingMessageBody(parsedAuctions[0], "", dutch: false)
+        : "";
+    EbaySource remEbay = new EbaySource("id", "sec");
+    DateTime aucT0 = new DateTime(2026, 12, 8, 14, 0, 0, DateTimeKind.Utc);
+    remEbay.TrackAuctionReminder("100", parsedAuctions[0], utcNowOverride: aucT0);
+    int dueTooEarly = remEbay.PopDueAuctionReminders(aucT0.AddMinutes(30), leadMinutes: 10).Count;
+    List<EbayAuctionReminder> dueAt9Min = remEbay.PopDueAuctionReminders(new DateTime(2026, 12, 8, 15, 21, 0, DateTimeKind.Utc), leadMinutes: 10);
+    int dueSecondPop = remEbay.PopDueAuctionReminders(new DateTime(2026, 12, 8, 15, 25, 0, DateTimeKind.Utc), leadMinutes: 10).Count;
+    sl.Remove("rtx 3080|322/353", out _);
+    Check("eBay auctions-only mode parses auction flag, isolates slots, builds AUCTION/itemEndDate URL, parses bid+endDate, and triggers 10m reminder once",
+        aucAddRes.StartsWith("✅") && aucRule != null && aucRule.Ebay && aucRule.EbayAuction && aucRule.EbayAuctionHours == 4 &&
+        mixedSlots.Count == 3 && aucCatSlot != null && aucQuerySlot != null &&
+        EbaySource.SlotCoversRule("ebayauccat:27386", mixedEbayRules[1]) &&
+        !EbaySource.SlotCoversRule("ebayauccat:27386", mixedEbayRules[0]) &&
+        !EbaySource.SlotCoversRule("ebaycat:27386", mixedEbayRules[1]) &&
+        aucUrl.Contains("AUCTION") && aucUrl.Contains("itemEndDate") && aucUrl.Contains("sort=endingSoonest") &&
+        parsedAuctions.Count == 1 && parsedAuctions[0].IsAuction && parsedAuctions[0].BidCount == 7 &&
+        Math.Abs(parsedAuctions[0].Price - 210.0) < 0.01 &&
+        parsedAuctions[0].AuctionEndsAtUtc == new DateTime(2026, 12, 8, 15, 30, 0, DateTimeKind.Utc) &&
+        aucAlertHtml.Contains("eBay.de Auction") && aucAlertHtml.Contains("Ends at") &&
+        dueTooEarly == 0 && dueAt9Min.Count == 1 && dueAt9Min[0].ListingId == "ebay-987654321" && dueSecondPop == 0);
+
+    // 19.5 Car settings menu (/cars) creates and edits car searches purely via buttons
+    await owner.Commands!.HandleCallback("cb-c1", 20, "car:new");
+    await owner.Commands!.HandleCallback("cb-c2", 20, "car:setbrand:toyota");
+    await owner.Commands!.HandleCallback("cb-c3", 20, "car:setprice:7500");
+    await owner.Commands!.HandleCallback("cb-c4", 20, "car:setkm:150000");
+    await owner.Commands!.HandleCallback("cb-c5", 20, "car:setyear:2015");
+    await owner.Commands!.HandleCallback("cb-c6", 20, "car:setfuel:benzine");
+    await owner.Commands!.HandleCallback("cb-c7", 20, "car:setgear:automaat");
+    await owner.Commands!.HandleCallback("cb-c8", 20, "car:save");
+    owner.SearchList.TryGetRule("toyota|91", out SearchRule? createdCar);
+    bool carCreatedOk = createdCar != null && createdCar.Category == "91" && createdCar.MaxPrice == 7500 &&
+                        createdCar.MaxMileage == 150000 && createdCar.MinYear == 2015 &&
+                        createdCar.Fuel == "benzine" && createdCar.Gearbox == "automaat" &&
+                        createdCar.RequireApk && createdCar.RequireNap;
+    await owner.Commands!.HandleCallback("cb-c9", 20, $"car:edit:{createdCar!.Id}");
+    await owner.Commands!.HandleCallback("cb-c10", 20, "car:apk"); // toggle OFF
+    await owner.Commands!.HandleCallback("cb-c11", 20, "car:setkm:120000");
+    bool carEditedOk = !createdCar.RequireApk && createdCar.MaxMileage == 120000;
+    owner.SearchList.Remove("toyota|91", out _);
+    Check("Telegram /cars menu creates and edits car searches (brand, price, km, year, fuel, gearbox, APK/NAP) via buttons",
+        carCreatedOk && carEditedOk);
+
+    // 19.6 Review bug fixes: RDW word boundaries, Vinted escaped RSC JSON & FR-Belgium safety, CHECK SELLER badge, short-title repost, fast EventLog lookup, live limiter update
+    string rdwNokia = RdwLookup.CheckTitleAgainstRdw("Nokia telefoon te koop", "KIA", "PICANTO");
+    string rdwBmwOnVw = RdwLookup.CheckTitleAgainstRdw("BMW 320i 1.4 TSI", "VOLKSWAGEN", "GOLF 1.4 TSI");
+    string vintedEscapedCountry = VintedSource.ParseItemCountryFromHtml("\\\"country_iso_code\\\":\\\"BE\\\"");
+    string checkSellerBody = Telegram.BuildListingMessageBody(new Listing
+    {
+        Title = "RTX 4090",
+        Price = 400,
+        TypicalPrice = 1500,
+        TypicalCount = 15,
+        PriceText = "€400",
+        City = "Utrecht",
+        Link = "/v/m9",
+        MatchedSearch = "rtx 4090",
+        SellerName = "Jan",
+        SellerVerified = true,
+        SellerYears = 0,
+        SellerReviewCount = 0
+    }, "⚠️ CHECK SELLER", dutch: false);
+    hist.Remember(new Listing { Id = "m8801", Title = "DDR5 32GB", SellerName = "Scam1", CategoryId = 331, Price = 55 }, "ddr5 32gb|322/331");
+    Listing fastShortRepost = new Listing { Id = "m8802", Title = "ddr5  32gb", SellerName = "Scam2", CategoryId = 331, Price = 50 };
+    HistoryEntry? shortRepostMatch = hist.FindRepost(fastShortRepost, out _, out bool shortCross);
+    EventLog.Write("sent", new { id = "fast-lookup-1", source = "Vinted", search = "ps5", title = "PS5 Slim", price = 240.0, category = 356 });
+    var fastFound = EventLog.FindRecentSent("fast-lookup-1");
+    var rateResp = await webClient.PostAsync("/api/settings",
+        new StringContent("""{"settings":{"marktplaatsMaxRequestsPerHour":450}}""", Encoding.UTF8, "application/json"));
+    Check("All review fixes verified (RDW boundaries, Vinted RSC JSON + BE-French, CHECK SELLER suppresses Great deal, short repost, fast EventLog, live limiter)",
+        rdwNokia != "" && rdwBmwOnVw != "" &&
+        vintedEscapedCountry == "BE" &&
+        !VintedSource.IsDefinitelyNonNlBeLanguage("FR") && VintedSource.IsDefinitelyNonNlBeLanguage("ES") &&
+        !checkSellerBody.Contains("Great deal") && !checkSellerBody.Contains("🚨 ⚠️") && checkSellerBody.Contains("0 reviews") &&
+        !Filters.IsScamHeavyCategory(new Listing { Title = "LG Monitor 27", CategoryId = 336 }, new SearchRule { Query = "monitor", Category = "322", SubCategory = 336 }) &&
+        Filters.IsScamHeavyCategory(new Listing { Title = "DDR5 32GB", CategoryId = 331 }, new SearchRule { Query = "ddr5 32gb", Category = "322", SubCategory = 331 }) &&
+        shortRepostMatch?.Id == "m8801" && shortCross &&
+        fastFound != null && fastFound.Value.Title == "PS5 Slim" && fastFound.Value.Search == "ps5" &&
+        rateResp.IsSuccessStatusCode && lim.MaxRequestsPerHourCeiling == 450);
 
     Console.WriteLine($"\n=== RESULT: {passed} passed, {failed} failed ===");
     Environment.Exit(failed == 0 ? 0 : 1);

@@ -221,6 +221,8 @@ public class WebDashboard : IDisposable
                 bool vinted = GetBool(root, "vinted", false);
                 bool tweedehands = GetBool(root, "tweedehands", false);
                 bool ebay = GetBool(root, "ebay", false);
+                bool ebayAuction = GetBool(root, "ebayAuction", false);
+                int ebayAuctionHours = GetInt(root, "ebayAuctionHours", 0);
                 bool locked = GetBool(root, "locked", false);
                 bool bieden = GetBool(root, "bieden", false);
                 int minPrice = GetInt(root, "minPrice", 0);
@@ -275,7 +277,9 @@ public class WebDashboard : IDisposable
                     Defect = defect,
                     Vinted = vinted,
                     Tweedehands = tweedehands,
-                    Ebay = ebay,
+                    Ebay = ebay || ebayAuction,
+                    EbayAuction = ebayAuction,
+                    EbayAuctionHours = Math.Max(0, ebayAuctionHours),
                     Locked = locked,
                     Bieden = bieden,
                     MinPrice = Math.Max(0, minPrice),
@@ -372,7 +376,9 @@ public class WebDashboard : IDisposable
                             Defect = GetBool(root, "defect", existing.Defect),
                             Vinted = GetBool(root, "vinted", existing.Vinted),
                             Tweedehands = GetBool(root, "tweedehands", existing.Tweedehands),
-                            Ebay = GetBool(root, "ebay", existing.Ebay),
+                            Ebay = GetBool(root, "ebay", existing.Ebay) || GetBool(root, "ebayAuction", existing.EbayAuction),
+                            EbayAuction = GetBool(root, "ebayAuction", existing.EbayAuction),
+                            EbayAuctionHours = Math.Max(0, GetInt(root, "ebayAuctionHours", existing.EbayAuctionHours)),
                             Locked = GetBool(root, "locked", existing.Locked),
                             Bieden = GetBool(root, "bieden", existing.Bieden),
                             MinPrice = Math.Max(0, GetInt(root, "minPrice", existing.MinPrice)),
@@ -389,7 +395,26 @@ public class WebDashboard : IDisposable
                                 : existing.SkipWords.ToArray()
                         };
 
-                        owner.SearchList.UpdateRule(updated);
+                        bool updatedOk = owner.SearchList.UpdateRule(updated, out string prevKey);
+                        if (!updatedOk)
+                        {
+                            res.StatusCode = 400;
+                            await WriteJsonAsync(res, new { ok = false, error = "Could not update search (duplicate query + category or invalid rule)." });
+                            return;
+                        }
+
+                        if (prevKey != "" && !prevKey.Equals(updated.Key, StringComparison.OrdinalIgnoreCase))
+                        {
+                            owner.RemoveWatermark(prevKey);
+                            owner.Scheduler.Remove(prevKey);
+                            owner.Stats.Remove(prevKey);
+                            owner.AutoPrices.RemoveOverride(prevKey);
+                        }
+                        if (existing.Urgent != updated.Urgent || existing.Slow != updated.Slow)
+                        {
+                            owner.Scheduler.Remove(updated.Key);
+                        }
+
                         await WriteJsonAsync(res, new { ok = true });
                         return;
                     }
@@ -402,6 +427,7 @@ public class WebDashboard : IDisposable
                             owner.RemoveWatermark(removedKey);
                             owner.Scheduler.Remove(removedKey);
                             owner.Stats.Remove(removedKey);
+                            owner.AutoPrices.RemoveOverride(removedKey);
                         }
 
                         await WriteJsonAsync(res, new { ok = true });
@@ -567,6 +593,14 @@ public class WebDashboard : IDisposable
                     owner.Settings.AutoApplyPrices = GetBool(sEl, "autoApplyPrices", owner.Settings.AutoApplyPrices);
                     owner.Settings.WeeklyAiAliases = GetBool(sEl, "weeklyAiAliases", owner.Settings.WeeklyAiAliases);
                     owner.Settings.BudgetEuros = Math.Max(0, GetDouble(sEl, "budgetEuros", owner.Settings.BudgetEuros));
+                    if (sEl.TryGetProperty("marktplaatsMaxRequestsPerHour", out _))
+                    {
+                        int reqPerHr = Math.Clamp(
+                            GetInt(sEl, "marktplaatsMaxRequestsPerHour", owner.Settings.MarktplaatsMaxRequestsPerHour),
+                            120, 1200);
+                        owner.Settings.MarktplaatsMaxRequestsPerHour = reqPerHr;
+                        limiter.SetMaxRequestsPerHour(reqPerHr);
+                    }
                     owner.Settings.AiEnabled = GetBool(sEl, "aiEnabled", owner.Settings.AiEnabled);
                     owner.Settings.AiProvider = GetStr(sEl, "aiProvider", owner.Settings.AiProvider);
                     owner.Settings.AiModel = GetStr(sEl, "aiModel", owner.Settings.AiModel);
@@ -796,6 +830,8 @@ public class WebDashboard : IDisposable
                 r.Vinted,
                 r.Tweedehands,
                 r.Ebay,
+                r.EbayAuction,
+                r.EbayAuctionHours,
                 r.Locked,
                 r.Bieden,
                 r.MinPrice,

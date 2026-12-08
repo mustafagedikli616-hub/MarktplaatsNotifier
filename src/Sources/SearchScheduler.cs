@@ -140,8 +140,8 @@ public class SearchScheduler
     private const double SlowStartSeconds = 900;       // 15 min
     private const double SlowMaxSeconds = 3600;        // 60 min
     private const double NightMinSeconds = 600;        // 10 min
-    private const double FirehoseBackupMinSeconds = 1800; // 30 min safety sweep
-    private const double FirehoseBackupMaxSeconds = 3600; // 60 min safety sweep
+    private const double FirehoseBackupMinSeconds = 3600; // 60 min (1h) safety sweep
+    private const double FirehoseBackupMaxSeconds = 7200; // 120 min (2h) safety sweep
     private const double SlowFirehoseBackupSeconds = 7200; // 120 min safety sweep for slow tier
 
     private readonly object syncLock = new object();
@@ -526,7 +526,7 @@ public class SearchScheduler
             bool covered = IsCoveredByFirehose(rule, coveredFeeds, fastCategoryMode);
             if (covered)
             {
-                reqPerHour += rule.Slow && !rule.Urgent ? 0.5 : 1.3; // 30-60m (or 2h slow) safety sweep
+                reqPerHour += rule.Slow && !rule.Urgent ? 0.5 : 0.75; // 1-2h (or 2h slow) safety sweep
             }
             else if (rule.Urgent)
             {

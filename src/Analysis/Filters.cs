@@ -140,14 +140,22 @@ public static class Filters
         return hour >= settings.NightStartHour && hour < settings.NightEndHour;
     }
 
+    // Scam-heavy L1/L2 categories only: Phones (820), Consoles (356), GPUs (353), CPUs (343), RAM (331, 344)
     private static readonly HashSet<string> ScamHeavyCategoryIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
-        "820", "356", "322", "31", "445", "91"
+        "820", "356", "353", "343", "331", "344"
     };
 
     private static readonly string[] ScamHeavyKeywords =
     {
-        "iphone", "macbook", "ps5", "playstation 5", "rtx", "switch", "fatbike", "dyson", "airpods", "ipad", "galaxy s2"
+        "iphone", "macbook", "ps5", "playstation 5", "rtx", "geforce", "radeon", "rx 6", "rx 7", "rx 9",
+        "videokaart", "ddr4", "ddr5", "werkgeheugen", "ryzen", "core i5", "core i7", "core i9", "core ultra",
+        "switch", "xbox series", "fatbike", "dyson", "airpods", "ipad", "galaxy s2"
+    };
+
+    private static readonly string[] ScamHeavyWholeWords =
+    {
+        "ram", "cpu", "gpu"
     };
 
     public static bool IsRiskyNewAccount(Listing ad)
@@ -162,9 +170,16 @@ public static class Filters
 
     public static bool IsScamHeavyCategory(Listing ad, SearchRule? rule = null)
     {
-        if (rule != null && rule.Category != "" && ScamHeavyCategoryIds.Contains(rule.Category))
+        if (rule != null)
         {
-            return true;
+            if (rule.SubCategory > 0 && ScamHeavyCategoryIds.Contains(rule.SubCategory.ToString(CultureInfo.InvariantCulture)))
+            {
+                return true;
+            }
+            if (rule.Category != "" && ScamHeavyCategoryIds.Contains(rule.Category))
+            {
+                return true;
+            }
         }
 
         if (ad.CategoryId > 0 && ScamHeavyCategoryIds.Contains(ad.CategoryId.ToString(CultureInfo.InvariantCulture)))
@@ -176,6 +191,14 @@ public static class Filters
         foreach (string kw in ScamHeavyKeywords)
         {
             if (text.Contains(kw, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        foreach (string word in ScamHeavyWholeWords)
+        {
+            if (HasWholeWord(text, word))
             {
                 return true;
             }
@@ -215,7 +238,7 @@ public static class Filters
             return false;
         }
 
-        if (rule != null && IsTooGoodToBeTrue(ad, rule))
+        if (IsTooGoodToBeTrue(ad, rule))
         {
             return false;
         }
@@ -924,5 +947,174 @@ public static class Filters
         }
 
         return string.Join(" · ", signs);
+    }
+
+    private static readonly (string Label, string[] Patterns, string[] QueryExcludeTokens)[] BonusComponents =
+    {
+        ("moederbord", new[] { "moederbord", "mainboard", "motherboard" }, new[] { "moederbord", "mainboard", "motherboard", "b450", "b550", "b650", "x570", "x670", "z690", "z790", "am4", "am5" }),
+        ("ram", new[] { "werkgeheugen", "ddr5", "ddr4", "ram" }, new[] { "ram", "werkgeheugen", "ddr4", "ddr5", "sodimm", "geheugen" }),
+        ("koeler", new[] { "waterkoeling", "cpu koeler", "cpu-koeler", "koeler", "aio" }, new[] { "koeler", "waterkoeling", "aio", "noctua" }),
+        ("voeding", new[] { "voeding", "psu" }, new[] { "voeding", "psu" }),
+        ("kast", new[] { "behuizing", "kast" }, new[] { "kast", "behuizing", "pc case" }),
+        ("ssd", new[] { "nvme", "ssd" }, new[] { "ssd", "nvme", "m.2" }),
+        ("processor", new[] { "processor", "cpu" }, new[] { "cpu", "processor", "ryzen", "core i", "5600", "5700", "5800", "7600", "7800", "9800", "12400", "12600", "12700", "13600", "13700", "14600", "14700" }),
+        ("videokaart", new[] { "videokaart", "gpu" }, new[] { "gpu", "videokaart", "rtx", "gtx", "rx ", "radeon", "geforce" }),
+        ("controller", new[] { "controllers", "controller" }, new[] { "controller", "dualsense", "joycon", "joy-con" }),
+        ("games", new[] { "spellen", "games" }, new[] { "game", "games", "spel", "spellen" }),
+        ("monitor", new[] { "monitor" }, new[] { "monitor", "odyssey", "ultragear", "ultrawide" }),
+        ("toetsenbord", new[] { "toetsenbord" }, new[] { "toetsenbord", "keyboard" }),
+        ("muis", new[] { "muis" }, new[] { "muis", "mouse" })
+    };
+
+    private static readonly Regex BonusPrefixRegex = new Regex(
+        @"(?:\b(?:inclusief|incl\.?|met|gratis|cadeau|kado|extra|plus)\b|\+)\s*(?:(?:een|de|het|ook|nog|extra|nieuwe|goede|originele|stock|\d+x?)\s+){0,3}(?<rest>[a-z0-9][a-z0-9\-\s/+]{1,48})",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex BonusSuffixRegex = new Regex(
+        @"(?<item>\b(?:moederbord|mainboard|motherboard|ram|werkgeheugen|ddr4|ddr5|koeler|cpu[\s-]?koeler|waterkoeling|aio|voeding|psu|kast|behuizing|ssd|nvme|processor|cpu|videokaart|gpu|controllers?|games|spellen|monitor|toetsenbord|muis)\b)\s+(?:erbij|gratis|cadeau|kado|meegeleverd|inbegrepen|krijg\s+je\s+erbij)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex GenericGratisBonusRegex = new Regex(
+        @"\b(?:gratis|cadeau|kado)\s+(?<item>[a-z0-9][a-z0-9\-]{2,24}(?:\s+[a-z0-9][a-z0-9\-]{2,20})?)",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex BonusNegationTailRegex = new Regex(
+        @"\b(?:geen|zonder|excl\.?|exclusief|niet\s+inclusief|niet\s+incl\.?|niet\s+met|niet\s+erbij)\s*$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly HashSet<string> NonBonusWords = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "verzenden", "verzending", "ophalen", "afhalen", "bezorgen", "bezorging", "parkeren", "testen",
+        "gekregen", "gehad", "gekocht", "gedaan", "gegeven", "tip", "doen", "op", "te", "voor", "als",
+        "doos", "bon", "factuur", "garantie", "kabel", "kabels", "boekje", "handleiding", "stroomkabel",
+        "af", "thuis", "proberen", "kijken", "bieden", "info", "advies", "hulp", "check",
+        "erbij", "bij", "mee", "van", "een", "het", "de", "ook", "nog", "wel", "niet", "geen"
+    };
+
+    // Detects bundle/freebie extras in title or description (e.g. "inclusief moederbord", "met ram en voeding",
+    // "koeler erbij", "gratis games") so callers can raise max price by 1.5x and highlight the bonus.
+    public static string FindBundleBonus(string description, string searchQuery = "")
+    {
+        if (string.IsNullOrWhiteSpace(description))
+        {
+            return "";
+        }
+
+        string lower = description.ToLowerInvariant();
+        string qLower = (searchQuery ?? "").ToLowerInvariant();
+        bool isWholeComputerSearch = qLower != "" && ComputerSearchMarkers.Any(m => HasWholeWord(qLower, m));
+        List<string> found = new List<string>();
+
+        bool IsQueryItem(string label, string[] queryExcludes)
+        {
+            if (isWholeComputerSearch &&
+                label is "moederbord" or "ram" or "koeler" or "voeding" or "kast" or "ssd" or "processor" or "videokaart")
+            {
+                return true;
+            }
+
+            if (qLower == "")
+            {
+                return false;
+            }
+            foreach (string ex in queryExcludes)
+            {
+                if (qLower.Contains(ex, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        bool IsNegatedBefore(int index)
+        {
+            int start = Math.Max(0, index - 28);
+            string before = lower.Substring(start, index - start).TrimEnd();
+            return BonusNegationTailRegex.IsMatch(before);
+        }
+
+        void TryAddComponent(string textFragment, int matchStartIndex)
+        {
+            if (IsNegatedBefore(matchStartIndex))
+            {
+                return;
+            }
+
+            foreach (var (label, patterns, queryExcludes) in BonusComponents)
+            {
+                if (found.Contains(label) || IsQueryItem(label, queryExcludes))
+                {
+                    continue;
+                }
+
+                foreach (string pat in patterns)
+                {
+                    if (HasWholeWord(textFragment, pat))
+                    {
+                        found.Add(label);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 1. Prefix patterns: "inclusief/met/+/gratis/cadeau ... moederbord, ram, koeler, voeding, kast..."
+        foreach (Match m in BonusPrefixRegex.Matches(lower))
+        {
+            string rest = m.Groups["rest"].Value;
+            // Cut at sentence/clause boundaries that introduce negations like "zonder ..."
+            int negSplit = rest.IndexOf(" zonder ", StringComparison.Ordinal);
+            if (negSplit >= 0) rest = rest.Substring(0, negSplit);
+            int exclSplit = rest.IndexOf(" excl", StringComparison.Ordinal);
+            if (exclSplit >= 0) rest = rest.Substring(0, exclSplit);
+            TryAddComponent(rest, m.Index);
+        }
+
+        // 2. Suffix patterns: "moederbord erbij", "koeler gratis", "voeding cadeau", "ram meegeleverd"
+        foreach (Match m in BonusSuffixRegex.Matches(lower))
+        {
+            TryAddComponent(m.Groups["item"].Value, m.Index);
+        }
+
+        if (found.Count > 0)
+        {
+            return string.Join(" + ", found.Take(3)) + " erbij";
+        }
+
+        // 3. Fallback for explicit "gratis <item>" / "cadeau <item>" when not a cliché like "gratis verzending" / "cadeau gekregen"
+        foreach (Match m in GenericGratisBonusRegex.Matches(lower))
+        {
+            if (IsNegatedBefore(m.Index))
+            {
+                continue;
+            }
+
+            string rawItem = m.Groups["item"].Value.Trim();
+            string[] words = rawItem.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (words.Length == 0 || NonBonusWords.Contains(words[0]))
+            {
+                continue;
+            }
+            if (words.Length > 1 && NonBonusWords.Contains(words[1]))
+            {
+                rawItem = words[0];
+            }
+            if (rawItem.Length < 3 || NonBonusWords.Contains(rawItem))
+            {
+                continue;
+            }
+            // Ignore "als cadeau" / "voor cadeau"
+            int start = Math.Max(0, m.Index - 10);
+            string before = lower.Substring(start, m.Index - start).TrimEnd();
+            if (before.EndsWith("als", StringComparison.Ordinal) || before.EndsWith("voor", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            return $"{rawItem} erbij";
+        }
+
+        return "";
     }
 }

@@ -38,12 +38,13 @@ public class VintedSource : IListingSource
         @",\s*Staat:\s*([^,]+)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
+    // Matches both plain JSON ("country_iso_code":"NL") and Next.js RSC escaped JSON (\"country_iso_code\":\"NL\")
     private static readonly Regex CountryCodeRegex = new Regex(
-        @"""(?:country_iso_code|country_code)""\s*:\s*""([A-Z]{2})""",
+        @"\\?""(?:country_iso_code|country_code)\\?""\s*:\s*\\?""([A-Z]{2})\\?""",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly Regex CountryTitleRegex = new Regex(
-        @"""(?:country_title_local|country_title)""\s*:\s*""([^""]+)""",
+        @"\\?""(?:country_title_local|country_title)\\?""\s*:\s*\\?""([^""\\]+)\\?""",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     // High-confidence non-NL/BE listing markers so we can skip obvious FR/ES/IT/PT/PL ads without fetching item HTML
@@ -63,6 +64,14 @@ public class VintedSource : IListingSource
     public QuerySeenCache Seen { get; } = new QuerySeenCache();
     private readonly object countryCacheLock = new object();
     private readonly Dictionary<string, string> itemCountryCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim itemFetchGate = new SemaphoreSlim(1, 1);
+    private DateTime lastItemFetch = DateTime.MinValue;
+
+    // French ("FR") can belong to Belgian (Walloon, BE) sellers, so only definitely non-NL/BE languages
+    // (ES, IT, PT, PL) should be pre-skipped before checking the item page country.
+    public static bool IsDefinitelyNonNlBeLanguage(string langCode) =>
+        !string.IsNullOrWhiteSpace(langCode) &&
+        !langCode.Equals("FR", StringComparison.OrdinalIgnoreCase);
 
     public async Task<(string Query, List<Listing> NewAds)> FetchNextDueAsync(
         HttpClient client,
@@ -394,45 +403,87 @@ public class VintedSource : IListingSource
             }
         }
 
-        if (DateTime.Now < blockedUntil || string.IsNullOrWhiteSpace(itemUrl))
+        if (DateTime.Now < blockedUntil || Throttler?.IsCoolingDown(Name) == true || string.IsNullOrWhiteSpace(itemUrl))
         {
             return "";
         }
 
+        await itemFetchGate.WaitAsync();
         try
         {
+            lock (countryCacheLock)
+            {
+                if (itemCountryCache.TryGetValue(itemId, out string? cachedAfterWait))
+                {
+                    return cachedAfterWait;
+                }
+            }
+
+            if (DateTime.Now < blockedUntil || Throttler?.IsCoolingDown(Name) == true)
+            {
+                return "";
+            }
+
+            int minGapMs = Math.Max(1500, Math.Min(8000, (Throttler?.GetDelayMs(Name) ?? 1500) / 4));
+            double elapsedSinceLast = (DateTime.Now - lastItemFetch).TotalMilliseconds;
+            if (elapsedSinceLast < minGapMs)
+            {
+                await Task.Delay((int)(minGapMs - elapsedSinceLast));
+            }
+            lastItemFetch = DateTime.Now;
+
+            Stopwatch sw = Stopwatch.StartNew();
             using HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Get, itemUrl);
             req.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
             req.Headers.TryAddWithoutValidation("Accept-Language", "nl-NL,nl;q=0.9,en;q=0.8");
             req.Headers.TryAddWithoutValidation("Referer", "https://www.vinted.nl/");
 
             using HttpResponseMessage resp = await client.SendAsync(req);
+            sw.Stop();
+            EventLog.Write("request", new
+            {
+                source = Name,
+                kind = "item_country",
+                status = (int)resp.StatusCode,
+                ms = sw.ElapsedMilliseconds
+            });
+
             if (resp.StatusCode == HttpStatusCode.Forbidden || resp.StatusCode == HttpStatusCode.TooManyRequests)
             {
+                Throttler?.RecordFailure(Name, (int)resp.StatusCode);
                 blockedUntil = DateTime.Now.AddMinutes(30);
                 return "";
             }
 
             if (!resp.IsSuccessStatusCode)
             {
+                Throttler?.RecordFailure(Name, (int)resp.StatusCode);
                 return "";
             }
 
+            Throttler?.RecordSuccess(Name, sw.ElapsedMilliseconds);
             string html = await resp.Content.ReadAsStringAsync();
             string country = ParseItemCountryFromHtml(html);
-            lock (countryCacheLock)
+            if (country != "")
             {
-                if (itemCountryCache.Count > 2000)
+                lock (countryCacheLock)
                 {
-                    itemCountryCache.Clear();
+                    if (itemCountryCache.Count > 2000)
+                    {
+                        itemCountryCache.Clear();
+                    }
+                    itemCountryCache[itemId] = country;
                 }
-                itemCountryCache[itemId] = country;
             }
             return country;
         }
         catch
         {
             return "";
+        }
+        finally
+        {
+            itemFetchGate.Release();
         }
     }
 

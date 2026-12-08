@@ -283,6 +283,7 @@ public partial class CommandHandler
             new[]
             {
                 Telegram.CallbackButton(s.MorningDigestEnabled ? "☀️ Digest: ON" : "☀️ Digest: OFF", "set:digest"),
+                Telegram.CallbackButton(L("🚗 Car settings", "🚗 Auto's"), "menu:cars"),
                 Telegram.CallbackButton("🏠 Menu", "menu:home")
             }
         });
