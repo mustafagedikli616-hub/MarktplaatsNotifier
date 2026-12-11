@@ -101,7 +101,7 @@ public partial class CommandHandler
         string keyStatus = isOllama ? "Not needed (local)" : (hasKey ? "✅ Configured" : "❌ Not set");
 
         StringBuilder sb = new StringBuilder();
-        sb.AppendLine("🤖 <b>AI Photo & Deal Grader</b>\n");
+        sb.AppendLine("🤖 <b>AI Photo &amp; Deal Grader</b>\n");
         sb.AppendLine($"Status: <b>{(s.AiEnabled ? "🟢 ON" : "⚪ OFF")}</b>");
         sb.AppendLine($"Provider: <b>{Encode(s.AiProvider)}</b>");
         sb.AppendLine($"Model: <code>{Encode(s.AiModel)}</code>");

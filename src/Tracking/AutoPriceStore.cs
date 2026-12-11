@@ -63,7 +63,13 @@ public class AutoPriceStore
         {
             if (overrides.TryGetValue(rule.Key, out AutoPriceEntry? entry) && entry.EffectiveMaxPrice > 0)
             {
-                return entry.EffectiveMaxPrice;
+                // If the user manually edited the rule's MaxPrice in searches.txt or UI, ignore stale override
+                if (entry.BaseMaxPrice > 0 && entry.BaseMaxPrice != rule.MaxPrice)
+                {
+                    return rule.MaxPrice;
+                }
+
+                return rule.MinPrice > 0 ? Math.Max(rule.MinPrice, entry.EffectiveMaxPrice) : entry.EffectiveMaxPrice;
             }
 
             return rule.MaxPrice;

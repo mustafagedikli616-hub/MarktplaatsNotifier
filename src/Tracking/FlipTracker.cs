@@ -85,6 +85,11 @@ public class FlipTracker
 
     private void SaveUnlocked()
     {
+        string? dir = Path.GetDirectoryName(filePath);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
         string tempPath = filePath + ".tmp";
         File.WriteAllText(tempPath, JsonSerializer.Serialize(items, JsonOptions));
         File.Move(tempPath, filePath, overwrite: true);
@@ -100,13 +105,14 @@ public class FlipTracker
 
     public FlipItem AddPurchase(string name, double buyPrice)
     {
+        double cleanPrice = double.IsFinite(buyPrice) && buyPrice >= 0 ? Math.Round(buyPrice, 2) : 0;
         lock (syncLock)
         {
             FlipItem item = new FlipItem
             {
                 Id = nextId++,
-                Name = name.Trim(),
-                BuyPrice = buyPrice,
+                Name = (name ?? "").Trim(),
+                BuyPrice = cleanPrice,
                 BoughtAt = DateTime.Now
             };
             items.Add(item);
@@ -159,10 +165,21 @@ public class FlipTracker
 
     private FlipItem? FindUnlocked(string query, bool preferUnsold = true)
     {
-        string clean = query.Trim().TrimStart('#');
-        if (int.TryParse(clean, out int id))
+        string trimmed = (query ?? "").Trim();
+        bool explicitId = trimmed.StartsWith('#');
+        string clean = trimmed.TrimStart('#').Trim();
+        if (clean == "")
         {
-            return items.FirstOrDefault(i => i.Id == id);
+            return null;
+        }
+
+        if (int.TryParse(clean, NumberStyles.Integer, CultureInfo.InvariantCulture, out int id))
+        {
+            FlipItem? byId = items.FirstOrDefault(i => i.Id == id);
+            if (byId != null || explicitId)
+            {
+                return byId;
+            }
         }
 
         IEnumerable<FlipItem> ordered = preferUnsold
@@ -180,6 +197,11 @@ public class FlipTracker
 
     public FlipItem? AddParts(string query, double partsCost)
     {
+        if (!double.IsFinite(partsCost) || partsCost < 0)
+        {
+            return null;
+        }
+
         lock (syncLock)
         {
             FlipItem? item = FindUnlocked(query, preferUnsold: true);
@@ -188,14 +210,22 @@ public class FlipTracker
                 return null;
             }
 
-            item.PartsCost += partsCost;
+            item.PartsCost = Math.Round(item.PartsCost + partsCost, 2);
             SaveUnlocked();
             return item;
         }
     }
 
-    public FlipItem? MarkSold(string query, double sellPrice)
+    public FlipItem? MarkSold(string query, double sellPrice) => MarkSold(query, sellPrice, out _);
+
+    public FlipItem? MarkSold(string query, double sellPrice, out double? previousSellPrice)
     {
+        previousSellPrice = null;
+        if (!double.IsFinite(sellPrice) || sellPrice < 0)
+        {
+            return null;
+        }
+
         lock (syncLock)
         {
             FlipItem? item = FindUnlocked(query, preferUnsold: true);
@@ -204,7 +234,8 @@ public class FlipTracker
                 return null;
             }
 
-            item.SellPrice = sellPrice;
+            previousSellPrice = item.SellPrice;
+            item.SellPrice = Math.Round(sellPrice, 2);
             item.SoldAt = DateTime.Now;
             SaveUnlocked();
             return item;
@@ -247,7 +278,10 @@ public class FlipTracker
         if (soldAll.Count > 0)
         {
             sb.AppendLine(dutch ? "\n✅ <b>Recente verkopen:</b>" : "\n✅ <b>Recent sales:</b>");
-            foreach (FlipItem item in soldAll.TakeLast(5).Reverse())
+            foreach (FlipItem item in soldAll
+                         .OrderByDescending(i => i.SoldAt ?? DateTime.MinValue)
+                         .ThenByDescending(i => i.Id)
+                         .Take(5))
             {
                 sb.AppendLine(
                     $"• #{item.Id} {System.Net.WebUtility.HtmlEncode(item.Name)} — {Listing.FormatEuro(item.TotalCost)} → {Listing.FormatEuro(item.SellPrice!.Value)} ({FormatSignedEuro(item.Profit ?? 0)})");
@@ -266,6 +300,11 @@ public class FlipTracker
 
     public static string FormatSignedEuro(double amount)
     {
+        if (!double.IsFinite(amount) || Math.Abs(Math.Round(amount, 2)) < 0.005)
+        {
+            return "+" + Listing.FormatEuro(0);
+        }
+
         return amount >= 0 ? "+" + Listing.FormatEuro(amount) : "-" + Listing.FormatEuro(-amount);
     }
 }

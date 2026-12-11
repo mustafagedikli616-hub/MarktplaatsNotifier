@@ -18,8 +18,12 @@ public partial class CommandHandler
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly Regex SnoozeDurationPattern = new Regex(
-        @"^(\d+)\s*(m|min|mins|h|hr|hrs|u|uur|d|day|days)?$",
+        @"^(\d+)\s*(m|min|mins|minute|minutes|minuut|minuten|h|hr|hrs|hour|hours|u|uur|uren|d|day|days|dag|dagen)?$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex DutchPostcodeRegex = new Regex(
+        @"^[1-9]\d{3}[A-Z]{2}$",
+        RegexOptions.Compiled);
 
     private static readonly (string Label, string Id)[] Categories =
     {
@@ -91,11 +95,24 @@ public partial class CommandHandler
     private string pendingFlipName = "";
     private int editFlipId = 0;
     private bool pendingOnboardingTour = false;
+    private int tuneUpRunning = 0;
 
     // 1-tap Undo memory
     private SearchRule? lastDeletedRule;
     private FlipItem? lastDeletedFlip;
     private WatchItem? lastDeletedWatch;
+
+    private void ResetWizardState()
+    {
+        step = "";
+        pendingRule = new SearchRule();
+        draftCarRule = null;
+        editCarRuleId = 0;
+        editRuleId = 0;
+        editFlipId = 0;
+        targetWatchId = "";
+        pendingFlipName = "";
+    }
 
     public CommandHandler(
         UserSession session,
@@ -161,11 +178,11 @@ public partial class CommandHandler
 
         if (text.StartsWith('/'))
         {
-            step = "";
+            ResetWizardState();
         }
         else if (step != "")
         {
-            await HandleStepInput(text);
+            await HandleStepInput(text, messageId);
             return;
         }
         else if (MarktplaatsUrlParser.TryExtractListingUrl(text, out string sharedListingUrl, out string sharedItemId))
@@ -195,7 +212,7 @@ public partial class CommandHandler
         }
         else if (text == "/cancel")
         {
-            step = "";
+            ResetWizardState();
             await session.Telegram.SendText(L("👍 Cancelled.", "👍 Geannuleerd."));
         }
         else if (text == "/add" || text.StartsWith("/add "))
@@ -335,7 +352,7 @@ public partial class CommandHandler
         {
             await SendBackupZip();
         }
-        else if (text == "/ebaykeys" || text.StartsWith("/ebaykeys ") || text.StartsWith("/ebaykeys\n"))
+        else if (text == "/ebaykeys" || (text.StartsWith("/ebaykeys", StringComparison.Ordinal) && text.Length > 9 && char.IsWhiteSpace(text[9])))
         {
             await HandleEbayKeysCommand(text, messageId);
         }
@@ -378,9 +395,21 @@ public partial class CommandHandler
         }
         else if (text == "/tuneup")
         {
-            await session.Telegram.SendText("🛠️ Building weekly report & tune-up suggestions...");
-            var (html, markup) = await session.TuneUp.BuildSundayTuneUpAsync(session, markWeekSent: false);
-            await session.Telegram.SendText(html, markup, parseMode: "HTML");
+            if (Interlocked.CompareExchange(ref tuneUpRunning, 1, 0) != 0)
+            {
+                await session.Telegram.SendText("⏳ Tune-up is already running, please wait...");
+                return;
+            }
+            try
+            {
+                await session.Telegram.SendText("🛠️ Building weekly report & tune-up suggestions...");
+                var (html, markup) = await session.TuneUp.BuildSundayTuneUpAsync(session, markWeekSent: false);
+                await session.Telegram.SendText(html, markup, parseMode: "HTML");
+            }
+            finally
+            {
+                Interlocked.Exchange(ref tuneUpRunning, 0);
+            }
         }
         else if (text == "/test")
         {
@@ -459,8 +488,7 @@ public partial class CommandHandler
         }
         else if (text == "/resume")
         {
-            session.Paused = false;
-            session.PausedUntil = null;
+            session.SetPaused(false, null);
             await session.Telegram.SendText(L("▶️ Searching again.", "▶️ Zoeken hervat."));
         }
         else if (text == "/status")
@@ -481,7 +509,7 @@ public partial class CommandHandler
         // Main Home Menu navigation
         if (action == "menu" && parts.Length >= 2)
         {
-            step = "";
+            ResetWizardState();
             await HandleMenuCallback(callbackId, messageId, parts[1]);
             return;
         }
@@ -489,6 +517,7 @@ public partial class CommandHandler
         // 1-tap Undo
         if (action == "undo" && parts.Length >= 2)
         {
+            step = "";
             await HandleUndoCallback(callbackId, messageId, parts[1]);
             return;
         }
@@ -496,6 +525,7 @@ public partial class CommandHandler
         // Starter packs
         if (action == "pack" && parts.Length >= 2)
         {
+            step = "";
             await HandleStarterPackCallback(callbackId, messageId, parts[1]);
             return;
         }
@@ -503,6 +533,7 @@ public partial class CommandHandler
         // Pause / Snooze buttons
         if (action == "snz" && parts.Length >= 2)
         {
+            step = "";
             await HandleSnoozeCallback(callbackId, messageId, parts[1]);
             return;
         }
@@ -551,6 +582,7 @@ public partial class CommandHandler
                 await session.Telegram.AnswerCallbackQuery(callbackId, ok ? "Applied ✅" : msg);
                 if (ok)
                 {
+                    await RefreshTuneUpMarkup(messageId);
                     await session.Telegram.SendText(msg);
                 }
             }
@@ -558,6 +590,7 @@ public partial class CommandHandler
             {
                 string msg = session.TuneUp.DismissSuggestion(tuId);
                 await session.Telegram.AnswerCallbackQuery(callbackId, msg);
+                await RefreshTuneUpMarkup(messageId);
             }
             return;
         }
@@ -566,20 +599,22 @@ public partial class CommandHandler
         if (action == "msg" && parts.Length >= 2)
         {
             string msgItemId = string.Join(":", parts.Skip(1));
+            string userHash = EventLog.HashUser(session.ChatId);
             SentListingRef? recent = session.GetRecentById(msgItemId);
             HistoryEntry? hist = session.History.GetById(msgItemId);
-            var logged = recent == null && hist == null ? EventLog.FindRecentSent(msgItemId) : null;
+            var logged = recent == null && hist == null ? EventLog.FindRecentSent(msgItemId, userHash: userHash) : null;
 
             string title = recent?.Title ?? hist?.Title ?? logged?.Title ?? "";
             double price = recent != null && recent.Price > 0
                 ? recent.Price
                 : (hist != null && hist.Price > 0 ? hist.Price : (logged?.Price ?? 0));
-            double suggestedOffer = price > 0 ? Math.Round(price * 0.85) : 0;
+            bool isFree = string.Equals(recent?.PriceType, "FREE", StringComparison.OrdinalIgnoreCase);
+            double suggestedOffer = !isFree && price > 0 ? Math.Round(price * 0.85) : 0;
             bool canShip = recent?.CanShip ?? true;
             string hintQ = recent?.HintQuestion ?? "";
             string aiOpener = recent?.AiOpener ?? "";
 
-            string buyMsg = Filters.BuildBuyMessage(title, price, suggestedOffer, canShip, hintQ, aiOpener);
+            string buyMsg = Filters.BuildBuyMessage(title, price, suggestedOffer, canShip, hintQ, aiOpener, isFree);
             await session.Telegram.AnswerCallbackQuery(callbackId, "Tap the message to copy!");
             await session.Telegram.SendText(
                 $"💬 <b>{L("Tap to copy message:", "Tik om bericht te kopiëren:")}</b>\n\n<code>{Encode(buyMsg)}</code>",
@@ -592,21 +627,32 @@ public partial class CommandHandler
         {
             string vote = parts[1];
             string fbItemId = string.Join(":", parts.Skip(2));
-            HistoryEntry? hist = session.History.GetById(fbItemId);
+            string userHash = EventLog.HashUser(session.ChatId);
             SentListingRef? recent = session.GetRecentById(fbItemId);
-            var logged = (hist == null && recent == null) || string.IsNullOrEmpty(hist?.Title ?? recent?.Title)
-                ? EventLog.FindRecentSent(fbItemId)
+            HistoryEntry? hist = session.History.GetById(fbItemId);
+            var logged = recent == null || string.IsNullOrEmpty(recent.Title) || string.IsNullOrEmpty(recent.MatchedSearch)
+                ? EventLog.FindRecentSent(fbItemId, userHash: userHash)
                 : null;
 
-            string fbTitle = !string.IsNullOrEmpty(hist?.Title) ? hist.Title : (!string.IsNullOrEmpty(recent?.Title) ? recent.Title : (logged?.Title ?? ""));
-            string fbSearch = !string.IsNullOrEmpty(hist?.Search) ? hist.Search : (!string.IsNullOrEmpty(recent?.MatchedSearch) ? recent.MatchedSearch : (logged?.Search ?? ""));
-            double fbPrice = hist != null && hist.Price > 0 ? hist.Price : (recent != null && recent.Price > 0 ? recent.Price : (logged?.Price ?? 0));
-            int fbCategory = hist != null && hist.Category > 0 ? hist.Category : (recent != null && recent.CategoryId > 0 ? recent.CategoryId : (logged?.Category ?? 0));
-            string fbSource = !string.IsNullOrEmpty(recent?.Source) ? recent.Source : (logged?.Source ?? (fbItemId.StartsWith("vinted-") ? "Vinted" : "Marktplaats"));
+            string fbTitle = !string.IsNullOrEmpty(recent?.Title)
+                ? recent.Title
+                : (!string.IsNullOrEmpty(logged?.Title) ? logged.Value.Title : (hist?.Title ?? ""));
+            string fbSearch = !string.IsNullOrEmpty(recent?.MatchedSearch)
+                ? recent.MatchedSearch
+                : (!string.IsNullOrEmpty(logged?.Search) ? logged.Value.Search : (hist?.Search ?? ""));
+            double fbPrice = recent != null && recent.Price > 0
+                ? recent.Price
+                : (logged != null && logged.Value.Price > 0 ? logged.Value.Price : (hist?.Price ?? 0));
+            int fbCategory = recent != null && recent.CategoryId > 0
+                ? recent.CategoryId
+                : (logged != null && logged.Value.Category > 0 ? logged.Value.Category : (hist?.Category ?? 0));
+            string fbSource = !string.IsNullOrEmpty(recent?.Source)
+                ? recent.Source
+                : (!string.IsNullOrEmpty(logged?.Source) ? logged.Value.Source : InferSourceFromId(fbItemId));
 
             EventLog.Write("feedback", new
             {
-                user = EventLog.HashUser(session.ChatId),
+                user = userHash,
                 id = fbItemId,
                 source = fbSource,
                 vote,
@@ -776,7 +822,7 @@ public partial class CommandHandler
             rule.Urgent = tierChoice == "urgent";
             rule.Slow = tierChoice == "slow";
             session.SearchList.UpdateRule(rule);
-            session.Scheduler.Remove(rule.Key);
+            session.Scheduler.WakeUpRuleAndGroups(rule);
             string toast = rule.Urgent ? "Speed: Urgent 🚨" : (rule.Slow ? "Speed: Slow 🐢" : "Speed: Normal ⚖️");
             await RunWithCallbackAck(callbackId, () => SendSearchDetail(rule, sspdPage, messageId), toast);
         }
@@ -808,7 +854,7 @@ public partial class CommandHandler
             }
 
             session.SearchList.UpdateRule(rule);
-            session.Scheduler.Remove(rule.Key);
+            session.Scheduler.WakeUpRuleAndGroups(rule);
             string toast = rule.Urgent ? "Tier: Urgent 🚨" : (rule.Slow ? "Tier: Slow 🐢" : "Tier: Normal ⚖️");
             await RunWithCallbackAck(callbackId, () => SendSearchDetail(rule, turgPage, messageId), toast);
         }
@@ -910,6 +956,12 @@ public partial class CommandHandler
         }
         else if (action == "nat" && parts.Length >= 2 && parts[1] == "cat")
         {
+            if (string.IsNullOrWhiteSpace(pendingRule.Query))
+            {
+                await session.Telegram.AnswerCallbackQuery(callbackId, "Prompt expired");
+                await session.Telegram.EditMessage(messageId, "⚠️ That prompt expired. Send /add to add a search.", HomeButtonMarkup());
+                return;
+            }
             await session.Telegram.AnswerCallbackQuery(callbackId);
             await AskCategoryForAdd(messageId);
         }
@@ -1008,18 +1060,22 @@ public partial class CommandHandler
         }
         else if (action == "set" && parts.Length >= 2)
         {
+            step = "";
             await HandleSettingsCallback(callbackId, messageId, parts[1]);
         }
         else if (action == "blk" && parts.Length >= 2)
         {
+            step = "";
             await HandleBlockCallback(callbackId, messageId, parts);
         }
         else if (action == "ai" && parts.Length >= 2)
         {
+            step = "";
             await HandleAiCallback(callbackId, messageId, parts);
         }
         else if (action == "usr" && parts.Length >= 3 && parts[1] == "del" && session.IsOwner)
         {
+            step = "";
             string targetId = parts[2];
             bool removed = userManager.RemoveUser(targetId);
             await session.Telegram.AnswerCallbackQuery(callbackId, removed ? "User removed" : "Couldn't remove");
@@ -1031,29 +1087,102 @@ public partial class CommandHandler
         }
     }
 
-    private static bool TryParseEuro(string raw, out double value)
+    private async Task RefreshTuneUpMarkup(long messageId)
     {
-        string clean = raw.Replace("€", "").Trim().Replace(",", ".");
-        return double.TryParse(clean, NumberStyles.Float, CultureInfo.InvariantCulture, out value);
+        List<TuneUpSuggestion> pending = session.TuneUp.GetPendingSuggestions()
+            .OrderBy(s => s.Id)
+            .Take(10)
+            .ToList();
+        List<object[]> rows = new List<object[]>();
+        foreach (TuneUpSuggestion s in pending)
+        {
+            string shortLbl = s.Kind switch
+            {
+                "price" => $"{Telegram.SafeTruncate(s.Query, 14)} → €{s.NewPrice}",
+                "alias" => $"+alias {s.AliasValue}",
+                "rmskip" => $"-skip {s.TargetWord}",
+                "addskip" => $"+skip {s.TargetWord}",
+                _ => $"#{s.Id}"
+            };
+            rows.Add(new[]
+            {
+                Telegram.CallbackButton($"✅ {shortLbl}", $"tu:ok:{s.Id}"),
+                Telegram.CallbackButton("❌ Skip", $"tu:no:{s.Id}")
+            });
+        }
+        rows.Add(new[] { Telegram.CallbackButton("🏠 Menu", "menu:home") });
+        await session.Telegram.EditReplyMarkup(messageId, Telegram.InlineKeyboard(rows));
     }
 
-    private static string NormalizeCommand(string text)
+    private static string InferSourceFromId(string itemId)
     {
-        if (!text.StartsWith('/'))
+        if (string.IsNullOrEmpty(itemId)) return "Marktplaats";
+        if (itemId.StartsWith("vinted-", StringComparison.OrdinalIgnoreCase)) return "Vinted";
+        if (itemId.StartsWith("ebay-", StringComparison.OrdinalIgnoreCase)) return "eBay.de";
+        if (itemId.StartsWith("2dh-", StringComparison.OrdinalIgnoreCase)) return "2dehands.be";
+        if (itemId.StartsWith("cb-", StringComparison.OrdinalIgnoreCase)) return "Coolblue Tweedekans";
+        if (itemId.StartsWith("tw", StringComparison.OrdinalIgnoreCase)) return "Tweakers";
+        return "Marktplaats";
+    }
+
+    public static bool TryParseEuro(string raw, out double value)
+    {
+        value = 0;
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return false;
+        }
+
+        string clean = raw.Replace("€", "").Replace("EUR", "", StringComparison.OrdinalIgnoreCase)
+            .Replace("eur", "", StringComparison.OrdinalIgnoreCase)
+            .Replace(",-", "").Replace(".-", "").Trim();
+        if (clean == "" || clean.StartsWith('-'))
+        {
+            return false;
+        }
+
+        if (clean is "0" or "0.0" or "0,0" or "0.00" or "0,00")
+        {
+            value = 0;
+            return true;
+        }
+
+        // Strict character check so "abc" or "NaN" or "Infinity" never parses
+        foreach (char c in clean)
+        {
+            if (!char.IsDigit(c) && c != '.' && c != ',' && c != ' ')
+            {
+                return false;
+            }
+        }
+
+        string noSpaces = clean.Replace(" ", "");
+        if (!AdaptiveHtmlExtractor.TryParseFlexiblePrice(noSpaces, out double parsed) || !double.IsFinite(parsed) || parsed <= 0)
+        {
+            return false;
+        }
+
+        value = Math.Round(parsed, 2);
+        return true;
+    }
+
+    public static string NormalizeCommand(string text)
+    {
+        if (string.IsNullOrEmpty(text) || !text.StartsWith('/'))
         {
             return text;
         }
 
-        int spaceIndex = text.IndexOf(' ');
-        string commandPart = spaceIndex >= 0 ? text.Substring(0, spaceIndex) : text;
+        int sepIndex = text.IndexOfAny(new[] { ' ', '\t', '\r', '\n' });
+        string commandPart = sepIndex >= 0 ? text.Substring(0, sepIndex) : text;
         int atIndex = commandPart.IndexOf('@');
         if (atIndex >= 0)
         {
             commandPart = commandPart.Substring(0, atIndex);
-            return spaceIndex >= 0 ? commandPart + text.Substring(spaceIndex) : commandPart;
         }
 
-        return text;
+        commandPart = commandPart.ToLowerInvariant();
+        return sepIndex >= 0 ? commandPart + text.Substring(sepIndex) : commandPart;
     }
 
     private static string Encode(string value) => WebUtility.HtmlEncode(value);

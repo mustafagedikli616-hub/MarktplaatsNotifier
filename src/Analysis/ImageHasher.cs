@@ -2,35 +2,47 @@ using System.Security.Cryptography;
 
 namespace MarktplaatsNotifier;
 
-// Computes a fast perceptual fingerprint for JPEG thumbnails with zero external dependencies.
-// For Baseline JPEGs (SOF0), decodes the 8x8 luminance DC coefficients into a 9x8 grid and
-// builds a 64-bit dHash ("d:0123456789abcdef") so re-encoded/reposted photos match by Hamming distance.
+public readonly record struct ImageAnalysis(
+    string Hash,
+    bool LooksLikeStockPhoto,
+    double WhiteBorderRatio,
+    double BorderVariance,
+    string StockReason);
+
+// Computes a fast perceptual fingerprint + stock-photo border check for JPEG thumbnails with zero external dependencies.
+// For Baseline JPEGs (SOF0), decodes the 8x8 luminance DC coefficients into a 9x8 grid (64-bit dHash "d:...")
+// AND measures pure-white studio cutout borders (all 4 corners & >=85% outer perimeter pure neutral white with low variance).
 // Falls back to a metadata-stripped scan payload hash ("s:...") for progressive or non-JPEG images.
 public static class ImageHasher
 {
-    public static string ComputeHash(byte[] imageBytes)
+    public static string ComputeHash(byte[] imageBytes) => Analyze(imageBytes).Hash;
+
+    public static ImageAnalysis Analyze(byte[] imageBytes)
     {
         if (imageBytes.Length < 16)
         {
-            return "";
+            return new ImageAnalysis("", false, 0, 0, "");
         }
 
         if (imageBytes[0] == 0xFF && imageBytes[1] == 0xD8)
         {
-            if (TryComputeBaselineJpegDHash(imageBytes, out ulong dhash))
+            if (TryComputeBaselineJpegMetrics(imageBytes, out ulong dhash, out bool looksLikeStock, out double whiteBorderRatio, out double borderVar))
             {
-                return "d:" + dhash.ToString("x16");
+                string reason = looksLikeStock
+                    ? $"pure-white studio border ({(int)Math.Round(whiteBorderRatio * 100)}%)"
+                    : "";
+                return new ImageAnalysis("d:" + dhash.ToString("x16"), looksLikeStock, whiteBorderRatio, borderVar, reason);
             }
 
             string scanHash = ComputeMetadataStrippedJpegHash(imageBytes);
             if (scanHash != "")
             {
-                return "s:" + scanHash;
+                return new ImageAnalysis("s:" + scanHash, false, 0, 0, "");
             }
         }
 
         byte[] sha = SHA256.HashData(imageBytes);
-        return "s:" + Convert.ToHexString(sha, 0, 8).ToLowerInvariant();
+        return new ImageAnalysis("s:" + Convert.ToHexString(sha, 0, 8).ToLowerInvariant(), false, 0, 0, "");
     }
 
     public static bool AreSimilar(string hashA, string hashB, int maxHammingDistance = 6)
@@ -111,14 +123,28 @@ public static class ImageHasher
         return "";
     }
 
-    // Decodes luminance DC coefficients of a standard Baseline JPEG (SOF0) into a 9x8 brightness grid -> 64-bit dHash
-    private static bool TryComputeBaselineJpegDHash(byte[] data, out ulong dhash)
+    // Decodes luminance + chroma DC coefficients of a standard Baseline JPEG (SOF0) into:
+    // 1. A 9x8 brightness grid -> 64-bit dHash
+    // 2. Outer-border whiteness & chroma neutrality -> studio/catalog stock-photo heuristic
+    private static bool TryComputeBaselineJpegMetrics(
+        byte[] data,
+        out ulong dhash,
+        out bool looksLikeStockPhoto,
+        out double whiteBorderRatio,
+        out double borderVariance)
     {
         dhash = 0;
+        looksLikeStockPhoto = false;
+        whiteBorderRatio = 0;
+        borderVariance = 0;
+
         int width = 0, height = 0, numComp = 0;
         int[] compId = new int[4];
         int[] hSamp = new int[4];
         int[] vSamp = new int[4];
+        int[] quantSel = new int[4];
+        int[] dcQuant = new int[] { 16, 17, 17, 17 };
+        bool[] hasQuant = new bool[4];
         int[] dcTableSel = new int[4];
         int[] acTableSel = new int[4];
         HuffTable?[] dcTables = new HuffTable?[4];
@@ -172,7 +198,29 @@ public static class ImageHasher
             int segStart = pos + 2;
             int segEnd = pos + len;
 
-            if (marker == 0xC0) // SOF0 Baseline
+            if (marker == 0xDB) // DQT (Quantization Table) — extract DC quant step q[0]
+            {
+                int p = segStart;
+                while (p < segEnd)
+                {
+                    byte pqTq = data[p++];
+                    int pq = pqTq >> 4;
+                    int tq = pqTq & 0x0F;
+                    int tableBytes = pq == 0 ? 64 : 128;
+                    if (tq > 3 || (pq != 0 && pq != 1) || p + tableBytes > segEnd)
+                    {
+                        break;
+                    }
+                    int q0 = pq == 0 ? data[p] : ((data[p] << 8) | data[p + 1]);
+                    if (q0 > 0)
+                    {
+                        dcQuant[tq] = q0;
+                        hasQuant[tq] = true;
+                    }
+                    p += tableBytes;
+                }
+            }
+            else if (marker == 0xC0) // SOF0 Baseline
             {
                 if (segStart + 6 > segEnd || data[segStart] != 8)
                 {
@@ -192,6 +240,7 @@ public static class ImageHasher
                     compId[i] = data[p];
                     hSamp[i] = data[p + 1] >> 4;
                     vSamp[i] = data[p + 1] & 0x0F;
+                    quantSel[i] = data[p + 2] & 0x03;
                     if (hSamp[i] < 1 || hSamp[i] > 2 || vSamp[i] < 1 || vSamp[i] > 2) return false;
                     p += 3;
                 }
@@ -283,6 +332,17 @@ public static class ImageHasher
         int[] dcPred = new int[4];
         BitReader br = new BitReader(data, scanStart);
 
+        bool canMeasureStock = hasQuant[quantSel[0]] && blocksX >= 6 && blocksY >= 6;
+        int qY = dcQuant[quantSel[0]];
+        int qCb = numComp >= 3 ? dcQuant[quantSel[1]] : 17;
+        int qCr = numComp >= 3 ? dcQuant[quantSel[2]] : 17;
+        int borderBlockCount = 0;
+        int pureWhiteBorderCount = 0;
+        double borderLumSum = 0;
+        double borderLumSqSum = 0;
+        double minCenterLum = 255.0;
+        bool cTL = false, cTR = false, cBL = false, cBR = false;
+
         int mcuCounter = 0;
         for (int my = 0; my < mcusY; my++)
         {
@@ -294,6 +354,12 @@ public static class ImageHasher
                     Array.Clear(dcPred);
                 }
                 mcuCounter++;
+
+                bool mcuOnBorder = mx == 0 || mx == mcusX - 1 || my == 0 || my == mcusY - 1;
+                int mcuYCount = 0;
+                int mcuYWhiteCount = 0;
+                bool mcuTL = false, mcuTR = false, mcuBL = false, mcuBR = false;
+                bool mcuChromaNeutral = true;
 
                 for (int sc = 0; sc < scanCompCount; sc++)
                 {
@@ -332,7 +398,7 @@ public static class ImageHasher
                                 k++;
                             }
 
-                            if (ci == 0) // Luminance channel -> accumulate into 9x8 dHash grid
+                            if (ci == 0) // Luminance channel -> accumulate into 9x8 dHash grid + border stats
                             {
                                 int bx = mx * hs + bh;
                                 int by = my * vs + bv;
@@ -341,9 +407,52 @@ public static class ImageHasher
                                 int gi = gy * 9 + gx;
                                 gridSum[gi] += dcPred[0];
                                 gridCount[gi]++;
+
+                                if (canMeasureStock)
+                                {
+                                    double lum = Math.Clamp(128.0 + (dcPred[0] * qY) / 8.0, 0.0, 255.0);
+                                    bool isBorder = bx == 0 || bx == blocksX - 1 || by == 0 || by == blocksY - 1;
+                                    if (isBorder)
+                                    {
+                                        borderBlockCount++;
+                                        borderLumSum += lum;
+                                        borderLumSqSum += lum * lum;
+                                        mcuYCount++;
+                                        if (lum >= 244.0)
+                                        {
+                                            mcuYWhiteCount++;
+                                            if (bx == 0 && by == 0) mcuTL = true;
+                                            if (bx == blocksX - 1 && by == 0) mcuTR = true;
+                                            if (bx == 0 && by == blocksY - 1) mcuBL = true;
+                                            if (bx == blocksX - 1 && by == blocksY - 1) mcuBR = true;
+                                        }
+                                    }
+                                    else if (lum < minCenterLum)
+                                    {
+                                        minCenterLum = lum;
+                                    }
+                                }
+                            }
+                            else if (canMeasureStock && mcuOnBorder && (ci == 1 || ci == 2))
+                            {
+                                int qC = ci == 1 ? qCb : qCr;
+                                double chromaOffset = Math.Abs((dcPred[ci] * qC) / 8.0);
+                                if (chromaOffset > 6.5)
+                                {
+                                    mcuChromaNeutral = false;
+                                }
                             }
                         }
                     }
+                }
+
+                if (canMeasureStock && mcuYCount > 0 && mcuChromaNeutral)
+                {
+                    pureWhiteBorderCount += mcuYWhiteCount;
+                    if (mcuTL) cTL = true;
+                    if (mcuTR) cTR = true;
+                    if (mcuBL) cBL = true;
+                    if (mcuBR) cBR = true;
                 }
             }
         }
@@ -369,6 +478,20 @@ public static class ImageHasher
         }
 
         dhash = hash;
+
+        if (canMeasureStock && borderBlockCount >= 20)
+        {
+            whiteBorderRatio = (double)pureWhiteBorderCount / borderBlockCount;
+            double mean = borderLumSum / borderBlockCount;
+            borderVariance = Math.Max(0, (borderLumSqSum / borderBlockCount) - mean * mean);
+            // Studio cutout stock photo: >=85% pure neutral white border, all 4 corners pure white,
+            // uniform border lighting (variance <= 25), and an actual darker subject in the center.
+            looksLikeStockPhoto = whiteBorderRatio >= 0.85 &&
+                                  cTL && cTR && cBL && cBR &&
+                                  borderVariance <= 25.0 &&
+                                  minCenterLum < 215.0;
+        }
+
         return true;
     }
 

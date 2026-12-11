@@ -72,7 +72,7 @@ public partial class CommandHandler
                 L("✅ eBay keys work and are saved. eBay.de is live, no restart needed.\nApp ID: ",
                   "✅ eBay-sleutels werken en zijn opgeslagen. eBay.de draait, geen herstart nodig.\nApp ID: ") +
                 WebUtility.HtmlEncode(EbaySource.MaskKey(args[0])) +
-                (message != "" ? "\n" + message : "") + deleteNote,
+                (message != "" ? "\n" + WebUtility.HtmlEncode(message) : "") + deleteNote,
                 parseMode: "HTML");
         }
         else

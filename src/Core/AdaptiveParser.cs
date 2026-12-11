@@ -33,11 +33,13 @@ public static class AdaptiveHtmlExtractor
         @"<script[^>]*type=[""']application/ld\+json[""'][^>]*>([\s\S]*?)</script>",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex MetaTagRegex = new Regex(
-        @"<meta\b[^>]*?(?:property|name)=[""']([^""']+)[""'][^>]*?content=[""']([^""']*)[""'][^>]*>",
+        @"<meta\b[^>]*?(?:(?:property|name)=[""']([^""']+)[""'][^>]*?content=[""']([^""']*)[""']|content=[""']([^""']*)[""'][^>]*?(?:property|name)=[""']([^""']+)[""'])[^>]*>",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex StripTagsRegex = new Regex(@"<[^>]+>", RegexOptions.Compiled);
 
     private static readonly object StoreLock = new object();
+    private static readonly object SaveFileLock = new object();
+    private static readonly object AlertDedupLock = new object();
     private static string storePath = "";
     private static Dictionary<string, ElementFingerprint> fingerprints =
         new Dictionary<string, ElementFingerprint>(StringComparer.OrdinalIgnoreCase);
@@ -91,11 +93,14 @@ public static class AdaptiveHtmlExtractor
 
         try
         {
-            string? dir = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            string tmp = path + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(snapshot, JsonOptions));
-            File.Move(tmp, path, overwrite: true);
+            lock (SaveFileLock)
+            {
+                string? dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                string tmp = path + ".tmp";
+                File.WriteAllText(tmp, JsonSerializer.Serialize(snapshot, JsonOptions));
+                File.Move(tmp, path, overwrite: true);
+            }
         }
         catch
         {
@@ -193,11 +198,12 @@ public static class AdaptiveHtmlExtractor
         // Strategy 3: OpenGraph / meta description
         foreach (Match meta in MetaTagRegex.Matches(html))
         {
-            string name = meta.Groups[1].Value.Trim();
+            string name = (meta.Groups[1].Success ? meta.Groups[1].Value : meta.Groups[4].Value).Trim();
             if (name.Equals("og:description", StringComparison.OrdinalIgnoreCase) ||
                 name.Equals("description", StringComparison.OrdinalIgnoreCase))
             {
-                string decoded = WebUtility.HtmlDecode(meta.Groups[2].Value).Trim();
+                string rawContent = meta.Groups[1].Success ? meta.Groups[2].Value : meta.Groups[3].Value;
+                string decoded = WebUtility.HtmlDecode(rawContent).Trim();
                 if (decoded.Length >= 15)
                 {
                     recoveredViaFallback = true;
@@ -343,8 +349,23 @@ public static class AdaptiveHtmlExtractor
 
             if (nextOpen >= 0 && nextOpen < nextClose)
             {
-                depth++;
-                pos = nextOpen + openTok.Length;
+                int afterTagIdx = nextOpen + openTok.Length;
+                bool isExactTag = afterTagIdx < html.Length &&
+                                  (html[afterTagIdx] == '>' || html[afterTagIdx] == '/' || char.IsWhiteSpace(html[afterTagIdx]));
+                if (isExactTag)
+                {
+                    int tagEnd = html.IndexOf('>', afterTagIdx);
+                    bool selfClosing = tagEnd > afterTagIdx && html[tagEnd - 1] == '/';
+                    if (!selfClosing)
+                    {
+                        depth++;
+                    }
+                    pos = tagEnd >= 0 ? tagEnd + 1 : afterTagIdx;
+                }
+                else
+                {
+                    pos = afterTagIdx;
+                }
             }
             else
             {
@@ -444,8 +465,7 @@ public static class AdaptiveHtmlExtractor
                 return d;
             }
             if (priceEl.ValueKind == JsonValueKind.String &&
-                double.TryParse((priceEl.GetString() ?? "").Replace(",", "."), System.Globalization.NumberStyles.Float,
-                    System.Globalization.CultureInfo.InvariantCulture, out double ds) && ds > 0)
+                TryParseFlexiblePrice(priceEl.GetString(), out double ds) && ds > 0)
             {
                 return ds;
             }
@@ -454,14 +474,62 @@ public static class AdaptiveHtmlExtractor
         return 0;
     }
 
+    public static bool TryParseFlexiblePrice(string? raw, out double value)
+    {
+        value = 0;
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return false;
+        }
+
+        string clean = raw.Replace("€", "").Replace("EUR", "", StringComparison.OrdinalIgnoreCase)
+            .Replace(",-", "").Replace(".-", "").Trim();
+        clean = clean.Replace(" ", "").Replace("\u00A0", "");
+        if (clean == "")
+        {
+            return false;
+        }
+
+        int lastDot = clean.LastIndexOf('.');
+        int lastComma = clean.LastIndexOf(',');
+        if (lastDot >= 0 && lastComma >= 0)
+        {
+            // Both separators present: the rightmost one is the decimal separator
+            clean = lastComma > lastDot
+                ? clean.Replace(".", "").Replace(",", ".")
+                : clean.Replace(",", "");
+        }
+        else if (lastComma >= 0)
+        {
+            int after = clean.Length - lastComma - 1;
+            clean = after == 3 && Regex.IsMatch(clean, @"^\d{1,3}(?:,\d{3})+$")
+                ? clean.Replace(",", "")
+                : clean.Replace(",", ".");
+        }
+        else if (lastDot >= 0)
+        {
+            int after = clean.Length - lastDot - 1;
+            if (after == 3 && Regex.IsMatch(clean, @"^\d{1,3}(?:\.\d{3})+$"))
+            {
+                clean = clean.Replace(".", "");
+            }
+        }
+
+        return double.TryParse(clean, System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out value) && double.IsFinite(value);
+    }
+
     private static void LogRecoveryOnce(string key, string strategy)
     {
         DateTime now = DateTime.UtcNow;
-        if (lastRecoveryLog.TryGetValue(key, out DateTime prev) && now - prev < TimeSpan.FromHours(6))
+        lock (AlertDedupLock)
         {
-            return;
+            if (lastRecoveryLog.TryGetValue(key, out DateTime prev) && now - prev < TimeSpan.FromHours(6))
+            {
+                return;
+            }
+            lastRecoveryLog[key] = now;
         }
-        lastRecoveryLog[key] = now;
         BotLog.Write($"AdaptiveParser recovered '{key}' via {strategy} (site markup changed).");
         string siteName = key.Split('.')[0];
         NotifyFallbackUsed(siteName, strategy);
@@ -476,12 +544,14 @@ public static class AdaptiveHtmlExtractor
         }
 
         DateTime now = DateTime.UtcNow;
-        if (lastFallbackAlert.TryGetValue(siteName, out DateTime prev) && now - prev < TimeSpan.FromHours(24))
+        lock (AlertDedupLock)
         {
-            return false;
+            if (lastFallbackAlert.TryGetValue(siteName, out DateTime prev) && now - prev < TimeSpan.FromHours(24))
+            {
+                return false;
+            }
+            lastFallbackAlert[siteName] = now;
         }
-
-        lastFallbackAlert[siteName] = now;
         BotLog.Write($"AdaptiveParser fallback triggered for '{siteName}' via {strategy} — site layout may have changed.");
 
         Func<string, Task>? callback = OnFallbackUsed;

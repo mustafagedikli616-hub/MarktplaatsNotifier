@@ -26,6 +26,7 @@ public class BotSettings
     public bool WeeklyTuneUpEnabled { get; set; } = true;
     public bool AutoApplyPrices { get; set; } = false;
     public bool WeeklyAiAliases { get; set; } = true;
+    public bool BudgetEnabled { get; set; } = false;
     public double BudgetEuros { get; set; } = 0;
 
     // Marktplaats single-lane pacing ceiling (~600 req/hr = ~6s between requests)
@@ -43,7 +44,10 @@ public class BotSettings
     public string FilePath { get; set; } = AppFiles.PathFor("settings.json");
 
     [JsonIgnore]
-    public bool IsDutch => Language.Equals("nl", StringComparison.OrdinalIgnoreCase);
+    public bool IsDutch => string.Equals(Language, "nl", StringComparison.OrdinalIgnoreCase);
+
+    [JsonIgnore]
+    public bool IsBudgetActive => BudgetEnabled || BudgetEuros > 0;
 
     private static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions
     {
@@ -131,6 +135,7 @@ public class BotSettings
                 WeeklyTuneUpEnabled = loaded.WeeklyTuneUpEnabled;
                 AutoApplyPrices = loaded.AutoApplyPrices;
                 WeeklyAiAliases = loaded.WeeklyAiAliases;
+                BudgetEnabled = loaded.BudgetEnabled || loaded.BudgetEuros > 0;
                 BudgetEuros = loaded.BudgetEuros;
                 MarktplaatsMaxRequestsPerHour = loaded.MarktplaatsMaxRequestsPerHour;
                 AiEnabled = loaded.AiEnabled;
@@ -165,12 +170,16 @@ public class BotSettings
 
     private void Clamp()
     {
-        Language = Language.Equals("nl", StringComparison.OrdinalIgnoreCase) ? "nl" : "en";
+        Language = string.Equals(Language, "nl", StringComparison.OrdinalIgnoreCase) ? "nl" : "en";
         PickupKm = Math.Clamp(PickupKm, 0, 500);
         NightStartHour = Math.Clamp(NightStartHour, 0, 23);
         NightEndHour = Math.Clamp(NightEndHour, 0, 23);
         MorningDigestHour = Math.Clamp(MorningDigestHour, 0, 23);
-        BudgetEuros = Math.Max(0, Math.Round(BudgetEuros, 2));
+        BudgetEuros = double.IsFinite(BudgetEuros) ? Math.Max(0, Math.Round(BudgetEuros, 2)) : 0;
+        if (BudgetEuros > 0)
+        {
+            BudgetEnabled = true;
+        }
         MarktplaatsMaxRequestsPerHour = Math.Clamp(MarktplaatsMaxRequestsPerHour, 60, 1200);
         AiDailyLimit = Math.Clamp(AiDailyLimit, 1, 2000);
         if (string.IsNullOrWhiteSpace(AiProvider))
@@ -180,6 +189,10 @@ public class BotSettings
         if (string.IsNullOrWhiteSpace(AiModel))
         {
             AiModel = AiGrader.DefaultModelFor(AiProvider);
+        }
+        if (string.IsNullOrWhiteSpace(AiBaseUrl))
+        {
+            AiBaseUrl = "http://localhost:11434";
         }
     }
 }

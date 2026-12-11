@@ -103,6 +103,41 @@ public class ActivityFeed
         });
     }
 
+    public void UpdateSentAi(Listing ad)
+    {
+        if (string.IsNullOrWhiteSpace(ad.Id))
+        {
+            return;
+        }
+
+        string reason = "";
+        if (ad.AiVerdict != "")
+        {
+            reason = $"AI {ad.AiVerdict} · {ad.AiReason}";
+            if (ad.AiResale != "")
+            {
+                reason += $" · Resale {ad.AiResale}";
+            }
+        }
+        else if (ad.Hint != "")
+        {
+            reason = ad.Hint;
+        }
+
+        lock (feedLock)
+        {
+            foreach (FeedEvent ev in events)
+            {
+                if (ev.Kind == "sent" && ev.ListingId.Equals(ad.Id, StringComparison.OrdinalIgnoreCase))
+                {
+                    ev.AiVerdict = ad.AiVerdict;
+                    ev.Reason = reason;
+                    break;
+                }
+            }
+        }
+    }
+
     public void RecordSkipped(Listing ad, string search, string reason, string category = "other")
     {
         lock (feedLock)
@@ -194,8 +229,20 @@ public class ActivityFeed
             return "";
         }
 
-        return link.StartsWith("http", StringComparison.OrdinalIgnoreCase)
-            ? link
-            : "https://www.marktplaats.nl" + link;
+        string trimmed = link.Trim();
+        if (trimmed.StartsWith("//", StringComparison.Ordinal))
+        {
+            return "https:" + trimmed;
+        }
+
+        if (trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            return trimmed;
+        }
+
+        return trimmed.StartsWith("/", StringComparison.Ordinal)
+            ? "https://www.marktplaats.nl" + trimmed
+            : "https://www.marktplaats.nl/" + trimmed;
     }
 }

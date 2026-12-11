@@ -74,6 +74,11 @@ public partial class CommandHandler
                     await SendTestListing();
                     break;
                 case "tuneup":
+                    if (Interlocked.CompareExchange(ref tuneUpRunning, 1, 0) != 0)
+                    {
+                        await session.Telegram.SendText("⏳ Tune-up is already running, please wait...");
+                        break;
+                    }
                     _ = Task.Run(async () =>
                     {
                         try
@@ -84,6 +89,10 @@ public partial class CommandHandler
                         catch (Exception ex)
                         {
                             BotLog.Write($"Tune-up command failed: {ex.Message}");
+                        }
+                        finally
+                        {
+                            Interlocked.Exchange(ref tuneUpRunning, 0);
                         }
                     });
                     break;
@@ -111,6 +120,11 @@ public partial class CommandHandler
             FlipItem restore = lastDeletedFlip;
             lastDeletedFlip = null;
             session.FlipTracker.Restore(restore);
+            double reapplyDelta = (restore.SellPrice ?? 0) - restore.TotalCost;
+            if (Math.Abs(reapplyDelta) > 0.001)
+            {
+                session.AdjustBudget(reapplyDelta);
+            }
             await session.Telegram.AnswerCallbackQuery(callbackId, "Restored!");
             await SendFlipsMenu(messageId);
         }
@@ -193,12 +207,13 @@ public partial class CommandHandler
     }
     private async Task SendHomeMenu(long? editMessageId = null)
     {
+        var (isPaused, pausedUntil) = session.GetPauseState();
         string statusLine;
-        if (session.Paused && session.PausedUntil.HasValue)
+        if (isPaused && pausedUntil.HasValue)
         {
-            statusLine = L($"⏰ Snoozed until {session.PausedUntil.Value:HH:mm}", $"⏰ Gesnoozed tot {session.PausedUntil.Value:HH:mm}");
+            statusLine = L($"⏰ Snoozed until {pausedUntil.Value:HH:mm}", $"⏰ Gesnoozed tot {pausedUntil.Value:HH:mm}");
         }
-        else if (session.Paused)
+        else if (isPaused)
         {
             statusLine = L("⏸️ Paused", "⏸️ Gepauzeerd");
         }

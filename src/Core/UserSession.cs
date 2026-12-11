@@ -17,10 +17,12 @@ public class UserProfileData
 public class SentListingRef
 {
     public string Id { get; set; } = "";
+    public long MessageId { get; set; }
     public string Source { get; set; } = "Marktplaats";
     public string Title { get; set; } = "";
     public string Link { get; set; } = "";
     public double Price { get; set; }
+    public string PriceType { get; set; } = "";
     public double HighestBid { get; set; }
     public int BidCount { get; set; }
     public string SellerName { get; set; } = "";
@@ -34,6 +36,7 @@ public class SentListingRef
 
 public class UserSession
 {
+    public static readonly object SecretsFileLock = new object();
     private static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions { WriteIndented = true };
 
     private static readonly string[] BackupFileNames =
@@ -51,8 +54,14 @@ public class UserSession
     private readonly object watermarkLock = new object();
     private readonly object recentLock = new object();
     private readonly object profileLock = new object();
+    private readonly object pauseLock = new object();
+    private readonly object budgetLock = new object();
     private readonly Queue<string> recentIdOrder = new Queue<string>();
     private readonly Queue<long> recentMessageOrder = new Queue<long>();
+    private bool paused;
+    private DateTime? pausedUntil;
+    private DateTime joinedAt = DateTime.Now;
+    private int listingsSent;
 
     public string ChatId { get; }
     public bool IsOwner { get; }
@@ -61,8 +70,48 @@ public class UserSession
     public string Postcode { get; set; }
     public int PickupKm { get; set; }
     public bool OnboardingComplete { get; set; }
-    public bool Paused { get; set; }
-    public DateTime? PausedUntil { get; set; }
+    public bool Paused
+    {
+        get { lock (pauseLock) { return paused; } }
+        set { lock (pauseLock) { paused = value; } }
+    }
+    public DateTime? PausedUntil
+    {
+        get { lock (pauseLock) { return pausedUntil; } }
+        set { lock (pauseLock) { pausedUntil = value; } }
+    }
+
+    public void SetPaused(bool isPaused, DateTime? until = null)
+    {
+        lock (pauseLock)
+        {
+            paused = isPaused;
+            pausedUntil = isPaused ? until : null;
+        }
+    }
+
+    public (bool IsPaused, DateTime? Until) GetPauseState()
+    {
+        lock (pauseLock)
+        {
+            return (paused, pausedUntil);
+        }
+    }
+
+    public bool TryExpireSnooze(DateTime? nowOverride = null)
+    {
+        DateTime now = nowOverride ?? DateTime.Now;
+        lock (pauseLock)
+        {
+            if (paused && pausedUntil.HasValue && now >= pausedUntil.Value)
+            {
+                paused = false;
+                pausedUntil = null;
+                return true;
+            }
+            return false;
+        }
+    }
 
     public Telegram Telegram { get; }
     public SearchList SearchList { get; }
@@ -88,7 +137,12 @@ public class UserSession
     public Dictionary<long, SentListingRef> RecentByMessageId { get; } = new Dictionary<long, SentListingRef>();
 
     public int ChecksDone { get; set; }
-    public int ListingsSent { get; set; }
+    public int ListingsSent
+    {
+        get => Volatile.Read(ref listingsSent);
+        set => Volatile.Write(ref listingsSent, value);
+    }
+    public int IncrementListingsSent() => Interlocked.Increment(ref listingsSent);
     public DateTime LastHeartbeat { get; set; } = DateTime.Now;
     public int ChecksAtLastHeartbeat { get; set; }
 
@@ -123,9 +177,29 @@ public class UserSession
 
         Telegram = new Telegram(telegramClient, token, chatId);
         SearchList = new SearchList(dataDir);
+        bool hadSettingsFile = File.Exists(Path.Combine(dataDir, "settings.json"));
         Settings = BotSettings.Load(dataDir);
-        // PickupKm is now a first-class setting (default 25 km); sync session.PickupKm from Settings.PickupKm
+        if (!hadSettingsFile && pickupKm > 0)
+        {
+            Settings.PickupKm = Math.Clamp(pickupKm, 0, 500);
+            Settings.Save();
+        }
+        // PickupKm is a first-class setting (default 25 km); sync session.PickupKm from Settings.PickupKm
         PickupKm = Settings.PickupKm;
+        if (!isOwner && File.Exists(profilePath))
+        {
+            try
+            {
+                UserProfileData? existingProf = JsonSerializer.Deserialize<UserProfileData>(File.ReadAllText(profilePath));
+                if (existingProf != null && existingProf.JoinedAt != DateTime.MinValue)
+                {
+                    joinedAt = existingProf.JoinedAt;
+                }
+            }
+            catch
+            {
+            }
+        }
         History = new ListingHistory(dataDir);
         Blocklist = new Blocklist(dataDir);
         Watchlist = new Watchlist(dataDir);
@@ -183,30 +257,34 @@ public class UserSession
 
     public void SaveProfile()
     {
-        Settings.PickupKm = PickupKm;
+        Settings.PickupKm = Math.Clamp(PickupKm, 0, 500);
         Settings.Save();
+        PickupKm = Settings.PickupKm;
 
         lock (profileLock)
         {
             if (IsOwner)
             {
-                string secretsPath = Path.Combine(DataDir, "secrets.txt");
-                List<string> lines = new List<string>
+                lock (SecretsFileLock)
                 {
-                    token, ChatId, Postcode, PickupKm.ToString(CultureInfo.InvariantCulture)
-                };
-                // Preserve any extra lines in secrets.txt (e.g. EBAY_CLIENT_ID / EBAY_CLIENT_SECRET)
-                if (File.Exists(secretsPath))
-                {
-                    string[] existing = File.ReadAllLines(secretsPath);
-                    for (int i = 4; i < existing.Length; i++)
+                    string secretsPath = Path.Combine(DataDir, "secrets.txt");
+                    List<string> lines = new List<string>
                     {
-                        lines.Add(existing[i]);
+                        token, ChatId, Postcode, PickupKm.ToString(CultureInfo.InvariantCulture)
+                    };
+                    // Preserve any extra lines in secrets.txt (e.g. EBAY_CLIENT_ID / EBAY_CLIENT_SECRET)
+                    if (File.Exists(secretsPath))
+                    {
+                        string[] existing = File.ReadAllLines(secretsPath);
+                        for (int i = 4; i < existing.Length; i++)
+                        {
+                            lines.Add(existing[i]);
+                        }
                     }
+                    string tempSecrets = secretsPath + ".tmp";
+                    File.WriteAllLines(tempSecrets, lines);
+                    File.Move(tempSecrets, secretsPath, overwrite: true);
                 }
-                string tempSecrets = secretsPath + ".tmp";
-                File.WriteAllLines(tempSecrets, lines);
-                File.Move(tempSecrets, secretsPath, overwrite: true);
                 return;
             }
 
@@ -216,7 +294,8 @@ public class UserSession
                 Name = Name,
                 Postcode = Postcode,
                 PickupKm = PickupKm,
-                OnboardingComplete = OnboardingComplete
+                OnboardingComplete = OnboardingComplete,
+                JoinedAt = joinedAt
             };
             string tempPath = profilePath + ".tmp";
             File.WriteAllText(tempPath, JsonSerializer.Serialize(profile, JsonOptions));
@@ -227,13 +306,22 @@ public class UserSession
     // Automatically updates remaining budget when purchases, parts, or sales are logged in FlipTracker
     public void AdjustBudget(double deltaEuros)
     {
-        if (Settings.BudgetEuros <= 0)
+        if (!double.IsFinite(deltaEuros))
         {
             return;
         }
 
-        Settings.BudgetEuros = Math.Max(0, Math.Round(Settings.BudgetEuros + deltaEuros, 2));
-        Settings.Save();
+        lock (budgetLock)
+        {
+            if (!Settings.IsBudgetActive)
+            {
+                return;
+            }
+
+            Settings.BudgetEnabled = true;
+            Settings.BudgetEuros = Math.Max(0, Math.Round(Settings.BudgetEuros + deltaEuros, 2));
+            Settings.Save();
+        }
     }
 
     public bool HasSeen(string itemId)
@@ -254,7 +342,14 @@ public class UserSession
             }
 
             SeenIds.Add(itemId);
-            File.AppendAllText(seenPath, itemId + "\n");
+            try
+            {
+                File.AppendAllText(seenPath, itemId + "\n");
+            }
+            catch (Exception ex)
+            {
+                BotLog.Write($"Couldn't persist seen ID '{itemId}': {ex.Message}");
+            }
             return true;
         }
     }
@@ -330,12 +425,14 @@ public class UserSession
         SentListingRef info = new SentListingRef
         {
             Id = ad.Id,
+            MessageId = messageId,
             Source = ad.Source,
             Title = ad.Title,
             Link = ad.Link.StartsWith("http", StringComparison.OrdinalIgnoreCase)
                 ? ad.Link
                 : "https://www.marktplaats.nl" + ad.Link,
             Price = ad.Price,
+            PriceType = ad.PriceType,
             HighestBid = ad.HighestBid,
             BidCount = ad.BidCount,
             SellerName = ad.SellerName,
@@ -405,6 +502,14 @@ public class UserSession
                         }
                         RecentById[item.Id] = item;
                     }
+                    if (item.MessageId > 0)
+                    {
+                        if (!RecentByMessageId.ContainsKey(item.MessageId))
+                        {
+                            recentMessageOrder.Enqueue(item.MessageId);
+                        }
+                        RecentByMessageId[item.MessageId] = item;
+                    }
                 }
             }
             catch
@@ -470,10 +575,18 @@ public class UserSession
             using ZipArchive zip = new ZipArchive(ms, ZipArchiveMode.Read);
 
             const long maxEntryBytes = 25L * 1024 * 1024;
+            const long maxTotalBytes = 50L * 1024 * 1024;
+            long totalArchiveBytes = 0;
             Dictionary<string, byte[]> extracted = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
 
             foreach (ZipArchiveEntry entry in zip.Entries)
             {
+                // Reject nested paths / directory traversal — backup files live at root of zip
+                if (entry.FullName.Contains('/') || entry.FullName.Contains('\\'))
+                {
+                    continue;
+                }
+
                 string fileName = Path.GetFileName(entry.FullName);
                 if (fileName == "" || !allowed.Contains(fileName))
                 {
@@ -501,9 +614,10 @@ public class UserSession
                 while ((read = src.Read(chunk, 0, chunk.Length)) > 0)
                 {
                     total += read;
-                    if (total > maxEntryBytes)
+                    totalArchiveBytes += read;
+                    if (total > maxEntryBytes || totalArchiveBytes > maxTotalBytes)
                     {
-                        error = $"File '{fileName}' in backup exceeds 25 MB limit.";
+                        error = $"Backup exceeds maximum allowed extracted size.";
                         return false;
                     }
                     entryBuf.Write(chunk, 0, read);
@@ -520,18 +634,38 @@ public class UserSession
 
             if (extracted.TryGetValue("searches.txt", out byte[]? searchesBytes))
             {
-                string validationErr = SearchList.ValidateContent(System.Text.Encoding.UTF8.GetString(searchesBytes));
+                string searchesText = System.Text.Encoding.UTF8.GetString(searchesBytes).TrimStart('\uFEFF');
+                string validationErr = SearchList.ValidateContent(searchesText);
                 if (validationErr != "")
                 {
                     error = "Backup searches.txt has an error (nothing was overwritten): " + validationErr;
                     return false;
                 }
+                extracted["searches.txt"] = System.Text.Encoding.UTF8.GetBytes(searchesText);
             }
 
+            // Validate JSON files before overwriting anything on disk
+            foreach (var kv in extracted)
+            {
+                if (kv.Key.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        using JsonDocument _ = JsonDocument.Parse(kv.Value);
+                    }
+                    catch (JsonException jex)
+                    {
+                        error = $"Backup '{kv.Key}' is invalid JSON (nothing was overwritten): {jex.Message}";
+                        return false;
+                    }
+                }
+            }
+
+            List<string> oldKeys = SearchList.GetKeysSnapshot();
             foreach (var kv in extracted)
             {
                 string targetPath = Path.Combine(DataDir, kv.Key);
-                string tempPath = targetPath + ".restore.tmp";
+                string tempPath = targetPath + $".{Guid.NewGuid():N}.restore.tmp";
                 File.WriteAllBytes(tempPath, kv.Value);
                 File.Move(tempPath, targetPath, overwrite: true);
                 restoredFiles.Add(kv.Key);
@@ -544,8 +678,24 @@ public class UserSession
                 return false;
             }
 
+            HashSet<string> newKeys = new HashSet<string>(SearchList.GetKeysSnapshot(), StringComparer.OrdinalIgnoreCase);
+            foreach (string oldKey in oldKeys)
+            {
+                if (!newKeys.Contains(oldKey))
+                {
+                    RemoveWatermark(oldKey);
+                    Scheduler.Remove(oldKey);
+                    Stats.Remove(oldKey);
+                    AutoPrices.RemoveOverride(oldKey);
+                }
+            }
+
             Settings.ReloadFromDisk();
             PickupKm = Settings.PickupKm;
+            if (extracted.ContainsKey("settings.json"))
+            {
+                SaveProfile();
+            }
             Blocklist.Load();
             Watchlist.Load();
             FlipTracker.Load();

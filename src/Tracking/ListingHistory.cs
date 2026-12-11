@@ -14,9 +14,14 @@ public class HistoryEntry
     public string Title { get; set; } = "";
     public string Seller { get; set; } = "";
     public string PhotoHash { get; set; } = "";
-    // True only when observed from an uncapped source (category firehose or uncapped market survey)
+    public string VariantKey { get; set; } = "";
+    public string VariantLabel { get; set; } = "";
+    public bool VariantStrict { get; set; } = false;
+    // True only when observed from an uncapped source (uncapped market survey or uncapped category firehose)
     // so auto-pricing MarketMedian can never drift downward from capped search results.
     public bool Uncapped { get; set; } = false;
+    public DateTime LastUncappedSeen { get; set; } = DateTime.MinValue;
+    public HashSet<string> UncappedSearches { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
     // In-memory tracking for pending price drops so a drop rejected by one search
     // (e.g. still above its max price) isn't lost for another overlapping search.
@@ -34,7 +39,7 @@ public class ListingHistory
 
     private readonly string filePath;
     private readonly Dictionary<string, HistoryEntry> entries = new Dictionary<string, HistoryEntry>();
-    private DateTime lastSave = DateTime.Now;
+    private DateTime lastSaveUtc = DateTime.UtcNow;
     private readonly object listLock = new object();
 
     public ListingHistory(string? dataDir = null)
@@ -83,6 +88,19 @@ public class ListingHistory
 
                 try
                 {
+                    bool isUncapped = parts.Length > 9 && parts[9] == "1";
+                    DateTime lastSeen = DateTime.Parse(parts[5], CultureInfo.InvariantCulture);
+                    DateTime lastUncapped = DateTime.MinValue;
+                    if (parts.Length > 10 && !string.IsNullOrWhiteSpace(parts[10]) &&
+                        DateTime.TryParse(parts[10], CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime parsedUncapped))
+                    {
+                        lastUncapped = parsedUncapped;
+                    }
+                    else if (isUncapped)
+                    {
+                        lastUncapped = lastSeen;
+                    }
+
                     HistoryEntry entry = new HistoryEntry
                     {
                         Id = parts[0],
@@ -90,12 +108,40 @@ public class ListingHistory
                         Category = int.Parse(parts[2], CultureInfo.InvariantCulture),
                         Price = double.Parse(parts[3], CultureInfo.InvariantCulture),
                         FirstSeen = DateTime.Parse(parts[4], CultureInfo.InvariantCulture),
-                        LastSeen = DateTime.Parse(parts[5], CultureInfo.InvariantCulture),
+                        LastSeen = lastSeen,
                         Seller = parts[6],
                         Title = parts[7],
                         PhotoHash = parts.Length > 8 ? parts[8] : "",
-                        Uncapped = parts.Length > 9 && parts[9] == "1"
+                        Uncapped = isUncapped,
+                        LastUncappedSeen = lastUncapped
                     };
+                    string savedVariantKey = parts.Length > 11 ? parts[11].Trim() : "";
+                    VariantInfo? fromTitle = VariantClassifier.Extract(entry.Title, ExtractBaseQuery(entry.Search));
+                    if (savedVariantKey != "" && !VariantClassifier.IsAmbiguousKey(savedVariantKey))
+                    {
+                        entry.VariantKey = savedVariantKey;
+                        if (fromTitle != null && fromTitle.Key.Equals(savedVariantKey, StringComparison.OrdinalIgnoreCase))
+                        {
+                            entry.VariantLabel = fromTitle.Label;
+                            entry.VariantStrict = fromTitle.StrictIsolation;
+                        }
+                        else
+                        {
+                            var (lbl, strict) = VariantClassifier.DescribeKey(savedVariantKey);
+                            entry.VariantLabel = lbl;
+                            entry.VariantStrict = strict;
+                        }
+                    }
+                    else if (fromTitle != null)
+                    {
+                        entry.VariantKey = fromTitle.Key;
+                        entry.VariantLabel = fromTitle.Label;
+                        entry.VariantStrict = fromTitle.StrictIsolation;
+                    }
+                    if (isUncapped && !string.IsNullOrWhiteSpace(entry.Search))
+                    {
+                        entry.UncappedSearches.Add(entry.Search);
+                    }
                     entries[entry.Id] = entry;
                 }
                 catch
@@ -115,14 +161,62 @@ public class ListingHistory
         }
     }
 
+    private static string ExtractBaseQuery(string searchKeyOrQuery)
+    {
+        int pipe = searchKeyOrQuery.IndexOf('|');
+        return pipe >= 0 ? searchKeyOrQuery.Substring(0, pipe) : searchKeyOrQuery;
+    }
+
+    private static void ApplyOrUpgradeVariant(HistoryEntry entry, VariantInfo? info)
+    {
+        if (info == null)
+        {
+            return;
+        }
+
+        bool canUpgrade = entry.VariantKey == "" ||
+                          (VariantClassifier.IsAmbiguousKey(entry.VariantKey) && !VariantClassifier.IsAmbiguousKey(info.Key));
+        if (canUpgrade)
+        {
+            entry.VariantKey = info.Key;
+            entry.VariantLabel = info.Label;
+            entry.VariantStrict = info.StrictIsolation;
+        }
+    }
+
+    public void UpdateVariant(string itemId, VariantInfo? info)
+    {
+        if (string.IsNullOrEmpty(itemId) || info == null)
+        {
+            return;
+        }
+
+        lock (listLock)
+        {
+            if (entries.TryGetValue(itemId, out HistoryEntry? entry))
+            {
+                ApplyOrUpgradeVariant(entry, info);
+            }
+        }
+    }
+
     private double RememberUnlocked(Listing ad, string search, bool uncapped)
     {
+        DateTime now = DateTime.Now;
+        string cleanSearch = Clean(search);
+        VariantInfo? adVariant = VariantClassifier.Extract(ad.Title, ExtractBaseQuery(cleanSearch), ad.Description);
         if (entries.TryGetValue(ad.Id, out HistoryEntry? entry))
         {
-            entry.LastSeen = DateTime.Now;
+            entry.LastSeen = now;
+            ApplyOrUpgradeVariant(entry, adVariant);
             if (uncapped)
             {
                 entry.Uncapped = true;
+                entry.LastUncappedSeen = now;
+                if (cleanSearch != "")
+                {
+                    entry.UncappedSearches.Add(cleanSearch);
+                }
             }
 
             if (ad.Price > 0)
@@ -159,15 +253,21 @@ public class ListingHistory
         HistoryEntry newEntry = new HistoryEntry
         {
             Id = ad.Id,
-            Search = Clean(search),
+            Search = cleanSearch,
             Category = ad.CategoryId,
             Price = ad.Price,
-            FirstSeen = DateTime.Now,
-            LastSeen = DateTime.Now,
+            FirstSeen = now,
+            LastSeen = now,
             Seller = Clean(ad.SellerName),
             Title = Clean(ad.Title),
-            Uncapped = uncapped
+            Uncapped = uncapped,
+            LastUncappedSeen = uncapped ? now : DateTime.MinValue
         };
+        ApplyOrUpgradeVariant(newEntry, adVariant);
+        if (uncapped && cleanSearch != "")
+        {
+            newEntry.UncappedSearches.Add(cleanSearch);
+        }
         entries[ad.Id] = newEntry;
         return 0;
     }
@@ -200,9 +300,55 @@ public class ListingHistory
         }
     }
 
+    private static bool EntryMatchesSearch(HistoryEntry entry, string searchKeyOrQuery, string baseQuery, int l2Category, bool includeUncappedSearches)
+    {
+        if (entry.Search.Equals(searchKeyOrQuery, StringComparison.OrdinalIgnoreCase) ||
+            entry.Search.Equals(baseQuery, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (includeUncappedSearches &&
+            (entry.UncappedSearches.Contains(searchKeyOrQuery) || entry.UncappedSearches.Contains(baseQuery)))
+        {
+            return true;
+        }
+
+        // L1->L2 migration match: entry was logged under "query|322" (without subcat) in the matching L2 category
+        if (l2Category > 0 && entry.Category == l2Category)
+        {
+            string entryBase = entry.Search.Contains('|')
+                ? entry.Search.Substring(0, entry.Search.IndexOf('|'))
+                : entry.Search;
+            if (entryBase.Equals(baseQuery, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private const int MinListingsForVariantTypical = 5;
+
     // Computes median typical price per search + category ID (matches both composite searchKey and legacy query-only history entries)
     public double TypicalPrice(string searchKeyOrQuery, int category, out int count, IEnumerable<double>? extraPrices = null)
     {
+        return TypicalPrice(searchKeyOrQuery, category, out count, extraPrices, listingTitle: null, listingDescription: null, out _);
+    }
+
+    // Variant-aware TypicalPrice: splits multi-tier product pools (e.g. MacBook Intel Air vs M1/M2/M3 Pro,
+    // Switch Lite vs OLED, PS5 Digital vs Disc vs Pro, iPhone/GPU/RAM models) so incompatible generations never blend.
+    public double TypicalPrice(
+        string searchKeyOrQuery,
+        int category,
+        out int count,
+        IEnumerable<double>? extraPrices,
+        string? listingTitle,
+        string? listingDescription,
+        out string variantLabel)
+    {
+        variantLabel = "";
         if (category <= 0)
         {
             count = 0;
@@ -213,19 +359,37 @@ public class ListingHistory
             ? searchKeyOrQuery.Substring(0, searchKeyOrQuery.IndexOf('|'))
             : searchKeyOrQuery;
 
+        VariantInfo? targetVariant = !string.IsNullOrWhiteSpace(listingTitle)
+            ? VariantClassifier.Extract(listingTitle, baseQuery, listingDescription ?? "")
+            : null;
+
         List<double> prices = new List<double>();
+        List<double> fallbackAllPrices = new List<double>();
         lock (listLock)
         {
             foreach (HistoryEntry entry in entries.Values)
             {
-                bool searchMatches = entry.Search.Equals(searchKeyOrQuery, StringComparison.OrdinalIgnoreCase) ||
-                                     entry.Search.Equals(baseQuery, StringComparison.OrdinalIgnoreCase);
                 if (entry.Category == category &&
-                    searchMatches &&
+                    EntryMatchesSearch(entry, searchKeyOrQuery, baseQuery, category, includeUncappedSearches: true) &&
                     entry.Price >= 15 &&
+                    !Filters.IsNotForSale(entry.Title) &&
                     Filters.FindAccessoryWord(entry.Title, baseQuery) == "")
                 {
-                    prices.Add(entry.Price);
+                    if (targetVariant != null)
+                    {
+                        if (entry.VariantKey.Equals(targetVariant.Key, StringComparison.OrdinalIgnoreCase))
+                        {
+                            prices.Add(entry.Price);
+                        }
+                        else if (!targetVariant.StrictIsolation)
+                        {
+                            fallbackAllPrices.Add(entry.Price);
+                        }
+                    }
+                    else
+                    {
+                        prices.Add(entry.Price);
+                    }
                 }
             }
         }
@@ -241,6 +405,27 @@ public class ListingHistory
             }
         }
 
+        if (targetVariant != null)
+        {
+            if (prices.Count >= MinListingsForVariantTypical)
+            {
+                variantLabel = targetVariant.Label;
+                count = prices.Count;
+                prices.Sort();
+                return prices[count / 2];
+            }
+
+            // Strict variants (e.g. Intel MacBook Air vs M-series, Switch Lite vs OLED) NEVER fall back to mixed pool!
+            if (targetVariant.StrictIsolation)
+            {
+                count = prices.Count;
+                return 0;
+            }
+
+            // Non-strict variant fallback (e.g. generic "PS5" without disc/digital tag)
+            prices.AddRange(fallbackAllPrices);
+        }
+
         count = prices.Count;
         if (count < MinListingsForTypical)
         {
@@ -251,7 +436,170 @@ public class ListingHistory
         return prices[count / 2];
     }
 
-    // Computes uncapped market median across all prices for a search (optionally blending confirmed fast-sold prices)
+    // Detects when an uncapped search spans 2+ strict variants with strongly diverging medians (e.g. "macbook" mixing Intel €180 & M2 €700)
+    // so auto-pricing doesn't compute a nonsensical blended median.
+    public bool HasMixedStrictVariants(string searchKeyOrQuery, int l2Category, out string summary)
+    {
+        summary = "";
+        string baseQuery = searchKeyOrQuery.Contains('|')
+            ? searchKeyOrQuery.Substring(0, searchKeyOrQuery.IndexOf('|'))
+            : searchKeyOrQuery;
+
+        Dictionary<string, (string Label, List<double> Prices)> byVariant =
+            new Dictionary<string, (string, List<double>)>(StringComparer.OrdinalIgnoreCase);
+
+        lock (listLock)
+        {
+            foreach (HistoryEntry entry in entries.Values)
+            {
+                if (!entry.Uncapped || entry.Price < 15)
+                {
+                    continue;
+                }
+
+                if (!EntryMatchesSearch(entry, searchKeyOrQuery, baseQuery, l2Category, includeUncappedSearches: true))
+                {
+                    continue;
+                }
+
+                if (l2Category > 0 && entry.Category != l2Category)
+                {
+                    continue;
+                }
+
+                if (Filters.IsNotForSale(entry.Title) || Filters.FindAccessoryWord(entry.Title, baseQuery) != "")
+                {
+                    continue;
+                }
+
+                if (entry.VariantKey == "" || !entry.VariantStrict)
+                {
+                    continue;
+                }
+
+                if (!byVariant.TryGetValue(entry.VariantKey, out var bucket))
+                {
+                    string lbl = entry.VariantLabel != "" ? entry.VariantLabel : entry.VariantKey;
+                    bucket = (lbl, new List<double>());
+                    byVariant[entry.VariantKey] = bucket;
+                }
+                bucket.Prices.Add(entry.Price);
+            }
+        }
+
+        List<(string Label, double Median, int Count)> significant = new List<(string, double, int)>();
+        foreach (var kv in byVariant)
+        {
+            if (kv.Value.Prices.Count >= 3)
+            {
+                kv.Value.Prices.Sort();
+                double med = kv.Value.Prices[kv.Value.Prices.Count / 2];
+                significant.Add((kv.Value.Label, med, kv.Value.Prices.Count));
+            }
+        }
+
+        if (significant.Count < 2)
+        {
+            return false;
+        }
+
+        double minMed = significant.Min(x => x.Median);
+        double maxMed = significant.Max(x => x.Median);
+        if (minMed > 0 && maxMed >= minMed * 1.40)
+        {
+            summary = string.Join(" vs ", significant.OrderBy(x => x.Median).Take(3)
+                .Select(x => $"{x.Label} ~{Listing.FormatEuro(x.Median)}"));
+            return true;
+        }
+
+        return false;
+    }
+
+    // Detects if an identical/near-identical photo hash is reused across 2+ distinct other listings with different titles
+    // (a strong signal of a reused manufacturer/webshop stock photo).
+    public int CountStockPhotoReuse(string photoHash, string excludeId, string currentTitle)
+    {
+        if (string.IsNullOrEmpty(photoHash))
+        {
+            return 0;
+        }
+
+        string currentNorm = NormalizeTitleForRepost(currentTitle);
+        HashSet<string> distinctTitles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        lock (listLock)
+        {
+            foreach (HistoryEntry entry in entries.Values)
+            {
+                if (entry.Id.Equals(excludeId, StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(entry.PhotoHash))
+                {
+                    continue;
+                }
+
+                if (!ImageHasher.AreSimilar(photoHash, entry.PhotoHash, maxHammingDistance: 4))
+                {
+                    continue;
+                }
+
+                string entryNorm = NormalizeTitleForRepost(entry.Title);
+                if (entryNorm != "" && !entryNorm.Equals(currentNorm, StringComparison.OrdinalIgnoreCase))
+                {
+                    distinctTitles.Add(entryNorm);
+                }
+            }
+        }
+
+        return distinctTitles.Count;
+    }
+
+    // Returns uncapped sample count and newest LastUncappedSeen timestamp for a search so uncapped market surveys
+    // can prioritize under-sampled searches first and skip recently refreshed ones across restarts without capped polls masking staleness.
+    public void GetUncappedSurveyStats(string searchKeyOrQuery, int l2Category, out int count, out DateTime newestSeen)
+    {
+        string baseQuery = searchKeyOrQuery.Contains('|')
+            ? searchKeyOrQuery.Substring(0, searchKeyOrQuery.IndexOf('|'))
+            : searchKeyOrQuery;
+
+        int samples = 0;
+        DateTime latest = DateTime.MinValue;
+        lock (listLock)
+        {
+            foreach (HistoryEntry entry in entries.Values)
+            {
+                if (!entry.Uncapped)
+                {
+                    continue;
+                }
+
+                if (!EntryMatchesSearch(entry, searchKeyOrQuery, baseQuery, l2Category, includeUncappedSearches: true) ||
+                    entry.Price < 15)
+                {
+                    continue;
+                }
+
+                if (l2Category > 0 && entry.Category != l2Category)
+                {
+                    continue;
+                }
+
+                if (Filters.IsNotForSale(entry.Title) || Filters.FindAccessoryWord(entry.Title, baseQuery) != "")
+                {
+                    continue;
+                }
+
+                samples++;
+                DateTime seen = entry.LastUncappedSeen != DateTime.MinValue ? entry.LastUncappedSeen : entry.LastSeen;
+                if (seen > latest)
+                {
+                    latest = seen;
+                }
+            }
+        }
+
+        count = samples;
+        newestSeen = latest;
+    }
+
+    // Computes uncapped market median across all prices for a search (optionally blending confirmed uncapped fast-sold prices)
     public double MarketMedian(string searchKeyOrQuery, int l2Category, int minSamples, out int count, IEnumerable<double>? extraSoldPrices = null)
     {
         string baseQuery = searchKeyOrQuery.Contains('|')
@@ -268,9 +616,8 @@ public class ListingHistory
                     continue;
                 }
 
-                bool searchMatches = entry.Search.Equals(searchKeyOrQuery, StringComparison.OrdinalIgnoreCase) ||
-                                     entry.Search.Equals(baseQuery, StringComparison.OrdinalIgnoreCase);
-                if (!searchMatches || entry.Price < 15)
+                if (!EntryMatchesSearch(entry, searchKeyOrQuery, baseQuery, l2Category, includeUncappedSearches: true) ||
+                    entry.Price < 15)
                 {
                     continue;
                 }
@@ -280,7 +627,7 @@ public class ListingHistory
                     continue;
                 }
 
-                if (Filters.FindAccessoryWord(entry.Title, baseQuery) != "")
+                if (Filters.IsNotForSale(entry.Title) || Filters.FindAccessoryWord(entry.Title, baseQuery) != "")
                 {
                     continue;
                 }
@@ -339,9 +686,17 @@ public class ListingHistory
         {
             foreach (HistoryEntry entry in entries.Values)
             {
-                if (entry.Price > 0 &&
-                    (entry.Search.Equals(lower, StringComparison.OrdinalIgnoreCase) ||
-                     entry.Title.ToLowerInvariant().Contains(lower, StringComparison.Ordinal)))
+                if (entry.Price <= 0 || Filters.IsNotForSale(entry.Title))
+                {
+                    continue;
+                }
+
+                string entryBase = entry.Search.Contains('|')
+                    ? entry.Search.Substring(0, entry.Search.IndexOf('|'))
+                    : entry.Search;
+                if (entry.Search.Equals(lower, StringComparison.OrdinalIgnoreCase) ||
+                    entryBase.Equals(lower, StringComparison.OrdinalIgnoreCase) ||
+                    entry.Title.ToLowerInvariant().Contains(lower, StringComparison.Ordinal))
                 {
                     prices.Add(entry.Price);
                 }
@@ -408,17 +763,19 @@ public class ListingHistory
 
                 // Same photo under a DIFFERENT seller catches same-day scammer reposts immediately;
                 // same seller requires >=24h so ordinary listing edits aren't flagged.
-                bool photoAgeOk = sameSeller ? ageHours >= 24 : (ageHours >= 0 && ageHours <= 24 * 14);
+                bool photoAgeOk = sameSeller ? ageHours >= 24 : (ageHours >= -1 && ageHours <= 24 * 14);
                 bool photoMatch = !exactTitleSeller && photoAgeOk &&
                                   photoHash != "" &&
                                   entry.PhotoHash != "" &&
                                   (ad.CategoryId == 0 || entry.Category == 0 || entry.Category == ad.CategoryId) &&
                                   ImageHasher.AreSimilar(photoHash, entry.PhotoHash);
 
-                // Cross-seller normalized title repost within 14 days (catches fast delete-and-repost scammers too)
+                // Cross-seller normalized title repost within 14 days (catches fast delete-and-repost scammers;
+                // requires !sameSeller so same-seller edits within 24h are never mislabeled as cross-seller reposts)
                 bool crossSellerTitleMatch = !exactTitleSeller && !photoMatch &&
+                                             !sameSeller &&
                                              eligibleForCrossSeller &&
-                                             ageHours >= 0 && ageHours <= 24 * 14 &&
+                                             ageHours >= -1 && ageHours <= 24 * 14 &&
                                              (ad.CategoryId == 0 || entry.Category == 0 || entry.Category == ad.CategoryId) &&
                                              NormalizeTitleForRepost(entry.Title) == normTitle;
 
@@ -448,7 +805,7 @@ public class ListingHistory
 
     // Finds still-active listings sitting unsold for at least minDays, slightly above maxPrice (prime negotiation targets).
     public List<(HistoryEntry Entry, int MaxPrice, int DaysOld)> FindStaleListings(
-        SearchList searchList, Blocklist blocklist, int minDays = 7, double maxOverBudgetRatio = 1.35)
+        SearchList searchList, Blocklist blocklist, int minDays = 7, double maxOverBudgetRatio = 1.35, AutoPriceStore? autoPrices = null)
     {
         List<(HistoryEntry Entry, int MaxPrice, int DaysOld)> results = new List<(HistoryEntry, int, int)>();
         DateTime now = DateTime.Now;
@@ -485,7 +842,13 @@ public class ListingHistory
                     continue;
                 }
 
-                if (rule.MaxPrice <= 0 || entry.Price <= rule.MaxPrice || entry.Price > rule.MaxPrice * maxOverBudgetRatio)
+                if (rule.SubCategory > 0 && entry.Category > 0 && entry.Category != rule.SubCategory)
+                {
+                    continue;
+                }
+
+                int effectiveMax = autoPrices?.GetEffectiveMaxPrice(rule) ?? rule.MaxPrice;
+                if (effectiveMax <= 0 || entry.Price <= effectiveMax || entry.Price > effectiveMax * maxOverBudgetRatio)
                 {
                     continue;
                 }
@@ -496,13 +859,14 @@ public class ListingHistory
                 }
 
                 if (Filters.IsNotForSale(entry.Title) ||
+                    Filters.FindAccessoryWord(entry.Title, rule.Query) != "" ||
                     Filters.FindBadFault(entry.Title, rule.SkipWords) != "" ||
                     Filters.FindBadFault(entry.Title, globalSkip) != "")
                 {
                     continue;
                 }
 
-                results.Add((entry, rule.MaxPrice, daysOld));
+                results.Add((entry, effectiveMax, daysOld));
             }
         }
 
@@ -515,12 +879,15 @@ public class ListingHistory
 
     public void SaveIfNeeded()
     {
-        if (DateTime.Now - lastSave < TimeSpan.FromMinutes(10))
+        lock (listLock)
         {
-            return;
-        }
+            if (DateTime.UtcNow - lastSaveUtc < TimeSpan.FromMinutes(10))
+            {
+                return;
+            }
 
-        Save();
+            SaveUnlocked();
+        }
     }
 
     public void Save()
@@ -554,7 +921,11 @@ public class ListingHistory
                 Clean(entry.Seller),
                 Clean(entry.Title),
                 Clean(entry.PhotoHash),
-                entry.Uncapped ? "1" : "0"));
+                entry.Uncapped ? "1" : "0",
+                entry.LastUncappedSeen != DateTime.MinValue
+                    ? entry.LastUncappedSeen.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture)
+                    : "",
+                Clean(entry.VariantKey)));
         }
 
         foreach (string id in tooOld)
@@ -562,10 +933,12 @@ public class ListingHistory
             entries.Remove(id);
         }
 
+        string? dir = Path.GetDirectoryName(filePath);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
         string tempPath = filePath + ".tmp";
         File.WriteAllLines(tempPath, lines);
         File.Move(tempPath, filePath, overwrite: true);
-        lastSave = DateTime.Now;
+        lastSaveUtc = DateTime.UtcNow;
     }
 
     private static string Clean(string text)

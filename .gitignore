@@ -10,6 +10,8 @@ obj/
 # Private files - never upload these
 secrets.txt
 searches.txt
+searches-*.txt
+Claude outputs/
 seen.txt
 *.kate-swp
 *.swp

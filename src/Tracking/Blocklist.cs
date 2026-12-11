@@ -47,9 +47,19 @@ public class Blocklist
                 BlocklistData? loaded = JsonSerializer.Deserialize<BlocklistData>(File.ReadAllText(filePath));
                 if (loaded != null)
                 {
-                    data = loaded;
-                    data.GlobalSkipWords ??= new List<string>();
-                    data.BlockedSellers ??= new List<string>();
+                    data = new BlocklistData
+                    {
+                        GlobalSkipWords = (loaded.GlobalSkipWords ?? new List<string>())
+                            .Select(w => (w ?? "").Trim().ToLowerInvariant())
+                            .Where(w => w != "")
+                            .Distinct(StringComparer.OrdinalIgnoreCase)
+                            .ToList(),
+                        BlockedSellers = (loaded.BlockedSellers ?? new List<string>())
+                            .Select(s => (s ?? "").Trim())
+                            .Where(s => s != "")
+                            .Distinct(StringComparer.OrdinalIgnoreCase)
+                            .ToList()
+                    };
                     // Clean up blocklist.json files that were auto-seeded with the full accessory list earlier,
                     // without wiping a single word the user intentionally adds manually later.
                     int seededMatches = Filters.DefaultAccessorySkipWords.Count(
@@ -61,10 +71,15 @@ public class Blocklist
                         SaveUnlocked();
                     }
                 }
+                else
+                {
+                    data = new BlocklistData();
+                }
             }
             catch (Exception ex)
             {
                 BotLog.Write($"Couldn't read blocklist.json ({ex.Message}), starting empty.");
+                data = new BlocklistData();
             }
         }
     }
@@ -79,6 +94,11 @@ public class Blocklist
 
     private void SaveUnlocked()
     {
+        string? dir = Path.GetDirectoryName(filePath);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
         string tempPath = filePath + ".tmp";
         File.WriteAllText(tempPath, JsonSerializer.Serialize(data, JsonOptions));
         File.Move(tempPath, filePath, overwrite: true);

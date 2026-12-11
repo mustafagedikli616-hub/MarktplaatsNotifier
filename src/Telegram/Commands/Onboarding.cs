@@ -18,7 +18,7 @@ public partial class CommandHandler
         if (step == "onboard_km")
         {
             string clean = text.ToLowerInvariant().Replace("km", "").Trim();
-            if (int.TryParse(clean, out int km) && km >= 0)
+            if (int.TryParse(clean, out int km) && km >= 0 && km <= 500)
             {
                 session.PickupKm = km;
                 session.OnboardingComplete = true;
@@ -31,15 +31,14 @@ public partial class CommandHandler
             }
             else
             {
-                await session.Telegram.SendText("❌ Type a whole number in km (0 = shipping only), like 10.");
+                await session.Telegram.SendText("❌ Type a whole number between 0 and 500 km (0 = shipping only), like 25.");
             }
 
             return;
         }
 
         string cleanPostcode = text.Trim().ToUpperInvariant().Replace(" ", "");
-        if (cleanPostcode.Length == 6 && int.TryParse(cleanPostcode.Substring(0, 4), out _) &&
-            char.IsLetter(cleanPostcode[4]) && char.IsLetter(cleanPostcode[5]))
+        if (DutchPostcodeRegex.IsMatch(cleanPostcode))
         {
             session.Postcode = cleanPostcode;
             session.SaveProfile();
@@ -94,8 +93,8 @@ public partial class CommandHandler
 
         if (lower.StartsWith("bought "))
         {
-            string priceArg = lower.Substring(7).Replace("€", "").Trim().Replace(",", ".");
-            if (!double.TryParse(priceArg, NumberStyles.Float, CultureInfo.InvariantCulture, out double buyPrice) || buyPrice < 0)
+            string priceArg = lower.Substring(7).Trim();
+            if (!TryParseEuro(priceArg, out double buyPrice) || buyPrice < 0)
             {
                 await session.Telegram.SendText("❌ Reply with <code>bought 50</code> to log the purchase price.", parseMode: "HTML");
                 return true;

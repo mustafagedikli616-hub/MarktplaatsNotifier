@@ -47,12 +47,16 @@ public partial class CommandHandler
     {
         SentListingRef? recent = session.GetRecentById(itemId);
         HistoryEntry? hist = session.History.GetById(itemId);
-        string fallbackUrl = recent?.Link ?? $"https://link.marktplaats.nl/{itemId}";
+        string fallbackUrl = !string.IsNullOrWhiteSpace(recent?.Link)
+            ? (recent.Link.StartsWith("http", StringComparison.OrdinalIgnoreCase)
+                ? recent.Link
+                : "https://www.marktplaats.nl" + (recent.Link.StartsWith("/", StringComparison.Ordinal) ? recent.Link : "/" + recent.Link))
+            : $"https://link.marktplaats.nl/{itemId}";
 
         if (session.Watchlist.Contains(itemId))
         {
             WatchItem? existing = session.Watchlist.Get(itemId);
-            string url = existing != null && existing.Link != "" ? existing.Link : fallbackUrl;
+            string url = existing != null && !string.IsNullOrWhiteSpace(existing.Link) ? existing.Link : fallbackUrl;
             session.Watchlist.Remove(itemId);
             await session.Telegram.EditReplyMarkup(messageId, Telegram.ListingButtons(url, itemId, watching: false, session.Settings.IsDutch));
             await session.Telegram.AnswerCallbackQuery(callbackId, L("Stopped watching", "Gestopt met volgen"));
@@ -107,7 +111,8 @@ public partial class CommandHandler
             string bidStr = item.HighestBid > 0 ? $" · bid {Listing.FormatEuro(item.HighestBid)}" : "";
             string targetStr = item.TargetPrice > 0 ? $" · 🎯 ≤{Listing.FormatEuro(item.TargetPrice)}" : "";
             string statusStr = item.Status == "RESERVED" ? " 🔒" : "";
-            sb.AppendLine($"• <a href=\"{Encode(item.Link)}\">{Encode(item.Title)}</a> — {priceStr}{bidStr}{targetStr}{statusStr}");
+            string itemUrl = string.IsNullOrWhiteSpace(item.Link) ? $"https://link.marktplaats.nl/{item.Id}" : item.Link;
+            sb.AppendLine($"• <a href=\"{Encode(itemUrl)}\">{Encode(item.Title)}</a> — {priceStr}{bidStr}{targetStr}{statusStr}");
 
             string shortTitle = Telegram.SafeTruncate(item.Title, 19);
             rows.Add(new[]
@@ -130,7 +135,7 @@ public partial class CommandHandler
     }
     private async Task SendStaleListings(int minDays)
     {
-        var stale = session.History.FindStaleListings(session.SearchList, session.Blocklist, minDays);
+        var stale = session.History.FindStaleListings(session.SearchList, session.Blocklist, minDays, autoPrices: session.AutoPrices);
         if (stale.Count == 0)
         {
             await session.Telegram.SendText(

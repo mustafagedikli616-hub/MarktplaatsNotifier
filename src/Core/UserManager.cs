@@ -99,11 +99,11 @@ public class UserManager
                     continue;
                 }
 
+                wireSession(session, this);
                 lock (syncLock)
                 {
                     sessions[session.ChatId] = session;
                 }
-                wireSession(session, this);
                 BotLog.Write($"Loaded user '{session.Name}' ({session.SearchList.Count} searches).");
             }
             catch (Exception ex)
@@ -143,6 +143,11 @@ public class UserManager
     {
         created = null;
         string cleanCode = code.Trim().ToUpperInvariant();
+        if (string.IsNullOrWhiteSpace(chatId) || !chatId.All(c => char.IsAsciiDigit(c) || c == '-'))
+        {
+            message = "❌ Invalid chat ID.";
+            return false;
+        }
 
         lock (syncLock)
         {
@@ -154,40 +159,38 @@ public class UserManager
                 return false;
             }
 
-            if (!inviteCodes.Remove(cleanCode))
+            if (!inviteCodes.ContainsKey(cleanCode))
             {
                 message = "❌ Invalid or expired invite code. Ask the bot owner for a fresh /invite code.";
                 return false;
             }
-        }
 
-        string userDir = Path.Combine(usersRootDir, chatId);
-        Directory.CreateDirectory(userDir);
+            string userDir = Path.Combine(usersRootDir, chatId);
+            Directory.CreateDirectory(userDir);
 
-        UserSession session = new UserSession(
-            chatId,
-            isOwner: false,
-            name: string.IsNullOrWhiteSpace(displayName) ? chatId : displayName.Trim(),
-            dataDir: userDir,
-            token: token,
-            postcode: "",
-            pickupKm: 0,
-            onboardingComplete: false,
-            telegramClient: telegramClient,
-            marktplaatsClient: marktplaatsClient);
+            UserSession session = new UserSession(
+                chatId,
+                isOwner: false,
+                name: string.IsNullOrWhiteSpace(displayName) ? chatId : displayName.Trim(),
+                dataDir: userDir,
+                token: token,
+                postcode: "",
+                pickupKm: 0,
+                onboardingComplete: false,
+                telegramClient: telegramClient,
+                marktplaatsClient: marktplaatsClient);
 
-        session.LoadData();
-        session.SaveProfile();
-        lock (syncLock)
-        {
+            session.LoadData();
+            session.SaveProfile();
+            wireSession(session, this);
+            inviteCodes.Remove(cleanCode);
             sessions[chatId] = session;
-        }
-        wireSession(session, this);
 
-        created = session;
-        message = "";
-        BotLog.Write($"New user joined: {session.Name} ({chatId}).");
-        return true;
+            created = session;
+            message = "";
+            BotLog.Write($"New user joined: {session.Name} ({chatId}).");
+            return true;
+        }
     }
 
     public bool RemoveUser(string targetChatId)

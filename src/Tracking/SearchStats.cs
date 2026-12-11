@@ -29,7 +29,7 @@ public class SearchStats
         new Dictionary<string, SearchStatEntry>(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, List<(DateTime RecordedAtUtc, double DelayMin)>> speedSamplesBySource =
         new Dictionary<string, List<(DateTime, double)>>(StringComparer.OrdinalIgnoreCase);
-    private DateTime lastSave = DateTime.Now;
+    private DateTime lastSaveUtc = DateTime.UtcNow;
 
     public SearchStats(string? dataDir = null)
     {
@@ -86,7 +86,7 @@ public class SearchStats
             string tempPath = filePath + ".tmp";
             File.WriteAllText(tempPath, JsonSerializer.Serialize(stats.Values.ToList(), JsonOptions));
             File.Move(tempPath, filePath, overwrite: true);
-            lastSave = DateTime.Now;
+            lastSaveUtc = DateTime.UtcNow;
         }
     }
 
@@ -95,7 +95,7 @@ public class SearchStats
         bool shouldSave;
         lock (syncLock)
         {
-            shouldSave = DateTime.Now - lastSave >= TimeSpan.FromMinutes(10);
+            shouldSave = DateTime.UtcNow - lastSaveUtc >= TimeSpan.FromMinutes(10);
         }
 
         if (shouldSave)
@@ -104,9 +104,18 @@ public class SearchStats
         }
     }
 
-    public void RecordCheck(string query)
+    public void RecordCheck(string query, DateTime? checkedAtOverride = null)
     {
-        lock (syncLock) { GetOrCreateUnlocked(query).Checks++; }
+        lock (syncLock)
+        {
+            SearchStatEntry entry = GetOrCreateUnlocked(query);
+            entry.Checks++;
+            if (checkedAtOverride.HasValue &&
+                (entry.FirstTrackedAt == DateTime.MinValue || checkedAtOverride.Value < entry.FirstTrackedAt))
+            {
+                entry.FirstTrackedAt = checkedAtOverride.Value;
+            }
+        }
     }
 
     public void RecordNew(string query)
@@ -225,13 +234,31 @@ public class SearchStats
         DateTime now = nowOverride ?? DateTime.Now;
         List<QuietSearchInfo> quiet = new List<QuietSearchInfo>();
 
+        // Only allow legacy query-only fallback when no other active rule shares that base query (prevents cross-category bleed)
+        Dictionary<string, int> queryCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (SearchRule r in activeRules)
+        {
+            queryCounts[r.Query] = queryCounts.GetValueOrDefault(r.Query, 0) + 1;
+        }
+
         lock (syncLock)
         {
             foreach (SearchRule rule in activeRules)
             {
-                SearchStatEntry entry = stats.TryGetValue(rule.Key, out SearchStatEntry? exact)
-                    ? exact
-                    : (stats.TryGetValue(rule.Query, out SearchStatEntry? legacy) ? legacy : new SearchStatEntry { Query = rule.Key });
+                SearchStatEntry entry;
+                if (stats.TryGetValue(rule.Key, out SearchStatEntry? exact))
+                {
+                    entry = exact;
+                }
+                else if (queryCounts.GetValueOrDefault(rule.Query, 0) == 1 &&
+                         stats.TryGetValue(rule.Query, out SearchStatEntry? legacy))
+                {
+                    entry = legacy;
+                }
+                else
+                {
+                    entry = new SearchStatEntry { Query = rule.Key };
+                }
 
                 if (entry.LastSentAt != DateTime.MinValue)
                 {
@@ -248,13 +275,17 @@ public class SearchStats
                     DateTime trackedSince = entry.FirstTrackedAt != DateTime.MinValue
                         ? entry.FirstTrackedAt
                         : entry.LastMatchAt;
-                    int daysTracked = trackedSince != DateTime.MinValue
-                        ? Math.Max(0, (int)(now - trackedSince).TotalDays)
-                        : -1;
-
-                    if ((daysTracked >= silentDays) || entry.Checks >= 10)
+                    if (trackedSince != DateTime.MinValue)
                     {
-                        quiet.Add(new QuietSearchInfo(rule, entry, daysTracked, NeverSent: true));
+                        int daysTracked = Math.Max(0, (int)(now - trackedSince).TotalDays);
+                        if (daysTracked >= silentDays)
+                        {
+                            quiet.Add(new QuietSearchInfo(rule, entry, daysTracked, NeverSent: true));
+                        }
+                    }
+                    else if (entry.Checks >= 10)
+                    {
+                        quiet.Add(new QuietSearchInfo(rule, entry, -1, NeverSent: true));
                     }
                     continue;
                 }
@@ -354,7 +385,12 @@ public class SearchStats
 
         DateTime deadCutoff = DateTime.Now.AddDays(-14);
         List<SearchStatEntry> dead = activeStats
-            .Where(s => s.Checks >= 5 && (s.LastSentAt == DateTime.MinValue ? (s.LastMatchAt == DateTime.MinValue || s.LastMatchAt < deadCutoff) : s.LastSentAt < deadCutoff))
+            .Where(s => s.Checks >= 5 && (
+                s.LastSentAt != DateTime.MinValue
+                    ? s.LastSentAt < deadCutoff
+                    : (s.Sent == 0
+                        ? s.FirstTrackedAt != DateTime.MinValue && s.FirstTrackedAt <= deadCutoff
+                        : (s.LastMatchAt != DateTime.MinValue && s.LastMatchAt < deadCutoff))))
             .OrderByDescending(s => s.Checks)
             .Take(8)
             .ToList();

@@ -23,13 +23,16 @@ public class DomainThrottler
 
     public void Configure(string domain, int minDelayMs, int maxDelayMs, int initialDelayMs = 0)
     {
+        int min = Math.Max(200, minDelayMs);
+        int max = Math.Max(min, maxDelayMs);
+        int init = Math.Clamp(initialDelayMs > 0 ? initialDelayMs : min, min, max);
         lock (syncLock)
         {
             domains[domain] = new DomainState
             {
-                MinDelayMs = Math.Max(200, minDelayMs),
-                MaxDelayMs = Math.Max(minDelayMs, maxDelayMs),
-                CurrentDelayMs = Math.Clamp(initialDelayMs > 0 ? initialDelayMs : minDelayMs, minDelayMs, maxDelayMs)
+                MinDelayMs = min,
+                MaxDelayMs = max,
+                CurrentDelayMs = init
             };
         }
     }
@@ -51,7 +54,9 @@ public class DomainThrottler
             else
             {
                 s.EwmaLatencyMs = s.EwmaLatencyMs * 0.8 + sample * 0.2;
-                s.BaselineLatencyMs = Math.Min(s.BaselineLatencyMs * 0.99 + sample * 0.01, Math.Max(200, s.BaselineLatencyMs));
+                // Slowly adapt baseline both down and up (clamped against sudden spikes) so slower sites never ratchet permanently
+                double cappedSample = Math.Min(sample, Math.Max(1500, s.BaselineLatencyMs * 2.0));
+                s.BaselineLatencyMs = Math.Max(200, s.BaselineLatencyMs * 0.99 + cappedSample * 0.01);
             }
 
             // Proactive slowdown if server latency spikes (> 2.5x baseline and > 1500ms)

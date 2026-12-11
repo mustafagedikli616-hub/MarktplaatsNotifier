@@ -73,7 +73,7 @@ public partial class CommandHandler
             .ToList();
 
         StringBuilder sb = new StringBuilder();
-        sb.AppendLine($"🚗 <b>{L("Car Searches & Settings", "Auto-zoekopdrachten & Instellingen")}</b>\n");
+        sb.AppendLine($"🚗 <b>{L("Car Searches &amp; Settings", "Auto-zoekopdrachten &amp; Instellingen")}</b>\n");
 
         List<object[]> rows = new List<object[]>();
         if (carRules.Count == 0)
@@ -86,13 +86,17 @@ public partial class CommandHandler
         {
             sb.AppendLine(L("Tap a car search to edit its filters:", "Tik op een auto om de filters aan te passen:"));
             sb.AppendLine();
-            foreach (SearchRule r in carRules)
+            foreach (SearchRule r in carRules.Take(20))
             {
                 string summary = FormatCarRuleShortSummary(r);
                 string tierIcon = r.Urgent ? "🚨 " : (r.Slow ? "🐢 " : "");
                 sb.AppendLine($"• {tierIcon}<b>{Encode(r.Query)}</b> — {Encode(summary)}");
                 string btnLabel = Telegram.SafeTruncate($"🚗 {r.Query} (€{r.MaxPrice})", 46);
                 rows.Add(new[] { Telegram.CallbackButton(btnLabel, $"car:edit:{r.Id}") });
+            }
+            if (carRules.Count > 20)
+            {
+                sb.AppendLine($"\n…and {carRules.Count - 20} more (use /find to jump to others).");
             }
         }
 
@@ -148,32 +152,33 @@ public partial class CommandHandler
         sb.AppendLine($"📍 {L("Max distance", "Max afstand")}: <b>{Encode(distText)}</b>");
         sb.Append($"⚡ {L("Speed", "Snelheid")}: <b>{speedText}</b>");
 
+        string scopeSuffix = isNew ? "" : $":id{rule.Id}";
         List<object[]> rows = new List<object[]>
         {
             new[]
             {
-                Telegram.CallbackButton(L("🏷️ Brand", "🏷️ Merk"), "car:brand"),
-                Telegram.CallbackButton(L("💶 Max price", "💶 Max prijs"), "car:price")
+                Telegram.CallbackButton(L("🏷️ Brand", "🏷️ Merk"), $"car:brand{scopeSuffix}"),
+                Telegram.CallbackButton(L("💶 Max price", "💶 Max prijs"), $"car:price{scopeSuffix}")
             },
             new[]
             {
-                Telegram.CallbackButton(L("🛣️ Max km", "🛣️ Max km"), "car:km"),
-                Telegram.CallbackButton(L("📅 Min year", "📅 Bouwjaar"), "car:year")
+                Telegram.CallbackButton(L("🛣️ Max km", "🛣️ Max km"), $"car:km{scopeSuffix}"),
+                Telegram.CallbackButton(L("📅 Min year", "📅 Bouwjaar"), $"car:year{scopeSuffix}")
             },
             new[]
             {
-                Telegram.CallbackButton(L("⛽ Fuel", "⛽ Brandstof"), "car:fuel"),
-                Telegram.CallbackButton(L("⚙️ Gearbox", "⚙️ Bak"), "car:gear")
+                Telegram.CallbackButton(L("⛽ Fuel", "⛽ Brandstof"), $"car:fuel{scopeSuffix}"),
+                Telegram.CallbackButton(L("⚙️ Gearbox", "⚙️ Bak"), $"car:gear{scopeSuffix}")
             },
             new[]
             {
-                Telegram.CallbackButton(rule.RequireApk ? "✅ APK: ON" : "❌ APK: OFF", "car:apk"),
-                Telegram.CallbackButton(rule.RequireNap ? "✅ NAP: ON" : "❌ NAP: OFF", "car:nap")
+                Telegram.CallbackButton(rule.RequireApk ? "✅ APK: ON" : "❌ APK: OFF", $"car:apk{scopeSuffix}"),
+                Telegram.CallbackButton(rule.RequireNap ? "✅ NAP: ON" : "❌ NAP: OFF", $"car:nap{scopeSuffix}")
             },
             new[]
             {
-                Telegram.CallbackButton(L("📍 Distance", "📍 Afstand"), "car:dist"),
-                Telegram.CallbackButton($"⚡ {speedText}", "car:speed")
+                Telegram.CallbackButton(L("📍 Distance", "📍 Afstand"), $"car:dist{scopeSuffix}"),
+                Telegram.CallbackButton($"⚡ {speedText}", $"car:speed{scopeSuffix}")
             }
         };
 
@@ -538,6 +543,14 @@ public partial class CommandHandler
             return;
         }
 
+        // If the button came from a specific saved car card (trailing ":id<N>"), bind to that exact car rule so stale cards can't mutate another car
+        if (parts.Length >= 3 && parts[^1].StartsWith("id", StringComparison.OrdinalIgnoreCase) &&
+            int.TryParse(parts[^1].AsSpan(2), out int scopedCarId) && scopedCarId > 0)
+        {
+            editCarRuleId = scopedCarId;
+            draftCarRule = null;
+        }
+
         SearchRule? active = GetActiveCarRule(out bool isNew);
         if (active == null)
         {
@@ -611,7 +624,11 @@ public partial class CommandHandler
             if (int.TryParse(parts[2], out int p) && p >= 0)
             {
                 active.MaxPrice = p;
-                if (!isNew) PersistEditedCarRule(active, out _);
+                if (!isNew)
+                {
+                    PersistEditedCarRule(active, out _);
+                    session.AutoPrices.RemoveOverride(active.Key);
+                }
                 await RunWithCallbackAck(callbackId, () => SendCarEditor(active, isNew, messageId), $"Max €{p}");
                 return;
             }
@@ -746,7 +763,7 @@ public partial class CommandHandler
             if (!isNew)
             {
                 PersistEditedCarRule(active, out _);
-                session.Scheduler.Remove(active.Key);
+                session.Scheduler.WakeUpRuleAndGroups(active);
             }
             string toast = active.Urgent ? "Speed: Urgent 🚨" : (active.Slow ? "Speed: Slow 🐢" : "Speed: Normal ⚖️");
             await RunWithCallbackAck(callbackId, () => SendCarEditor(active, isNew, messageId), toast);
@@ -761,11 +778,16 @@ public partial class CommandHandler
                 return;
             }
 
-            SearchRule toSave = active;
+            string addMsg = session.SearchList.AddRule(active);
+            if (!addMsg.StartsWith("✅", StringComparison.Ordinal))
+            {
+                await RunWithCallbackAck(callbackId, () => SendCarEditor(active, isNew: true, messageId, Encode(addMsg)), "Not saved");
+                return;
+            }
+
             draftCarRule = null;
             editCarRuleId = 0;
-            string addMsg = session.SearchList.AddRule(toSave);
-            string htmlMsg = AppendAddBudgetWarning(toSave, addMsg);
+            string htmlMsg = AppendAddBudgetWarning(active, addMsg);
             string markup = Telegram.InlineKeyboard(new[]
             {
                 new[]
@@ -799,9 +821,9 @@ public partial class CommandHandler
         if (step == "car_brand")
         {
             string clean = text.Trim();
-            if (clean == "" || clean.Contains(';'))
+            if (clean == "" || clean.Contains(';') || clean.Contains('|'))
             {
-                await session.Telegram.SendText("❌ Send a valid car brand/model without ';', e.g. <code>volkswagen golf</code>. (or /cancel)", parseMode: "HTML");
+                await session.Telegram.SendText("❌ Send a valid car brand/model without ';' or '|', e.g. <code>volkswagen golf</code>. (or /cancel)", parseMode: "HTML");
                 return true;
             }
 
@@ -821,16 +843,19 @@ public partial class CommandHandler
 
         if (step == "car_price")
         {
-            string clean = text.Replace("€", "").Replace(".", "").Replace(" ", "").Trim();
-            if (!int.TryParse(clean, out int p) || p < 0)
+            if (!TryParseEuro(text, out double parsedPrice) || parsedPrice < 0 || parsedPrice > 1_000_000)
             {
                 await session.Telegram.SendText("❌ Send a whole euro amount like <code>6500</code>. (or /cancel)", parseMode: "HTML");
                 return true;
             }
 
-            active.MaxPrice = p;
+            active.MaxPrice = (int)Math.Round(parsedPrice);
             step = "";
-            if (!isNew) PersistEditedCarRule(active, out _);
+            if (!isNew)
+            {
+                PersistEditedCarRule(active, out _);
+                session.AutoPrices.RemoveOverride(active.Key);
+            }
             await SendCarEditor(active, isNew);
             return true;
         }
@@ -840,13 +865,13 @@ public partial class CommandHandler
             string clean = text.ToLowerInvariant().Replace("km", "").Replace(".", "").Replace(" ", "").Trim();
             int km;
             if (clean.EndsWith("k", StringComparison.Ordinal) &&
-                int.TryParse(clean.Substring(0, clean.Length - 1), out int kVal) && kVal >= 0)
+                int.TryParse(clean.Substring(0, clean.Length - 1), out int kVal) && kVal >= 0 && kVal <= 2000)
             {
                 km = kVal * 1000;
             }
-            else if (!int.TryParse(clean, out km) || km < 0)
+            else if (!int.TryParse(clean, out km) || km < 0 || km > 2_000_000)
             {
-                await session.Telegram.SendText("❌ Send a number like <code>160000</code> (or <code>160k</code>, or <code>0</code> for any). (or /cancel)", parseMode: "HTML");
+                await session.Telegram.SendText("❌ Send a number like <code>160000</code> (or <code>160k</code>, max 2.000.000, or <code>0</code> for any). (or /cancel)", parseMode: "HTML");
                 return true;
             }
 

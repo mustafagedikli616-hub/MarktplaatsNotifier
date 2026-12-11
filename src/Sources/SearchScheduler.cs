@@ -50,28 +50,47 @@ public class BlindBucketTracker
         public bool IsBlind { get; set; }
         public int LastNormalAds { get; set; }
         public int LastTotalAds { get; set; }
+        public DateTime MarkedBlindAtUtc { get; set; } = DateTime.MinValue;
+        public TimeSpan? AutoExpireAfter { get; set; }
     }
 
     private readonly object syncLock = new object();
     private readonly Dictionary<string, BucketBlindState> states =
         new Dictionary<string, BucketBlindState>(StringComparer.OrdinalIgnoreCase);
 
-    // Records a firehose poll's normal (non-DAGTOPPER) vs total ad count.
+    private static bool ExpireIfDueUnlocked(BucketBlindState st, DateTime utcNow)
+    {
+        if (st.IsBlind && st.AutoExpireAfter.HasValue && st.MarkedBlindAtUtc != DateTime.MinValue &&
+            utcNow - st.MarkedBlindAtUtc >= st.AutoExpireAfter.Value)
+        {
+            st.IsBlind = false;
+            st.ConsecutiveBlindPolls = 0;
+            st.MarkedBlindAtUtc = DateTime.MinValue;
+            return true;
+        }
+
+        return false;
+    }
+
+    // Records a firehose or grouped-slot poll's normal (non-DAGTOPPER) vs total ad count.
     // Marks a bucket "blind" after 3 consecutive polls with < 3 normal ads (on responses with >= 5 total ads).
-    // Automatically un-blinds if a later probe returns >= 3 normal ads.
+    // Automatically un-blinds if a later probe returns >= 3 normal ads, or when autoExpireAfter elapses (for grouped slots).
     public bool RecordBatch(
         string feedKey,
         int normalAdsCount,
         int totalAdsCount,
         out bool newlyMarkedBlind,
-        out bool recoveredFromBlind)
+        out bool recoveredFromBlind,
+        TimeSpan? autoExpireAfter = null,
+        DateTime? utcNowOverride = null)
     {
         newlyMarkedBlind = false;
         recoveredFromBlind = false;
+        DateTime utcNow = utcNowOverride ?? DateTime.UtcNow;
 
         if (string.IsNullOrWhiteSpace(feedKey) || totalAdsCount < 5)
         {
-            return IsBlind(feedKey);
+            return IsBlind(feedKey, utcNow);
         }
 
         lock (syncLock)
@@ -82,8 +101,13 @@ public class BlindBucketTracker
                 states[feedKey] = st;
             }
 
+            ExpireIfDueUnlocked(st, utcNow);
             st.LastNormalAds = normalAdsCount;
             st.LastTotalAds = totalAdsCount;
+            if (autoExpireAfter.HasValue)
+            {
+                st.AutoExpireAfter = autoExpireAfter;
+            }
 
             if (normalAdsCount < MinNormalAdsPerPoll)
             {
@@ -91,6 +115,7 @@ public class BlindBucketTracker
                 if (!st.IsBlind && st.ConsecutiveBlindPolls >= BlindThreshold)
                 {
                     st.IsBlind = true;
+                    st.MarkedBlindAtUtc = utcNow;
                     newlyMarkedBlind = true;
                 }
             }
@@ -100,6 +125,7 @@ public class BlindBucketTracker
                 if (st.IsBlind)
                 {
                     st.IsBlind = false;
+                    st.MarkedBlindAtUtc = DateTime.MinValue;
                     recoveredFromBlind = true;
                 }
             }
@@ -108,33 +134,54 @@ public class BlindBucketTracker
         }
     }
 
-    public bool IsBlind(string feedKey)
+    public bool IsBlind(string feedKey, DateTime? utcNowOverride = null)
     {
         if (string.IsNullOrWhiteSpace(feedKey))
         {
             return false;
         }
 
+        DateTime utcNow = utcNowOverride ?? DateTime.UtcNow;
         lock (syncLock)
         {
-            return states.TryGetValue(feedKey, out BucketBlindState? st) && st.IsBlind;
+            if (!states.TryGetValue(feedKey, out BucketBlindState? st))
+            {
+                return false;
+            }
+
+            ExpireIfDueUnlocked(st, utcNow);
+            return st.IsBlind;
         }
     }
 
-    public HashSet<string> GetBlindFeedKeys()
+    public HashSet<string> GetBlindFeedKeys(DateTime? utcNowOverride = null)
     {
+        DateTime utcNow = utcNowOverride ?? DateTime.UtcNow;
         lock (syncLock)
         {
-            return new HashSet<string>(
-                states.Where(kv => kv.Value.IsBlind).Select(kv => kv.Key),
-                StringComparer.OrdinalIgnoreCase);
+            HashSet<string> result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in states)
+            {
+                ExpireIfDueUnlocked(kv.Value, utcNow);
+                if (kv.Value.IsBlind)
+                {
+                    result.Add(kv.Key);
+                }
+            }
+            return result;
         }
     }
 
-    public List<string> GetBlindSummaries()
+    public List<string> GetBlindSummaries(DateTime? utcNowOverride = null)
     {
+        DateTime utcNow = utcNowOverride ?? DateTime.UtcNow;
         lock (syncLock)
         {
+            foreach (BucketBlindState st in states.Values)
+            {
+                ExpireIfDueUnlocked(st, utcNow);
+            }
+
             return states
                 .Where(kv => kv.Value.IsBlind)
                 .OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
@@ -142,10 +189,26 @@ public class BlindBucketTracker
                 .ToList();
         }
     }
+
+    // Removes entries whose firehose buckets or grouped slots no longer correspond to any active search rules.
+    public int PruneToKeys(IReadOnlySet<string> validKeys)
+    {
+        lock (syncLock)
+        {
+            List<string> stale = states.Keys.Where(k => !validKeys.Contains(k)).ToList();
+            foreach (string key in stale)
+            {
+                states.Remove(key);
+            }
+            return stale.Count;
+        }
+    }
 }
 
 public class SearchScheduler
 {
+    public const int DefaultHotSubCategoryThreshold = 2;
+
     private const double StartSeconds = 180;
     private const double MinSeconds = 60;
     private const double MaxSeconds = 900;
@@ -162,7 +225,7 @@ public class SearchScheduler
     private const int NormalSlotsPerSlowSlot = 5;
 
     private readonly object syncLock = new object();
-    private readonly Dictionary<string, DateTime> nextCheck =
+    private readonly Dictionary<string, DateTime> nextCheckUtc =
         new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, double> waitSeconds =
         new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
@@ -178,7 +241,7 @@ public class SearchScheduler
 
             foreach (string search in searches)
             {
-                DateTime due = nextCheck.GetValueOrDefault(search, DateTime.MinValue);
+                DateTime due = nextCheckUtc.GetValueOrDefault(search, DateTime.MinValue);
                 if (due < bestTime)
                 {
                     best = search;
@@ -186,7 +249,7 @@ public class SearchScheduler
                 }
             }
 
-            if (best != "" && bestTime <= DateTime.Now)
+            if (best != "" && bestTime <= DateTime.UtcNow)
             {
                 return best;
             }
@@ -204,7 +267,7 @@ public class SearchScheduler
             return null;
         }
 
-        DateTime now = DateTime.Now;
+        DateTime nowUtc = DateTime.UtcNow;
         KeywordFetchSlot? bestUrgent = null;
         KeywordFetchSlot? bestNormal = null;
         KeywordFetchSlot? bestSlow = null;
@@ -216,8 +279,8 @@ public class SearchScheduler
         {
             foreach (KeywordFetchSlot slot in slots)
             {
-                DateTime due = nextCheck.GetValueOrDefault(slot.SlotKey, DateTime.MinValue);
-                if (due > now)
+                DateTime due = nextCheckUtc.GetValueOrDefault(slot.SlotKey, DateTime.MinValue);
+                if (due > nowUtc)
                 {
                     continue;
                 }
@@ -278,7 +341,7 @@ public class SearchScheduler
     public void EnsureFirehoseBackupScheduled(
         IEnumerable<SearchRule> rules,
         bool fastCategoryMode,
-        int hotSubCategoryThreshold = 3,
+        int hotSubCategoryThreshold = DefaultHotSubCategoryThreshold,
         IReadOnlySet<string>? blindFeedKeys = null)
     {
         if (!fastCategoryMode)
@@ -291,18 +354,19 @@ public class SearchScheduler
 
         lock (syncLock)
         {
+            DateTime nowUtc = DateTime.UtcNow;
             int idx = 0;
             foreach (SearchRule rule in ruleList)
             {
                 string key = rule.Key;
-                if (!IsCoveredByFirehose(rule, coveredFeeds, fastCategoryMode) || nextCheck.ContainsKey(key))
+                if (!IsCoveredByFirehose(rule, coveredFeeds, fastCategoryMode) || nextCheckUtc.ContainsKey(key))
                 {
                     continue;
                 }
 
                 // Spread initial backup checks across ~10 min to ~55 min so startup doesn't hammer Marktplaats
                 double delaySec = ApplyJitter(600 + (idx % 45) * 60);
-                nextCheck[key] = DateTime.Now.AddSeconds(delaySec);
+                nextCheckUtc[key] = nowUtc.AddSeconds(delaySec);
                 waitSeconds[key] = rule.Slow ? SlowFirehoseBackupMinSeconds : FirehoseBackupMinSeconds;
                 idx++;
             }
@@ -315,11 +379,32 @@ public class SearchScheduler
     {
         lock (syncLock)
         {
-            DateTime now = DateTime.Now;
+            DateTime nowUtc = DateTime.UtcNow;
             foreach (string key in searchKeys)
             {
-                nextCheck[key] = now;
+                nextCheckUtc[key] = nowUtc;
                 waitSeconds.Remove(key);
+            }
+        }
+    }
+
+    // Wakes a rule's own schedule slot AND any grouped slot in its (Category, SubCategory) so tier edits take effect immediately.
+    public void WakeUpRuleAndGroups(SearchRule rule)
+    {
+        lock (syncLock)
+        {
+            DateTime nowUtc = DateTime.UtcNow;
+            nextCheckUtc[rule.Key] = nowUtc;
+            waitSeconds.Remove(rule.Key);
+
+            string groupPrefix = $"grp:{rule.Category}/{rule.SubCategory}:";
+            List<string> groupKeys = nextCheckUtc.Keys
+                .Where(k => k.StartsWith(groupPrefix, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            foreach (string gk in groupKeys)
+            {
+                nextCheckUtc[gk] = nowUtc;
+                waitSeconds.Remove(gk);
             }
         }
     }
@@ -381,7 +466,7 @@ public class SearchScheduler
                 }
                 else if (foundNew)
                 {
-                    wait = Math.Max(SlowStartSeconds, wait * 0.7);
+                    wait = Math.Clamp(wait * 0.7, SlowStartSeconds, SlowMaxSeconds);
                 }
                 else
                 {
@@ -408,7 +493,7 @@ public class SearchScheduler
                     wait = waitSeconds.GetValueOrDefault(search, StartSeconds);
                     if (foundNew)
                     {
-                        wait = Math.Max(MinSeconds, wait / 2);
+                        wait = Math.Clamp(wait / 2, MinSeconds, MaxSeconds);
                     }
                     else
                     {
@@ -432,7 +517,7 @@ public class SearchScheduler
                 thisTime = ApplyJitter(thisTime);
             }
 
-            nextCheck[search] = DateTime.Now.AddSeconds(thisTime);
+            nextCheckUtc[search] = DateTime.UtcNow.AddSeconds(thisTime);
         }
     }
 
@@ -440,8 +525,8 @@ public class SearchScheduler
     {
         lock (syncLock)
         {
-            DateTime due = nextCheck.GetValueOrDefault(search, DateTime.MinValue);
-            return Math.Max(0, (int)(due - DateTime.Now).TotalSeconds);
+            DateTime due = nextCheckUtc.GetValueOrDefault(search, DateTime.MinValue);
+            return Math.Max(0, (int)(due - DateTime.UtcNow).TotalSeconds);
         }
     }
 
@@ -449,7 +534,7 @@ public class SearchScheduler
     {
         lock (syncLock)
         {
-            nextCheck.Remove(search);
+            nextCheckUtc.Remove(search);
             waitSeconds.Remove(search);
         }
     }
@@ -466,7 +551,7 @@ public class SearchScheduler
     // - Any L2 subcategory with >= hotSubCategoryThreshold searches (e.g. 322/353 GPUs, 322/343 CPUs, 322/322 Laptops)
     //   gets its own dedicated L2 feed ("cat/sub") queried via l2CategoryIds=<subCategory>&limit=30.
     // - Rules without a qualifying L2 subcategory continue running as normal keyword searches.
-    public static List<FirehoseBucket> PlanFirehoseBuckets(IEnumerable<SearchRule> allRules, int hotSubCategoryThreshold = 3)
+    public static List<FirehoseBucket> PlanFirehoseBuckets(IEnumerable<SearchRule> allRules, int hotSubCategoryThreshold = DefaultHotSubCategoryThreshold)
     {
         int threshold = Math.Max(1, hotSubCategoryThreshold);
         return allRules
@@ -482,7 +567,7 @@ public class SearchScheduler
 
     public static HashSet<string> GetCoveredFeedKeys(
         IEnumerable<SearchRule> allRules,
-        int hotSubCategoryThreshold = 3,
+        int hotSubCategoryThreshold = DefaultHotSubCategoryThreshold,
         IReadOnlySet<string>? blindFeedKeys = null)
     {
         HashSet<string> keys = new HashSet<string>(
@@ -547,7 +632,7 @@ public class SearchScheduler
     public static List<KeywordFetchSlot> PlanKeywordSlots(
         IReadOnlyList<SearchRule> allRules,
         bool fastCategoryMode,
-        int hotSubCategoryThreshold = 3,
+        int hotSubCategoryThreshold = DefaultHotSubCategoryThreshold,
         IReadOnlySet<string>? blindFeedKeys = null)
     {
         List<KeywordFetchSlot> slots = new List<KeywordFetchSlot>();
@@ -843,7 +928,7 @@ public class SearchScheduler
     public static int EstimateHourlyMarktplaatsRequests(
         IReadOnlyList<SearchRule> rules,
         bool fastCategoryMode,
-        int hotSubCategoryThreshold = 3,
+        int hotSubCategoryThreshold = DefaultHotSubCategoryThreshold,
         IReadOnlySet<string>? blindFeedKeys = null)
     {
         if (rules.Count == 0)

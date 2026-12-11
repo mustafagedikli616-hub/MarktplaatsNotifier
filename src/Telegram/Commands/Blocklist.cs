@@ -16,9 +16,23 @@ public partial class CommandHandler
             return;
         }
 
+        if (rest.Equals("word", StringComparison.OrdinalIgnoreCase) ||
+            rest.Equals("seller", StringComparison.OrdinalIgnoreCase))
+        {
+            await session.Telegram.SendText(
+                "Use <code>/block word waterschade</code> or <code>/block seller SellerName</code>, or send <code>/block</code> for buttons.",
+                parseMode: "HTML");
+            return;
+        }
+
         if (rest.StartsWith("word ", StringComparison.OrdinalIgnoreCase))
         {
             string[] words = ParseSkipWords(rest.Substring(5));
+            if (words.Length == 0)
+            {
+                await session.Telegram.SendText("❌ Include at least one word, e.g. <code>/block word waterschade</code>.", parseMode: "HTML");
+                return;
+            }
             int added = session.Blocklist.AddGlobalSkipWords(words);
             await session.Telegram.SendText(added > 0
                 ? $"🚫 Added {added} global skip word(s)."
@@ -29,6 +43,11 @@ public partial class CommandHandler
         string seller = rest.StartsWith("seller ", StringComparison.OrdinalIgnoreCase)
             ? rest.Substring(7).Trim()
             : rest;
+        if (seller == "")
+        {
+            await session.Telegram.SendText("❌ Include a seller name, e.g. <code>/block seller ShopBV</code>.", parseMode: "HTML");
+            return;
+        }
 
         bool addedSeller = session.Blocklist.AddSeller(seller);
         await session.Telegram.SendText(addedSeller
@@ -100,12 +119,14 @@ public partial class CommandHandler
         List<string> sellers = session.Blocklist.BlockedSellers;
 
         StringBuilder sb = new StringBuilder();
-        sb.AppendLine("🚫 <b>Blocklist & Global Skip Words</b>\n");
+        sb.AppendLine("🚫 <b>Blocklist &amp; Global Skip Words</b>\n");
+        string wordsPreview = Telegram.SafeTruncate(string.Join(", ", words), 1200);
+        string sellersPreview = Telegram.SafeTruncate(string.Join(", ", sellers), 1200);
         sb.AppendLine(words.Count > 0
-            ? $"Global skip words: <code>{Encode(string.Join(", ", words))}</code>"
+            ? $"Global skip words ({words.Count}): <code>{Encode(wordsPreview)}</code>"
             : "Global skip words: <i>none</i>");
         sb.AppendLine(sellers.Count > 0
-            ? $"Blocked sellers: <code>{Encode(string.Join(", ", sellers))}</code>"
+            ? $"Blocked sellers ({sellers.Count}): <code>{Encode(sellersPreview)}</code>"
             : "Blocked sellers: <i>none</i>");
         sb.Append("\n💡 You can also swipe-reply <code>block</code> on any listing to block its seller.");
 

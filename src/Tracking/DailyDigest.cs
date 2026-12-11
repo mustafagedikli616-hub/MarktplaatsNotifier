@@ -63,27 +63,42 @@ public class DailyDigest
         }
     }
 
-    public string? TryBuildMorningDigestHtml(BotSettings settings)
+    public string? PeekMorningDigestHtml(
+        BotSettings settings,
+        out DateOnly digestDate,
+        out int itemCount,
+        DateTime? nowOverride = null)
     {
+        digestDate = DateOnly.MinValue;
+        itemCount = 0;
         if (!settings.MorningDigestEnabled)
+        {
+            return null;
+        }
+
+        DateTime now = nowOverride ?? DateTime.Now;
+        if (Filters.IsNight(settings, now))
         {
             return null;
         }
 
         lock (syncLock)
         {
-            DateTime now = DateTime.Now;
             DateOnly today = DateOnly.FromDateTime(now);
             if (lastDigestDate == today || now.Hour < settings.MorningDigestHour)
             {
                 return null;
             }
 
-            lastDigestDate = today;
+            DateTime cutoff = now.AddHours(-24);
+            overnightSilent.RemoveAll(r => r.SentAt < cutoff);
             if (overnightSilent.Count == 0)
             {
                 return null;
             }
+
+            digestDate = today;
+            itemCount = overnightSilent.Count;
 
             StringBuilder sb = new StringBuilder();
             sb.AppendLine($"☀️ <b>Overnight listings</b> ({overnightSilent.Count}):\n");
@@ -102,9 +117,31 @@ public class DailyDigest
                 sb.AppendLine($"\n…and {overnightSilent.Count - shown} more.");
             }
 
-            overnightSilent.Clear();
             return sb.ToString().TrimEnd();
         }
+    }
+
+    public void ConfirmMorningDigestSent(DateOnly digestDate, int sentItemCount)
+    {
+        lock (syncLock)
+        {
+            lastDigestDate = digestDate;
+            int removeCount = Math.Clamp(sentItemCount, 0, overnightSilent.Count);
+            if (removeCount > 0)
+            {
+                overnightSilent.RemoveRange(0, removeCount);
+            }
+        }
+    }
+
+    public string? TryBuildMorningDigestHtml(BotSettings settings, DateTime? nowOverride = null)
+    {
+        string? html = PeekMorningDigestHtml(settings, out DateOnly digestDate, out int itemCount, nowOverride);
+        if (html != null)
+        {
+            ConfirmMorningDigestSent(digestDate, itemCount);
+        }
+        return html;
     }
 
     public string BuildTodaySummaryHtml()

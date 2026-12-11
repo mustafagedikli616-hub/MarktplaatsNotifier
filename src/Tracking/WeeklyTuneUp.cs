@@ -59,7 +59,7 @@ public class WeeklyTuneUp
 
     private static readonly char[] TokenSeparators =
     {
-        ' ', '.', ',', '!', '?', '\n', '\r', '(', ')', '/', '-', ':', ';', '"', '\'', '+', '&', '[', ']'
+        ' ', '.', ',', '!', '?', '\n', '\r', '(', ')', '/', '-', ':', ';', '"', '\'', '+', '&', '[', ']', '|'
     };
 
     private readonly string filePath;
@@ -165,13 +165,29 @@ public class WeeklyTuneUp
         }
     }
 
+    public void MarkWeekSent(DateTime? nowOverride = null)
+    {
+        lock (syncLock)
+        {
+            state.LastSentWeek = CurrentIsoWeekKey(nowOverride ?? DateTime.Now);
+            SaveUnlocked();
+        }
+    }
+
     public async Task<(string Html, string ReplyMarkup)> BuildSundayTuneUpAsync(
         UserSession user,
         bool markWeekSent,
-        bool includeAiAliases = true)
+        bool includeAiAliases = true,
+        bool allowAutoApply = false)
     {
-        List<EventLog.EventRecord> weekEvents = EventLog.ReadRecent(7);
-        List<EventLog.EventRecord> monthEvents = EventLog.ReadRecent(30);
+        string userHash = EventLog.HashUser(user.ChatId);
+        DateTime weekCutoffUtc = DateTime.UtcNow.AddDays(-7);
+        List<EventLog.EventRecord> weekEvents = EventLog.ReadRecent(8)
+            .Where(ev => ev.TimestampUtc >= weekCutoffUtc && EventMatchesUser(ev, userHash))
+            .ToList();
+        List<EventLog.EventRecord> monthEvents = EventLog.ReadRecent(30)
+            .Where(ev => EventMatchesUser(ev, userHash))
+            .ToList();
         List<SearchRule> rules = user.SearchList.GetRulesSnapshot();
         List<TuneUpSuggestion> newSuggestions = new List<TuneUpSuggestion>();
 
@@ -192,8 +208,10 @@ public class WeeklyTuneUp
                 if (src == "") src = "Marktplaats";
                 sentBySource[src] = sentBySource.GetValueOrDefault(src, 0) + 1;
 
+                string alertType = EventLog.ReadStr(ev.Data, "alert");
                 double delay = EventLog.ReadDouble(ev.Data, "delayMin");
-                if (delay > 0 && delay < 1440)
+                if (!alertType.Equals("PRICE DROP", StringComparison.OrdinalIgnoreCase) &&
+                    delay > 0 && delay < 1440)
                 {
                     if (!delaysBySource.TryGetValue(src, out List<double>? list))
                     {
@@ -216,6 +234,7 @@ public class WeeklyTuneUp
         }
 
         List<SoldRecord> fastSales = user.SoldTracker.GetRecentFastSales(7, 60);
+        int unalertedFastCount = fastSales.Count(s => !s.WasAlerted);
         List<SoldRecord> missedFast = fastSales.Where(s => !s.WasAlerted).Take(5).ToList();
 
         DateTime weekAgo = DateTime.Now.AddDays(-7);
@@ -253,7 +272,7 @@ public class WeeklyTuneUp
 
         if (fastSales.Count > 0)
         {
-            sb.AppendLine($"💨 <b>Fast sales (&lt;60m):</b> {fastSales.Count} tracked ({missedFast.Count} unalerted)");
+            sb.AppendLine($"💨 <b>Fast sales (&lt;60m):</b> {fastSales.Count} tracked ({unalertedFastCount} unalerted)");
             foreach (SoldRecord mf in missedFast.Take(2))
             {
                 sb.AppendLine($"   • {Encode(Telegram.SafeTruncate(mf.Title, 38))} — {Listing.FormatEuro(mf.Price)} (gone in {mf.MinutesOnline}m)");
@@ -261,13 +280,15 @@ public class WeeklyTuneUp
         }
 
         sb.AppendLine($"💰 <b>Weekly flip profit:</b> {FlipTracker.FormatSignedEuro(weekProfit)} ({soldThisWeek.Count} sold)");
-        if (user.Settings.BudgetEuros > 0)
+        if (user.Settings.IsBudgetActive)
         {
             sb.AppendLine($"👛 <b>Budget left:</b> {Listing.FormatEuro(user.Settings.BudgetEuros)}");
         }
 
-        // 2. Auto-pricing suggestions (uncapped history + sold prices, 15+ samples, ±12% guardrail, respects 'lock')
+        // 2. Auto-pricing suggestions (uncapped history + uncapped sold prices, 15+ samples, ±12% guardrail, respects 'lock' & MinPrice)
+        bool canAutoApplyThisRun = user.Settings.AutoApplyPrices && (markWeekSent || allowAutoApply);
         List<string> autoAppliedNotes = new List<string>();
+        List<string> mixedVariantNotes = new List<string>();
         foreach (SearchRule rule in rules)
         {
             if (rule.Locked || rule.MaxPrice <= 0)
@@ -275,7 +296,13 @@ public class WeeklyTuneUp
                 continue;
             }
 
-            List<double> soldPrices = user.SoldTracker.GetRecentSoldPrices(rule.Key, rule.SubCategory, 30);
+            if (user.History.HasMixedStrictVariants(rule.Key, rule.SubCategory, out string variantSpread))
+            {
+                mixedVariantNotes.Add($"{rule.Query} mixes variants ({variantSpread}) — split by model/chip for auto-pricing");
+                continue;
+            }
+
+            List<double> soldPrices = user.SoldTracker.GetRecentSoldPrices(rule.Key, rule.SubCategory, 30, uncappedOnly: true);
             double median = user.History.MarketMedian(rule.Key, rule.SubCategory, MinAutoPriceSamples, out int count, soldPrices);
             if (median <= 0 || count < MinAutoPriceSamples)
             {
@@ -286,16 +313,20 @@ public class WeeklyTuneUp
             double ratio = GetAutoPriceRatio(rule, median);
             int ratioPct = (int)Math.Round(ratio * 100);
             int rawTarget = (int)Math.Round(median * ratio);
-            int minAllowed = Math.Max(5, (int)Math.Round(currentMax * (1.0 - MaxPriceChangeRatio)));
+            int floorPrice = Math.Max(5, rule.MinPrice);
+            int minAllowed = Math.Max(floorPrice, (int)Math.Round(currentMax * (1.0 - MaxPriceChangeRatio)));
             int maxAllowed = Math.Max(minAllowed, (int)Math.Round(currentMax * (1.0 + MaxPriceChangeRatio)));
             int proposed = Math.Clamp(rawTarget, minAllowed, maxAllowed);
 
-            if (Math.Abs(proposed - currentMax) < 3 || Math.Abs(proposed - currentMax) < currentMax * 0.05)
+            int diff = Math.Abs(proposed - currentMax);
+            if (currentMax <= 20 ? diff < 1 : (diff < 3 || diff < currentMax * 0.05))
             {
                 continue;
             }
 
-            if (user.Settings.AutoApplyPrices)
+            AutoPriceEntry? existingOverride = user.AutoPrices.GetOverride(rule.Key);
+            bool cooledDownForAutoApply = existingOverride == null || (DateTime.Now - existingOverride.UpdatedAt).TotalDays >= 6;
+            if (canAutoApplyThisRun && cooledDownForAutoApply)
             {
                 user.AutoPrices.SetOverride(rule.Key, proposed, rule.MaxPrice, median, count);
                 autoAppliedNotes.Add($"{rule.Query}: €{currentMax} → €{proposed} (median {Listing.FormatEuro(median)} · {ratioPct}%, {count} ads)");
@@ -457,6 +488,7 @@ public class WeeklyTuneUp
             titles.Add(title);
         }
 
+        HashSet<string> suggestedRemoveSkipWords = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var searchEntry in skipWordHits.OrderByDescending(kv => kv.Value.Values.Max(l => l.Count)).Take(3))
         {
             var worst = searchEntry.Value.OrderByDescending(kv => kv.Value.Count).First();
@@ -477,11 +509,18 @@ public class WeeklyTuneUp
                 continue;
             }
 
+            string rmRuleKey = isRuleSkip ? matchedRule.Key : "GLOBAL";
+            if (newSuggestions.Any(s => s.Kind == "rmskip" && s.RuleKey.Equals(rmRuleKey, StringComparison.OrdinalIgnoreCase) && s.TargetWord.Equals(worst.Key, StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+
+            suggestedRemoveSkipWords.Add(worst.Key);
             string examples = string.Join(" / ", worst.Value.Distinct().Take(2).Select(t => Telegram.SafeTruncate(t, 28)));
             newSuggestions.Add(new TuneUpSuggestion
             {
                 Kind = "rmskip",
-                RuleKey = isRuleSkip ? matchedRule.Key : "GLOBAL",
+                RuleKey = rmRuleKey,
                 Query = isRuleSkip ? matchedRule.Query : "Global blocklist",
                 TargetWord = worst.Key,
                 SampleCount = worst.Value.Count,
@@ -492,6 +531,16 @@ public class WeeklyTuneUp
         // 5. Skip words from 👎 junk votes
         Dictionary<string, int> junkWordCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         HashSet<string> existingGlobal = user.Blocklist.GlobalSkipWords.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> builtInAccessory = Filters.DefaultAccessorySkipWords.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> allActiveQueryTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (SearchRule activeRule in rules)
+        {
+            foreach (string qTok in activeRule.Query.ToLowerInvariant().Split(TokenSeparators, StringSplitOptions.RemoveEmptyEntries))
+            {
+                allActiveQueryTokens.Add(qTok);
+            }
+        }
+
         foreach (EventLog.EventRecord ev in monthEvents)
         {
             if (ev.Type != "feedback" || !EventLog.ReadStr(ev.Data, "vote").Equals("bad", StringComparison.OrdinalIgnoreCase))
@@ -500,15 +549,19 @@ public class WeeklyTuneUp
             }
 
             string title = EventLog.ReadStr(ev.Data, "title").ToLowerInvariant();
-            string search = EventLog.ReadStr(ev.Data, "search").ToLowerInvariant();
-            HashSet<string> searchTokens = search.Split(TokenSeparators, StringSplitOptions.RemoveEmptyEntries)
+            string rawSearch = EventLog.ReadStr(ev.Data, "search").ToLowerInvariant();
+            int pipeIdx = rawSearch.IndexOf('|');
+            string baseSearch = pipeIdx >= 0 ? rawSearch.Substring(0, pipeIdx) : rawSearch;
+            HashSet<string> searchTokens = baseSearch.Split(TokenSeparators, StringSplitOptions.RemoveEmptyEntries)
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
             HashSet<string> seenInJunk = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (string tok in title.Split(TokenSeparators, StringSplitOptions.RemoveEmptyEntries))
             {
                 if (tok.Length < 4 || tok.Length > 20 || StopWords.Contains(tok) || searchTokens.Contains(tok) ||
-                    existingGlobal.Contains(tok) || tok.All(char.IsDigit))
+                    allActiveQueryTokens.Contains(tok) || existingGlobal.Contains(tok) ||
+                    builtInAccessory.Contains(tok) || suggestedRemoveSkipWords.Contains(tok) ||
+                    tok.All(char.IsDigit))
                 {
                     continue;
                 }
@@ -533,8 +586,8 @@ public class WeeklyTuneUp
             });
         }
 
-        // Persist suggestions & week marker
-        List<TuneUpSuggestion> capped = newSuggestions.Take(10).ToList();
+        // Persist suggestions (deduplicating against already-pending suggestions) & week marker
+        List<TuneUpSuggestion> capped = new List<TuneUpSuggestion>();
         lock (syncLock)
         {
             if (markWeekSent)
@@ -542,10 +595,33 @@ public class WeeklyTuneUp
                 state.LastSentWeek = CurrentIsoWeekKey(DateTime.Now);
             }
 
-            foreach (TuneUpSuggestion s in capped)
+            foreach (TuneUpSuggestion s in newSuggestions)
             {
+                if (capped.Count >= 10)
+                {
+                    break;
+                }
+
+                TuneUpSuggestion? existingPending = state.Suggestions.FirstOrDefault(p =>
+                    p.Status == "pending" &&
+                    p.Kind.Equals(s.Kind, StringComparison.OrdinalIgnoreCase) &&
+                    p.RuleKey.Equals(s.RuleKey, StringComparison.OrdinalIgnoreCase) &&
+                    p.TargetWord.Equals(s.TargetWord, StringComparison.OrdinalIgnoreCase) &&
+                    p.AliasValue.Equals(s.AliasValue, StringComparison.OrdinalIgnoreCase) &&
+                    p.NewPrice == s.NewPrice);
+
+                if (existingPending != null)
+                {
+                    existingPending.Summary = s.Summary;
+                    existingPending.SampleCount = s.SampleCount;
+                    existingPending.MedianPrice = s.MedianPrice;
+                    capped.Add(existingPending);
+                    continue;
+                }
+
                 s.Id = state.NextSuggestionId++;
                 state.Suggestions.Add(s);
+                capped.Add(s);
             }
 
             if (state.Suggestions.Count > 50)
@@ -560,6 +636,15 @@ public class WeeklyTuneUp
         {
             sb.AppendLine("\n⚡ <b>Auto-applied prices (auto_prices.json):</b>");
             foreach (string note in autoAppliedNotes.Take(6))
+            {
+                sb.AppendLine($"• {Encode(note)}");
+            }
+        }
+
+        if (mixedVariantNotes.Count > 0)
+        {
+            sb.AppendLine("\n🔀 <b>Mixed model/chip pools skipped from auto-pricing:</b>");
+            foreach (string note in mixedVariantNotes.Take(4))
             {
                 sb.AppendLine($"• {Encode(note)}");
             }
@@ -597,6 +682,17 @@ public class WeeklyTuneUp
         return (sb.ToString().TrimEnd(), Telegram.InlineKeyboard(rows));
     }
 
+    private static bool EventMatchesUser(EventLog.EventRecord ev, string userHash)
+    {
+        if (string.IsNullOrEmpty(userHash))
+        {
+            return true;
+        }
+
+        string evUser = EventLog.ReadStr(ev.Data, "user");
+        return string.IsNullOrEmpty(evUser) || evUser.Equals(userHash, StringComparison.OrdinalIgnoreCase);
+    }
+
     public string ApplySuggestion(UserSession user, int suggestionId, out bool ok)
     {
         TuneUpSuggestion? suggestion;
@@ -613,63 +709,96 @@ public class WeeklyTuneUp
                 ok = false;
                 return $"Already {suggestion.Status}.";
             }
+            suggestion.Status = "applying";
         }
 
         string msg;
-        if (suggestion.Kind == "price")
+        ok = false;
+        try
         {
-            int baseMax = user.SearchList.TryGetRule(suggestion.RuleKey, out SearchRule? r) && r != null
-                ? r.MaxPrice
-                : suggestion.OldPrice;
-            user.AutoPrices.SetOverride(suggestion.RuleKey, suggestion.NewPrice, baseMax, suggestion.MedianPrice, suggestion.SampleCount);
-            msg = $"✅ Auto-price for {suggestion.Query} set to €{suggestion.NewPrice} (saved in auto_prices.json).";
-            ok = true;
-        }
-        else if (suggestion.Kind == "alias")
-        {
-            Filters.AddCustomAlias(suggestion.TargetWord, suggestion.AliasValue);
-            msg = $"✅ Added title alias: {suggestion.TargetWord} → {suggestion.AliasValue}";
-            ok = true;
-        }
-        else if (suggestion.Kind == "rmskip")
-        {
-            if (suggestion.RuleKey == "GLOBAL")
+            if (suggestion.Kind == "price")
             {
-                user.Blocklist.RemoveGlobalSkipWord(suggestion.TargetWord);
-                msg = $"✅ Removed '{suggestion.TargetWord}' from global skip words.";
-                ok = true;
+                if (!user.SearchList.TryGetRule(suggestion.RuleKey, out SearchRule? r) || r == null)
+                {
+                    msg = "Search no longer exists.";
+                }
+                else if (r.Locked)
+                {
+                    msg = "Search is locked (unlock it first).";
+                }
+                else
+                {
+                    int clampedNew = r.MinPrice > 0 ? Math.Max(r.MinPrice, suggestion.NewPrice) : suggestion.NewPrice;
+                    user.AutoPrices.SetOverride(r.Key, clampedNew, r.MaxPrice, suggestion.MedianPrice, suggestion.SampleCount);
+                    msg = $"✅ Auto-price for {r.Query} set to €{clampedNew} (saved in auto_prices.json).";
+                    ok = true;
+                }
             }
-            else if (user.SearchList.TryGetRule(suggestion.RuleKey, out SearchRule? rule) && rule != null)
+            else if (suggestion.Kind == "alias")
             {
-                rule.SkipWords = rule.SkipWords
-                    .Where(w => !w.Equals(suggestion.TargetWord, StringComparison.OrdinalIgnoreCase))
-                    .ToArray();
-                user.SearchList.UpdateRule(rule);
-                msg = $"✅ Removed '{suggestion.TargetWord}' from '{rule.Query}'.";
+                if (!user.IsOwner)
+                {
+                    msg = "Only the bot owner can add global title aliases.";
+                }
+                else if (Filters.AddCustomAlias(suggestion.TargetWord, suggestion.AliasValue))
+                {
+                    msg = $"✅ Added title alias: {suggestion.TargetWord} → {suggestion.AliasValue}";
+                    ok = true;
+                }
+                else
+                {
+                    msg = "Alias already exists or is invalid.";
+                }
+            }
+            else if (suggestion.Kind == "rmskip")
+            {
+                if (suggestion.RuleKey == "GLOBAL")
+                {
+                    user.Blocklist.RemoveGlobalSkipWord(suggestion.TargetWord);
+                    msg = $"✅ Removed '{suggestion.TargetWord}' from global skip words.";
+                    ok = true;
+                }
+                else if (user.SearchList.TryGetRule(suggestion.RuleKey, out SearchRule? rule) && rule != null)
+                {
+                    rule.SkipWords = rule.SkipWords
+                        .Where(w => !w.Equals(suggestion.TargetWord, StringComparison.OrdinalIgnoreCase))
+                        .ToArray();
+                    if (user.SearchList.UpdateRule(rule))
+                    {
+                        msg = $"✅ Removed '{suggestion.TargetWord}' from '{rule.Query}'.";
+                        ok = true;
+                    }
+                    else
+                    {
+                        msg = "Couldn't update search.";
+                    }
+                }
+                else
+                {
+                    msg = "Search no longer exists.";
+                }
+            }
+            else if (suggestion.Kind == "addskip")
+            {
+                user.Blocklist.AddGlobalSkipWords(new[] { suggestion.TargetWord });
+                msg = $"✅ Added '{suggestion.TargetWord}' to global skip words.";
                 ok = true;
             }
             else
             {
-                ok = false;
-                return "Search no longer exists.";
+                msg = "Unknown suggestion.";
             }
         }
-        else if (suggestion.Kind == "addskip")
+        finally
         {
-            user.Blocklist.AddGlobalSkipWords(new[] { suggestion.TargetWord });
-            msg = $"✅ Added '{suggestion.TargetWord}' to global skip words.";
-            ok = true;
-        }
-        else
-        {
-            ok = false;
-            return "Unknown suggestion.";
-        }
-
-        lock (syncLock)
-        {
-            suggestion.Status = "applied";
-            SaveUnlocked();
+            lock (syncLock)
+            {
+                suggestion.Status = ok ? "applied" : "pending";
+                if (ok)
+                {
+                    SaveUnlocked();
+                }
+            }
         }
 
         return msg;
@@ -685,21 +814,30 @@ public class WeeklyTuneUp
                 return "Suggestion expired.";
             }
 
+            if (suggestion.Status != "pending")
+            {
+                return $"Already {suggestion.Status}.";
+            }
+
             suggestion.Status = "dismissed";
             SaveUnlocked();
             return "❌ Dismissed";
         }
     }
 
-    // Tiered auto-pricing ratio: tighter on cheap items (shipping eats margin), gentler on high-ticket items & cars
+    // Tiered auto-pricing ratio: tighter on cheap items (shipping eats margin), gentler on high-ticket items & cars.
+    // If a defect rule's query ALREADY contains fault words (e.g. "defect monitor"), the uncapped median is already
+    // measuring defective listings — do not apply a second defect discount on top of it.
     public static double GetAutoPriceRatio(SearchRule rule, double median)
     {
+        bool applyDefectDiscount = rule.Defect && !Filters.QueryHasFaultWords(rule.Query);
+
         if (rule.Category == "91" || rule.IsCarRule)
         {
-            return rule.Defect ? 0.50 : 0.80;
+            return applyDefectDiscount ? 0.50 : 0.80;
         }
 
-        if (rule.Defect)
+        if (applyDefectDiscount)
         {
             if (median < 150) return 0.35;
             if (median <= 500) return 0.40;

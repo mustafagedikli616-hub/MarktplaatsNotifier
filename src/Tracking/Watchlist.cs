@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace MarktplaatsNotifier;
 
@@ -14,6 +15,8 @@ public class WatchItem
     public string Status { get; set; } = "ACTIVE";
     public DateTime AddedAt { get; set; } = DateTime.Now;
     public DateTime LastCheckedAt { get; set; } = DateTime.MinValue;
+    [JsonIgnore]
+    public DateTime LastCheckedAtUtc { get; set; } = DateTime.MinValue;
 }
 
 public class Watchlist
@@ -60,6 +63,9 @@ public class Watchlist
                     {
                         if (!string.IsNullOrWhiteSpace(item.Id))
                         {
+                            item.LastCheckedAtUtc = item.LastCheckedAt != DateTime.MinValue
+                                ? item.LastCheckedAt.ToUniversalTime()
+                                : DateTime.MinValue;
                             items[item.Id] = item;
                         }
                     }
@@ -82,6 +88,11 @@ public class Watchlist
 
     private void SaveUnlocked()
     {
+        string? dir = Path.GetDirectoryName(filePath);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
         string tempPath = filePath + ".tmp";
         File.WriteAllText(tempPath, JsonSerializer.Serialize(items.Values.ToList(), JsonOptions));
         File.Move(tempPath, filePath, overwrite: true);
@@ -99,11 +110,73 @@ public class Watchlist
 
     public WatchItem AddOrUpdate(WatchItem item)
     {
+        if (string.IsNullOrWhiteSpace(item.Id))
+        {
+            throw new ArgumentException("WatchItem.Id cannot be empty.", nameof(item));
+        }
+
         lock (syncLock)
         {
+            if (items.TryGetValue(item.Id, out WatchItem? existing))
+            {
+                if (item.TargetPrice <= 0 && existing.TargetPrice > 0)
+                {
+                    item.TargetPrice = existing.TargetPrice;
+                }
+                if (existing.AddedAt != DateTime.MinValue)
+                {
+                    item.AddedAt = existing.AddedAt;
+                }
+                if (item.LastCheckedAtUtc == DateTime.MinValue && item.LastCheckedAt != DateTime.MinValue)
+                {
+                    item.LastCheckedAtUtc = item.LastCheckedAt.ToUniversalTime();
+                }
+            }
+            else if (item.LastCheckedAtUtc == DateTime.MinValue && item.LastCheckedAt != DateTime.MinValue)
+            {
+                item.LastCheckedAtUtc = item.LastCheckedAt.ToUniversalTime();
+            }
+
             items[item.Id] = item;
             SaveUnlocked();
             return item;
+        }
+    }
+
+    public bool TryUpdateTargetPrice(string itemId, double targetPrice)
+    {
+        if (!double.IsFinite(targetPrice) || targetPrice < 0)
+        {
+            return false;
+        }
+
+        lock (syncLock)
+        {
+            if (!items.TryGetValue(itemId, out WatchItem? existing))
+            {
+                return false;
+            }
+
+            existing.TargetPrice = Math.Round(targetPrice, 2);
+            SaveUnlocked();
+            return true;
+        }
+    }
+
+    public bool TryApplyPollUpdate(string itemId, Action<WatchItem> mutator)
+    {
+        lock (syncLock)
+        {
+            if (!items.TryGetValue(itemId, out WatchItem? existing))
+            {
+                return false;
+            }
+
+            mutator(existing);
+            existing.LastCheckedAt = DateTime.Now;
+            existing.LastCheckedAtUtc = DateTime.UtcNow;
+            SaveUnlocked();
+            return true;
         }
     }
 
@@ -126,17 +199,22 @@ public class Watchlist
         lock (syncLock)
         {
             WatchItem? oldest = null;
-            DateTime cutoff = DateTime.Now - interval;
+            DateTime oldestUtc = DateTime.MaxValue;
+            DateTime cutoffUtc = DateTime.UtcNow - interval;
             foreach (WatchItem item in items.Values)
             {
-                if (item.LastCheckedAt > cutoff)
+                DateTime checkedUtc = item.LastCheckedAtUtc != DateTime.MinValue
+                    ? item.LastCheckedAtUtc
+                    : (item.LastCheckedAt != DateTime.MinValue ? item.LastCheckedAt.ToUniversalTime() : DateTime.MinValue);
+                if (checkedUtc > cutoffUtc)
                 {
                     continue;
                 }
 
-                if (oldest == null || item.LastCheckedAt < oldest.LastCheckedAt)
+                if (oldest == null || checkedUtc < oldestUtc)
                 {
                     oldest = item;
+                    oldestUtc = checkedUtc;
                 }
             }
 

@@ -40,8 +40,8 @@ public partial class CommandHandler
         string unit = m.Groups[2].Value.ToLowerInvariant();
         TimeSpan duration = unit switch
         {
-            "m" or "min" or "mins" => TimeSpan.FromMinutes(Math.Min(amount, 1440)),
-            "d" or "day" or "days" => TimeSpan.FromDays(Math.Min(amount, 7)),
+            "m" or "min" or "mins" or "minute" or "minutes" or "minuut" or "minuten" => TimeSpan.FromMinutes(Math.Min(amount, 1440)),
+            "d" or "day" or "days" or "dag" or "dagen" => TimeSpan.FromDays(Math.Min(amount, 7)),
             _ => TimeSpan.FromHours(Math.Min(amount, 72))
         };
 
@@ -54,8 +54,7 @@ public partial class CommandHandler
     }
     private void ApplySnoozeUntil(DateTime until)
     {
-        session.Paused = true;
-        session.PausedUntil = until;
+        session.SetPaused(true, until);
     }
     private async Task HandleSnoozeCallback(string callbackId, long messageId, string mode)
     {
@@ -76,14 +75,12 @@ public partial class CommandHandler
         }
         else if (mode == "forever")
         {
-            session.Paused = true;
-            session.PausedUntil = null;
+            session.SetPaused(true, null);
             await session.Telegram.AnswerCallbackQuery(callbackId, "Paused");
         }
         else if (mode == "resume")
         {
-            session.Paused = false;
-            session.PausedUntil = null;
+            session.SetPaused(false, null);
             await session.Telegram.AnswerCallbackQuery(callbackId, "Resumed ▶️");
         }
 
@@ -91,14 +88,15 @@ public partial class CommandHandler
     }
     private async Task SendPauseMenu(long? editMessageId = null)
     {
-        string state = session.Paused
-            ? (session.PausedUntil.HasValue
-                ? L($"⏰ Snoozed until <b>{session.PausedUntil.Value:HH:mm}</b> ({session.PausedUntil.Value:d MMM})",
-                    $"⏰ Gesnoozed tot <b>{session.PausedUntil.Value:HH:mm}</b> ({session.PausedUntil.Value:d MMM})")
+        var (isPaused, pausedUntil) = session.GetPauseState();
+        string state = isPaused
+            ? (pausedUntil.HasValue
+                ? L($"⏰ Snoozed until <b>{pausedUntil.Value:HH:mm}</b> ({pausedUntil.Value:d MMM})",
+                    $"⏰ Gesnoozed tot <b>{pausedUntil.Value:HH:mm}</b> ({pausedUntil.Value:d MMM})")
                 : L("⏸️ Paused indefinitely", "⏸️ Gepauzeerd tot /resume"))
             : L("▶️ Currently running", "▶️ Momenteel actief");
 
-        string text = $"⏸️ <b>{L("Pause & Snooze", "Pauze & Snooze")}</b>\n{state}";
+        string text = $"⏸️ <b>{L("Pause &amp; Snooze", "Pauze &amp; Snooze")}</b>\n{state}";
         string markup = Telegram.InlineKeyboard(new[]
         {
             new[]

@@ -65,9 +65,10 @@ public class RequestLimiter
     {
         lock (statsLock)
         {
+            int prevMinDelayMs = minDelayMs;
             maxRequestsPerHour = Math.Clamp(maxPerHour, 60, 1200);
             minDelayMs = (int)Math.Ceiling(3_600_000.0 / maxRequestsPerHour);
-            if (delayMs < minDelayMs)
+            if (delayMs < minDelayMs || delayMs <= prevMinDelayMs || lastBlockUtc == DateTime.MinValue)
             {
                 delayMs = minDelayMs;
             }

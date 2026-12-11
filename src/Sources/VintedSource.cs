@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace MarktplaatsNotifier;
@@ -10,9 +11,22 @@ public class VintedSource : IListingSource
 {
     public string Name => "Vinted";
     public bool IsEnabledFor(BotSettings settings) => settings.EnableVinted;
-    public string HealthSummary => DateTime.Now < blockedUntil
-        ? $"paused until {blockedUntil:HH:mm}"
-        : (Throttler?.IsCoolingDown(Name) == true ? "throttled" : "OK");
+    public string HealthSummary
+    {
+        get
+        {
+            DateTime blockedUtc;
+            lock (stateLock)
+            {
+                blockedUtc = blockedUntilUtc;
+            }
+            if (DateTime.UtcNow < blockedUtc)
+            {
+                return $"paused until {blockedUtc.ToLocalTime():HH:mm}";
+            }
+            return Throttler?.IsCoolingDown(Name) == true ? "throttled" : "OK";
+        }
+    }
 
     public ParserHealthMonitor? Health { get; set; }
     public DomainThrottler? Throttler { get; set; }
@@ -57,21 +71,38 @@ public class VintedSource : IListingSource
         ("PL", new Regex(@"\b(?:stan bardzo dobry|stan idealny|w pe[lł]ni sprawny|uszkodzony)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase))
     };
 
-    private DateTime lastFetch = DateTime.MinValue;
-    private DateTime blockedUntil = DateTime.MinValue;
-    private readonly Dictionary<string, DateTime> lastCheckPerQuery = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+    private readonly object stateLock = new object();
+    private DateTime lastFetchUtc = DateTime.MinValue;
+    private DateTime blockedUntilUtc = DateTime.MinValue;
+    private readonly Dictionary<string, DateTime> lastCheckPerQueryUtc = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
     // Per-search memory of returned IDs; persisted by Program so restarts don't go quiet.
     public QuerySeenCache Seen { get; } = new QuerySeenCache();
     private readonly object countryCacheLock = new object();
     private readonly Dictionary<string, string> itemCountryCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim itemFetchGate = new SemaphoreSlim(1, 1);
-    private DateTime lastItemFetch = DateTime.MinValue;
+    private DateTime lastItemFetchUtc = DateTime.MinValue;
 
     // French ("FR") can belong to Belgian (Walloon, BE) sellers, so only definitely non-NL/BE languages
     // (ES, IT, PT, PL) should be pre-skipped before checking the item page country.
     public static bool IsDefinitelyNonNlBeLanguage(string langCode) =>
         !string.IsNullOrWhiteSpace(langCode) &&
         !langCode.Equals("FR", StringComparison.OrdinalIgnoreCase);
+
+    private bool IsBlockedNow()
+    {
+        lock (stateLock)
+        {
+            return DateTime.UtcNow < blockedUntilUtc;
+        }
+    }
+
+    private void SetBlockedMinutes(int minutes)
+    {
+        lock (stateLock)
+        {
+            blockedUntilUtc = DateTime.UtcNow.AddMinutes(minutes);
+        }
+    }
 
     public async Task<(string Query, List<Listing> NewAds)> FetchNextDueAsync(
         HttpClient client,
@@ -83,7 +114,17 @@ public class VintedSource : IListingSource
         TimeSpan effectiveGap = Throttler != null
             ? TimeSpan.FromMilliseconds(Math.Max(minGlobalGap.TotalMilliseconds, Throttler.GetDelayMs(Name)))
             : minGlobalGap;
-        if (rules.Count == 0 || DateTime.Now < blockedUntil || Throttler?.IsCoolingDown(Name) == true || DateTime.Now - lastFetch < effectiveGap)
+        DateTime nowUtc = DateTime.UtcNow;
+        DateTime lastSnapUtc;
+        lock (stateLock)
+        {
+            if (nowUtc < blockedUntilUtc)
+            {
+                return ("", empty);
+            }
+            lastSnapUtc = lastFetchUtc;
+        }
+        if (rules.Count == 0 || Throttler?.IsCoolingDown(Name) == true || nowUtc - lastSnapUtc < effectiveGap)
         {
             return ("", empty);
         }
@@ -94,8 +135,12 @@ public class VintedSource : IListingSource
             return ("", empty);
         }
 
-        lastFetch = DateTime.Now;
-        lastCheckPerQuery[picked.Query] = DateTime.Now;
+        lock (stateLock)
+        {
+            DateTime stampUtc = DateTime.UtcNow;
+            lastFetchUtc = stampUtc;
+            lastCheckPerQueryUtc[picked.Query] = stampUtc;
+        }
 
         string url =
             $"https://www.vinted.nl/catalog?search_text={Uri.EscapeDataString(picked.Query)}&order=newest_first";
@@ -117,7 +162,7 @@ public class VintedSource : IListingSource
             if (resp.StatusCode == HttpStatusCode.Forbidden || resp.StatusCode == HttpStatusCode.TooManyRequests)
             {
                 Throttler?.RecordFailure(Name, (int)resp.StatusCode);
-                blockedUntil = DateTime.Now.AddMinutes(30);
+                SetBlockedMinutes(30);
                 BotLog.Write($"Vinted.nl returned {(int)resp.StatusCode}: pausing Vinted checks for 30 min.");
                 return (picked.Query, empty);
             }
@@ -146,8 +191,10 @@ public class VintedSource : IListingSource
         List<Listing> ads = new List<Listing>();
         HashSet<string> batchIds = new HashSet<string>();
 
-        foreach (Match idMatch in CardIdRegex.Matches(html))
+        MatchCollection cardMatches = CardIdRegex.Matches(html);
+        for (int ci = 0; ci < cardMatches.Count; ci++)
         {
+            Match idMatch = cardMatches[ci];
             string itemId = idMatch.Groups[1].Value;
             if (!batchIds.Add(itemId))
             {
@@ -155,25 +202,28 @@ public class VintedSource : IListingSource
             }
 
             int start = idMatch.Index;
-            int len = Math.Min(3500, html.Length - start);
+            int nextCardIdx = ci + 1 < cardMatches.Count ? cardMatches[ci + 1].Index : html.Length;
+            int len = Math.Min(3500, Math.Max(0, nextCardIdx - start));
             string chunk = html.Substring(start, len);
 
+            bool srcFirst = true;
             Match imgMatch = Regex.Match(
                 chunk,
-                $@"<img\s+[^>]*src=""([^""]+)""[^>]*alt=""([^""]+)""[^>]*data-testid=""product-item-id-{itemId}--image--img""",
+                $@"<img(?:\s+[^>]*?)?\s+src=""([^""]+)""[^>]*?\s+alt=""([^""]+)""[^>]*?data-testid=""product-item-id-{itemId}--image--img""",
                 RegexOptions.IgnoreCase);
 
             if (!imgMatch.Success)
             {
+                srcFirst = false;
                 imgMatch = Regex.Match(
                     chunk,
-                    $@"<img\s+[^>]*alt=""([^""]+)""[^>]*src=""([^""]+)""[^>]*data-testid=""product-item-id-{itemId}--image--img""",
+                    $@"<img(?:\s+[^>]*?)?\s+alt=""([^""]+)""[^>]*?\s+src=""([^""]+)""[^>]*?data-testid=""product-item-id-{itemId}--image--img""",
                     RegexOptions.IgnoreCase);
             }
 
             Match hrefMatch = Regex.Match(
                 chunk,
-                $@"<a\s+[^>]*href=""(/items/{itemId}[^""?]*)[^""]*""[^>]*data-testid=""product-item-id-{itemId}--overlay-link""",
+                $@"<a(?:\s+[^>]*?)?\s+href=""(/items/{itemId}[^""?]*)[^""]*""[^>]*?data-testid=""product-item-id-{itemId}--overlay-link""",
                 RegexOptions.IgnoreCase);
 
             if (!imgMatch.Success || !hrefMatch.Success)
@@ -181,8 +231,6 @@ public class VintedSource : IListingSource
                 continue;
             }
 
-            bool srcFirst = imgMatch.Value.IndexOf("src=", StringComparison.OrdinalIgnoreCase) <
-                            imgMatch.Value.IndexOf("alt=", StringComparison.OrdinalIgnoreCase);
             string photo = WebUtility.HtmlDecode(srcFirst ? imgMatch.Groups[1].Value : imgMatch.Groups[2].Value).Trim();
             string alt = WebUtility.HtmlDecode(srcFirst ? imgMatch.Groups[2].Value : imgMatch.Groups[1].Value).Trim();
             string href = WebUtility.HtmlDecode(hrefMatch.Groups[1].Value).Trim();
@@ -280,15 +328,27 @@ public class VintedSource : IListingSource
         if (ads.Count == 0 && !string.IsNullOrEmpty(html))
         {
             string normalized = html.Replace("\\\"", "\"");
-            foreach (Match m in EmbeddedJsonItemRegex.Matches(normalized))
+            MatchCollection jsonMatches = EmbeddedJsonItemRegex.Matches(normalized);
+            for (int ji = 0; ji < jsonMatches.Count; ji++)
             {
+                Match m = jsonMatches[ji];
                 string itemId = m.Groups[1].Value;
                 if (!batchIds.Add(itemId))
                 {
                     continue;
                 }
 
-                string title = WebUtility.HtmlDecode(Regex.Unescape(m.Groups[2].Value)).Trim();
+                string rawTitle = m.Groups[2].Value;
+                string unescapedTitle;
+                try
+                {
+                    unescapedTitle = JsonSerializer.Deserialize<string>("\"" + rawTitle + "\"") ?? rawTitle;
+                }
+                catch
+                {
+                    unescapedTitle = rawTitle;
+                }
+                string title = WebUtility.HtmlDecode(unescapedTitle).Trim();
                 if (title.Length < 2)
                 {
                     continue;
@@ -297,14 +357,14 @@ public class VintedSource : IListingSource
                 string priceStr = m.Groups[3].Success ? m.Groups[3].Value
                     : m.Groups[4].Success ? m.Groups[4].Value
                     : m.Groups[5].Value;
-                double.TryParse(priceStr.Replace(",", "."), NumberStyles.Float, CultureInfo.InvariantCulture, out double price);
-                if (price <= 0)
+                if (!AdaptiveHtmlExtractor.TryParseFlexiblePrice(priceStr, out double price) || price <= 0)
                 {
                     continue;
                 }
 
                 int ctxStart = m.Index;
-                string ctx = normalized.Substring(ctxStart, Math.Min(1200, normalized.Length - ctxStart));
+                int nextMatchIdx = ji + 1 < jsonMatches.Count ? jsonMatches[ji + 1].Index : normalized.Length;
+                string ctx = normalized.Substring(ctxStart, Math.Min(1200, Math.Max(0, nextMatchIdx - ctxStart)));
                 string country = ParseItemCountryFromHtml(ctx);
 
                 ads.Add(new Listing
@@ -363,11 +423,47 @@ public class VintedSource : IListingSource
         return "";
     }
 
+    private static readonly Regex SellerBlockCountryCodeRegex = new Regex(
+        @"\\?""(?:user|seller)\\?""\s*:\s*\{[^{}]{0,1200}?\\?""(?:country_iso_code|country_code)\\?""\s*:\s*\\?""([A-Z]{2})\\?""",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.Singleline);
+
+    private static readonly Regex SellerBlockCountryTitleRegex = new Regex(
+        @"\\?""(?:user|seller)\\?""\s*:\s*\{[^{}]{0,1200}?\\?""(?:country_title_local|country_title)\\?""\s*:\s*\\?""([^""\\]+)\\?""",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.Singleline);
+
+    private static string MapCountryTitle(string rawTitle)
+    {
+        string title = rawTitle.Trim().ToLowerInvariant();
+        if (title.Contains("nederland") || title.Contains("netherlands")) return "NL";
+        if (title.Contains("belgi")) return "BE";
+        if (title.Contains("france") || title.Contains("frankrijk")) return "FR";
+        if (title.Contains("ital")) return "IT";
+        if (title.Contains("esp") || title.Contains("spanje") || title.Contains("spain")) return "ES";
+        if (title.Contains("portug")) return "PT";
+        if (title.Contains("deutsch") || title.Contains("duits") || title.Contains("germany")) return "DE";
+        if (title.Contains("pol")) return "PL";
+        return "";
+    }
+
     public static string ParseItemCountryFromHtml(string html)
     {
         if (string.IsNullOrEmpty(html))
         {
             return "";
+        }
+
+        // First prefer seller/user-scoped country fields so vinted.nl site-config "country_code":"NL" doesn't mask foreign sellers
+        Match sellerCode = SellerBlockCountryCodeRegex.Match(html);
+        if (sellerCode.Success)
+        {
+            return sellerCode.Groups[1].Value.ToUpperInvariant();
+        }
+
+        Match sellerTitle = SellerBlockCountryTitleRegex.Match(html);
+        if (sellerTitle.Success)
+        {
+            string mapped = MapCountryTitle(sellerTitle.Groups[1].Value);
+            if (mapped != "") return mapped;
         }
 
         Match codeMatch = CountryCodeRegex.Match(html);
@@ -379,15 +475,8 @@ public class VintedSource : IListingSource
         Match titleMatch = CountryTitleRegex.Match(html);
         if (titleMatch.Success)
         {
-            string title = titleMatch.Groups[1].Value.Trim().ToLowerInvariant();
-            if (title.Contains("nederland") || title.Contains("netherlands")) return "NL";
-            if (title.Contains("belgi")) return "BE";
-            if (title.Contains("france") || title.Contains("frankrijk")) return "FR";
-            if (title.Contains("ital")) return "IT";
-            if (title.Contains("esp") || title.Contains("spanje") || title.Contains("spain")) return "ES";
-            if (title.Contains("portug")) return "PT";
-            if (title.Contains("deutsch") || title.Contains("duits") || title.Contains("germany")) return "DE";
-            if (title.Contains("pol")) return "PL";
+            string mapped = MapCountryTitle(titleMatch.Groups[1].Value);
+            if (mapped != "") return mapped;
         }
 
         return "";
@@ -403,7 +492,7 @@ public class VintedSource : IListingSource
             }
         }
 
-        if (DateTime.Now < blockedUntil || Throttler?.IsCoolingDown(Name) == true || string.IsNullOrWhiteSpace(itemUrl))
+        if (IsBlockedNow() || Throttler?.IsCoolingDown(Name) == true || string.IsNullOrWhiteSpace(itemUrl))
         {
             return "";
         }
@@ -419,18 +508,22 @@ public class VintedSource : IListingSource
                 }
             }
 
-            if (DateTime.Now < blockedUntil || Throttler?.IsCoolingDown(Name) == true)
+            if (IsBlockedNow() || Throttler?.IsCoolingDown(Name) == true)
             {
                 return "";
             }
 
             int minGapMs = Math.Max(1500, Math.Min(8000, (Throttler?.GetDelayMs(Name) ?? 1500) / 4));
-            double elapsedSinceLast = (DateTime.Now - lastItemFetch).TotalMilliseconds;
-            if (elapsedSinceLast < minGapMs)
+            double elapsedSinceLast = (DateTime.UtcNow - lastItemFetchUtc).TotalMilliseconds;
+            if (elapsedSinceLast >= 0 && elapsedSinceLast < minGapMs)
             {
-                await Task.Delay((int)(minGapMs - elapsedSinceLast));
+                int waitMs = Math.Clamp((int)(minGapMs - elapsedSinceLast), 0, minGapMs);
+                if (waitMs > 0)
+                {
+                    await Task.Delay(waitMs);
+                }
             }
-            lastItemFetch = DateTime.Now;
+            lastItemFetchUtc = DateTime.UtcNow;
 
             Stopwatch sw = Stopwatch.StartNew();
             using HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Get, itemUrl);
@@ -451,7 +544,7 @@ public class VintedSource : IListingSource
             if (resp.StatusCode == HttpStatusCode.Forbidden || resp.StatusCode == HttpStatusCode.TooManyRequests)
             {
                 Throttler?.RecordFailure(Name, (int)resp.StatusCode);
-                blockedUntil = DateTime.Now.AddMinutes(30);
+                SetBlockedMinutes(30);
                 return "";
             }
 
@@ -489,18 +582,21 @@ public class VintedSource : IListingSource
 
     private SearchRule? PickDueRule(IReadOnlyList<SearchRule> rules, TimeSpan perQueryInterval)
     {
-        DateTime now = DateTime.Now;
+        DateTime nowUtc = DateTime.UtcNow;
         SearchRule? best = null;
         DateTime oldest = DateTime.MaxValue;
 
-        foreach (SearchRule rule in rules)
+        lock (stateLock)
         {
-            DateTime last = lastCheckPerQuery.GetValueOrDefault(rule.Query, DateTime.MinValue);
-            TimeSpan wait = rule.Urgent ? TimeSpan.FromSeconds(Math.Max(120, perQueryInterval.TotalSeconds / 2)) : perQueryInterval;
-            if (now - last >= wait && last < oldest)
+            foreach (SearchRule rule in rules)
             {
-                oldest = last;
-                best = rule;
+                DateTime last = lastCheckPerQueryUtc.GetValueOrDefault(rule.Query, DateTime.MinValue);
+                TimeSpan wait = rule.Urgent ? TimeSpan.FromSeconds(Math.Max(120, perQueryInterval.TotalSeconds / 2)) : perQueryInterval;
+                if (nowUtc - last >= wait && last < oldest)
+                {
+                    oldest = last;
+                    best = rule;
+                }
             }
         }
 

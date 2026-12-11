@@ -92,6 +92,8 @@ public static class MarktplaatsUrlParser
         }
 
         return Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? uri) &&
+               (uri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
+                uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) &&
                (uri.Host.Equals("marktplaats.nl", StringComparison.OrdinalIgnoreCase) ||
                 uri.Host.EndsWith(".marktplaats.nl", StringComparison.OrdinalIgnoreCase));
     }
@@ -102,6 +104,8 @@ public static class MarktplaatsUrlParser
         error = "";
 
         if (!Uri.TryCreate(rawUrl.Trim(), UriKind.Absolute, out Uri? uri) ||
+            !(uri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
+              uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) ||
             !(uri.Host.Equals("marktplaats.nl", StringComparison.OrdinalIgnoreCase) ||
               uri.Host.EndsWith(".marktplaats.nl", StringComparison.OrdinalIgnoreCase)))
         {
@@ -118,6 +122,7 @@ public static class MarktplaatsUrlParser
             if (seg.Equals("q", StringComparison.OrdinalIgnoreCase) && i + 1 < segments.Length)
             {
                 result.Query = DecodeSearchText(segments[i + 1]);
+                i++;
             }
             else if (seg.Equals("l", StringComparison.OrdinalIgnoreCase) && i + 1 < segments.Length)
             {
@@ -126,11 +131,11 @@ public static class MarktplaatsUrlParser
                 {
                     result.Category = catId;
                 }
+                i++;
             }
         }
 
-        Dictionary<string, string> queryParams = ParseKeyValues(uri.Query.TrimStart('?'), '&', '=');
-        ApplyParameters(result, queryParams);
+        Dictionary<string, string> mergedParams = ParseKeyValues(uri.Query.TrimStart('?'), '&', '=');
 
         string fragment = uri.Fragment.TrimStart('#');
         if (fragment != "")
@@ -138,10 +143,15 @@ public static class MarktplaatsUrlParser
             Dictionary<string, string> hashParams = fragment.Contains('|') || fragment.Contains(':')
                 ? ParseKeyValues(fragment, '|', ':')
                 : ParseKeyValues(fragment, '&', '=');
-            ApplyParameters(result, hashParams);
+            foreach (var kv in hashParams)
+            {
+                mergedParams[kv.Key] = kv.Value;
+            }
         }
 
-        result.Query = result.Query.Replace(";", " ").Trim();
+        ApplyParameters(result, mergedParams);
+
+        result.Query = result.Query.Replace(";", " ").Replace("|", " ").Trim();
         if (result.Query == "")
         {
             error = "Couldn't find search words in that link. Search for something on Marktplaats first, then copy the URL.";
@@ -156,18 +166,26 @@ public static class MarktplaatsUrlParser
     {
         if (TryGetAny(values, out string q, "query", "q") && q != "")
         {
-            result.Query = DecodeSearchText(q);
+            result.Query = q;
         }
 
-        if (TryGetAny(values, out string l1, "l1CategoryId", "categoryId") && int.TryParse(l1, out _))
+        bool hasL2 = TryGetAny(values, out string l2, "l2CategoryIds", "l2CategoryId", "subCategoryId");
+
+        if (TryGetAny(values, out string l1, "l1CategoryId", "categoryId") &&
+            int.TryParse(l1, NumberStyles.None, CultureInfo.InvariantCulture, out int l1Num) && l1Num > 0)
         {
-            result.Category = l1;
+            string canonicalL1 = l1Num.ToString(CultureInfo.InvariantCulture);
+            if (!string.Equals(result.Category, canonicalL1, StringComparison.OrdinalIgnoreCase) && !hasL2)
+            {
+                result.SubCategory = 0;
+            }
+            result.Category = canonicalL1;
         }
 
-        if (TryGetAny(values, out string l2, "l2CategoryIds", "l2CategoryId", "subCategoryId"))
+        if (hasL2)
         {
             string firstL2 = l2.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
-            if (int.TryParse(firstL2, out int sub) && sub > 0 && result.Category != "")
+            if (int.TryParse(firstL2, NumberStyles.None, CultureInfo.InvariantCulture, out int sub) && sub > 0 && result.Category != "")
             {
                 result.SubCategory = sub;
             }
@@ -219,7 +237,7 @@ public static class MarktplaatsUrlParser
             }
 
             string key = SafeUnescape(pair.Substring(0, idx)).Trim();
-            string val = SafeUnescape(pair.Substring(idx + 1)).Trim();
+            string val = DecodeSearchText(pair.Substring(idx + 1));
             if (key != "")
             {
                 map[key] = val;

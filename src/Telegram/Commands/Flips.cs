@@ -13,15 +13,16 @@ public partial class CommandHandler
         if (arg == "")
         {
             double openInvested = session.FlipTracker.OpenItems.Sum(i => i.TotalCost);
-            string status = session.Settings.BudgetEuros > 0
+            string status = session.Settings.IsBudgetActive
                 ? $"👛 <b>Available flip budget:</b> <b>{Listing.FormatEuro(session.Settings.BudgetEuros)}</b>\n📦 Currently invested in open inventory: {Listing.FormatEuro(openInvested)}\n\nAlerts priced above your budget get a <code>💸 Over budget</code> tag.\nBudget auto-updates when you log /bought, /parts, and /sold.\n\nSet a new budget with <code>/budget 400</code> or turn off with <code>/budget off</code>."
                 : $"👛 <b>Budget awareness is OFF.</b>\n📦 Open inventory invested: {Listing.FormatEuro(openInvested)}\n\nEnable it with e.g. <code>/budget 500</code> — alerts above your remaining budget will show a <code>💸 Over budget</code> tag.";
             await session.Telegram.SendText(status, HomeButtonMarkup(), parseMode: "HTML");
             return;
         }
 
-        if (arg.Equals("off", StringComparison.OrdinalIgnoreCase) || arg == "0")
+        if (arg.Equals("off", StringComparison.OrdinalIgnoreCase))
         {
+            session.Settings.BudgetEnabled = false;
             session.Settings.BudgetEuros = 0;
             session.Settings.Save();
             await session.Telegram.SendText("👛 Budget tagging turned OFF.");
@@ -34,6 +35,16 @@ public partial class CommandHandler
             return;
         }
 
+        if (amount == 0)
+        {
+            session.Settings.BudgetEnabled = false;
+            session.Settings.BudgetEuros = 0;
+            session.Settings.Save();
+            await session.Telegram.SendText("👛 Budget tagging turned OFF.");
+            return;
+        }
+
+        session.Settings.BudgetEnabled = true;
         session.Settings.BudgetEuros = Math.Round(amount, 2);
         session.Settings.Save();
         await session.Telegram.SendText(
@@ -62,7 +73,7 @@ public partial class CommandHandler
 
         FlipItem item = session.FlipTracker.AddPurchase(parts[0], price);
         session.AdjustBudget(-price);
-        string budgetNote = session.Settings.BudgetEuros > 0 ? $"\n👛 Budget left: {Listing.FormatEuro(session.Settings.BudgetEuros)}" : "";
+        string budgetNote = session.Settings.IsBudgetActive ? $"\n👛 Budget left: {Listing.FormatEuro(session.Settings.BudgetEuros)}" : "";
         await session.Telegram.SendText(
             $"🛒 Logged #{item.Id}: <b>{Encode(item.Name)}</b> bought for {Listing.FormatEuro(item.BuyPrice)}.{budgetNote}",
             Telegram.InlineKeyboard(new[] { new[] { Telegram.CallbackButton("💰 Open Flips", "flip:home") } }),
@@ -100,14 +111,14 @@ public partial class CommandHandler
             return;
         }
 
-        FlipItem? item = session.FlipTracker.MarkSold(parts[0], sellPrice);
+        FlipItem? item = session.FlipTracker.MarkSold(parts[0], sellPrice, out double? prevSellPrice);
         if (item == null)
         {
             await session.Telegram.SendText($"❌ Couldn't find flip \"{parts[0]}\". Send /profit to see your open items.");
             return;
         }
 
-        session.AdjustBudget(sellPrice);
+        session.AdjustBudget(sellPrice - (prevSellPrice ?? 0));
         await SendSaleCelebration(item);
     }
     private async Task SendSaleCelebration(FlipItem item)
@@ -176,6 +187,13 @@ public partial class CommandHandler
                 await session.Telegram.AnswerCallbackQuery(callbackId, "Already deleted");
                 await SendFlipsMenu(messageId);
                 return;
+            }
+
+            // Reverse the deleted flip's budget impact (refund cost, undo any recorded sale proceeds)
+            double refundDelta = deleted.TotalCost - (deleted.SellPrice ?? 0);
+            if (Math.Abs(refundDelta) > 0.001)
+            {
+                session.AdjustBudget(refundDelta);
             }
 
             lastDeletedFlip = deleted;

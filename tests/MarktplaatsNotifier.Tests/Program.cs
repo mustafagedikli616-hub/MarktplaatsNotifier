@@ -1462,7 +1462,8 @@ try
     };
     sStats.RecordSent("active gpu|322/353", 180, nowRef.AddDays(-2));
     sStats.RecordSent("stale monitor|322/326", 65, nowRef.AddDays(-20));
-    for (int i = 0; i < 12; i++) sStats.RecordCheck("never alerted|322");
+    sStats.RecordCheck("never alerted|322", nowRef.AddDays(-16));
+    for (int i = 0; i < 11; i++) sStats.RecordCheck("never alerted|322", nowRef.AddHours(-i));
     List<QuietSearchInfo> quietList = sStats.GetQuietSearches(statRules, silentDays: 14, nowOverride: nowRef);
 
     // Record old (6h ago) slow alerts vs fresh (30m ago) fast alerts -> 2h window only sees the fresh ones!
@@ -1552,11 +1553,14 @@ try
     owner.SearchList.Add("speed edit test;150;322");
     owner.SearchList.TryGetRule("speed edit test|322", out SearchRule? speedRule);
     await owner.Commands!.HandleCallback("cb-sspd1", 10, $"sspd:{speedRule!.Id}:urgent:0");
-    bool nowUrgent = speedRule.Urgent && !speedRule.Slow;
+    owner.SearchList.TryGetRule("speed edit test|322", out SearchRule? afterUrgent);
+    bool nowUrgent = afterUrgent != null && afterUrgent.Urgent && !afterUrgent.Slow;
     await owner.Commands!.HandleCallback("cb-sspd2", 10, $"sspd:{speedRule.Id}:slow:0");
-    bool nowSlow = !speedRule.Urgent && speedRule.Slow;
+    owner.SearchList.TryGetRule("speed edit test|322", out SearchRule? afterSlow);
+    bool nowSlow = afterSlow != null && !afterSlow.Urgent && afterSlow.Slow;
     await owner.Commands!.HandleCallback("cb-sspd3", 10, $"sspd:{speedRule.Id}:normal:0");
-    bool nowNormal = !speedRule.Urgent && !speedRule.Slow;
+    owner.SearchList.TryGetRule("speed edit test|322", out SearchRule? afterNormal);
+    bool nowNormal = afterNormal != null && !afterNormal.Urgent && !afterNormal.Slow;
     owner.SearchList.Remove("speed edit test|322", out _);
     Check("Telegram sspd callback switches existing search between Urgent, Slow, and Normal directly",
         nowUrgent && nowSlow && nowNormal);
@@ -1676,7 +1680,8 @@ try
     await owner.Commands!.HandleCallback("cb-c9", 20, $"car:edit:{createdCar!.Id}");
     await owner.Commands!.HandleCallback("cb-c10", 20, "car:apk"); // toggle OFF
     await owner.Commands!.HandleCallback("cb-c11", 20, "car:setkm:120000");
-    bool carEditedOk = !createdCar.RequireApk && createdCar.MaxMileage == 120000;
+    owner.SearchList.TryGetRule("toyota|91", out SearchRule? editedCar);
+    bool carEditedOk = editedCar != null && !editedCar.RequireApk && editedCar.MaxMileage == 120000;
     owner.SearchList.Remove("toyota|91", out _);
     Check("Telegram /cars menu creates and edits car searches (brand, price, km, year, fuel, gearbox, APK/NAP) via buttons",
         carCreatedOk && carEditedOk);
@@ -1832,12 +1837,452 @@ try
         freeRuleMax == 0 &&
         SearchScheduler.BuildPriceRangeQueryParam(freeRuleMax) == "&attributeRanges[]=PriceCents:0:0");
 
+    // 20.5 Hybrid eBay Auction+BIN parsing & per-rule auction=N window enforcement
+    string hybridEbayJson = """
+    {
+      "itemSummaries": [
+        {
+          "itemId": "v1|555666777|0",
+          "title": "RTX 4070 Founders Edition",
+          "buyingOptions": [ "FIXED_PRICE", "AUCTION" ],
+          "price": { "value": "450.00", "currency": "EUR" },
+          "currentBidPrice": { "value": "12.50", "currency": "EUR" },
+          "bidCount": 3,
+          "itemEndDate": "2026-12-08T22:00:00Z",
+          "shippingOptions": [ { "shippingCost": { "value": "10.00", "currency": "EUR" } } ],
+          "itemWebUrl": "https://www.ebay.de/itm/555666777",
+          "itemLocation": { "city": "Berlin", "country": "DE" }
+        }
+      ]
+    }
+    """;
+    List<Listing> hybridAsBin = EbaySource.ParseBrowseJson(hybridEbayJson, auctionMode: false);
+    List<Listing> hybridAsAuction = EbaySource.ParseBrowseJson(hybridEbayJson, auctionMode: true);
+    SearchRule binRule = new SearchRule { Query = "rtx 4070", Ebay = true, EbayAuction = false };
+    SearchRule shortAucRule = new SearchRule { Query = "rtx 4070", Ebay = true, EbayAuction = true, EbayAuctionHours = 2 };
+    SearchRule longAucRule = new SearchRule { Query = "rtx 4070", Ebay = true, EbayAuction = true, EbayAuctionHours = 12 };
+    DateTime hybridNowUtc = new DateTime(2026, 12, 8, 14, 0, 0, DateTimeKind.Utc); // 8h before 22:00Z
+    Check("EbaySource parses hybrid AUCTION+BIN at BIN price for BIN slots, enforces strict mode isolation, and enforces per-rule auction=N window",
+        hybridAsBin.Count == 1 && !hybridAsBin[0].IsAuction && Math.Abs(hybridAsBin[0].Price - 460.0) < 0.01 &&
+        hybridAsAuction.Count == 1 && hybridAsAuction[0].IsAuction && Math.Abs(hybridAsAuction[0].Price - 22.50) < 0.01 &&
+        EbaySource.MatchesRuleModeAndWindow(hybridAsBin[0], binRule, hybridNowUtc) &&
+        !EbaySource.MatchesRuleModeAndWindow(hybridAsAuction[0], binRule, hybridNowUtc) &&
+        !EbaySource.MatchesRuleModeAndWindow(hybridAsBin[0], shortAucRule, hybridNowUtc) &&
+        !EbaySource.MatchesRuleModeAndWindow(hybridAsAuction[0], shortAucRule, hybridNowUtc) &&
+        EbaySource.MatchesRuleModeAndWindow(hybridAsAuction[0], longAucRule, hybridNowUtc));
+
+    // 20.6 BlindBucketTracker auto-expiry (grouped slots recover after 6h) & PruneToKeys removes stale entries
+    BlindBucketTracker expTracker = new BlindBucketTracker();
+    DateTime blindT0 = new DateTime(2026, 12, 10, 12, 0, 0, DateTimeKind.Utc);
+    for (int i = 0; i < 3; i++)
+    {
+        expTracker.RecordBatch("grp:322/336:monitor", 0, 30, out _, out _, autoExpireAfter: TimeSpan.FromHours(6), utcNowOverride: blindT0);
+        expTracker.RecordBatch("322/336", 0, 30, out _, out _, utcNowOverride: blindT0);
+    }
+    bool blindAtStart = expTracker.IsBlind("grp:322/336:monitor", blindT0.AddHours(1)) &&
+                        expTracker.IsBlind("322/336", blindT0.AddHours(1));
+    bool grpExpiredAfter6h = !expTracker.IsBlind("grp:322/336:monitor", blindT0.AddHours(6).AddMinutes(1)) &&
+                             expTracker.IsBlind("322/336", blindT0.AddHours(6).AddMinutes(1));
+    int prunedCount = expTracker.PruneToKeys(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "322/353" });
+    Check("BlindBucketTracker auto-expires grouped slots after cooldown while keeping firehose buckets blind, and PruneToKeys drops removed keys",
+        blindAtStart && grpExpiredAfter6h && prunedCount == 2 && expTracker.GetBlindSummaries(blindT0.AddHours(7)).Count == 0);
+
+    // 20.7 ListingHistory.GetUncappedSurveyStats counts only uncapped non-accessory samples and returns newest timestamp
+    ListingHistory surveyHist = new ListingHistory(simDir);
+    surveyHist.Remember(new Listing { Id = "sv-1", Title = "RTX 3070 8GB", Price = 260, CategoryId = 353 }, "rtx 3070|322/353", uncapped: true);
+    surveyHist.Remember(new Listing { Id = "sv-2", Title = "RTX 3070 8GB Gaming", Price = 280, CategoryId = 353 }, "rtx 3070|322/353", uncapped: true);
+    surveyHist.Remember(new Listing { Id = "sv-3", Title = "RTX 3070 8GB Capped", Price = 180, CategoryId = 353 }, "rtx 3070|322/353", uncapped: false);
+    surveyHist.Remember(new Listing { Id = "sv-4", Title = "RTX 3070 voedingskabel", Price = 20, CategoryId = 353 }, "rtx 3070|322/353", uncapped: true);
+    surveyHist.GetUncappedSurveyStats("rtx 3070|322/353", 353, out int surveySamples, out DateTime surveyNewest);
+    surveyHist.GetUncappedSurveyStats("unknown-search|322/353", 353, out int zeroSamples, out DateTime zeroNewest);
+    Check("ListingHistory.GetUncappedSurveyStats counts only uncapped non-accessory samples and tracks newest timestamp",
+        surveySamples == 2 && surveyNewest > DateTime.MinValue && zeroSamples == 0 && zeroNewest == DateTime.MinValue);
+
+    Console.WriteLine("\n=== 21. Deep Audit Regression Tests (Waves 1-6) ===");
+
+    // 21.1 FindOldCpu never false-positives RTX 4070 / 3060 / 512GB / 750W / 2024 on PC searches
+    Check("FindOldCpu ignores RTX 4070/3060, 512GB SSD, 750W PSU, and 2024 year on PC searches",
+        Filters.FindOldCpu(new Listing { Title = "Game PC i7 4070Ti 512GB SSD 750W" }, "game pc") == "" &&
+        Filters.FindOldCpu(new Listing { Title = "Laptop i5 2024 16GB" }, "laptop") == "" &&
+        Filters.FindOldCpu(new Listing { Title = "Desktop PC i5-4590 8GB" }, "pc") != "");
+
+    // 21.2 FindCarFilters: Peugeot 2008 not misread as year 2008; elektrische ramen not misread as EV; hybrid stays hybrid
+    Listing peugeotAd = new Listing { Title = "Peugeot 2008 1.2 Benzine 2018 met elektrische ramen", CategoryId = 91, CarMileageKm = 90000 };
+    SearchRule benzCarRule = new SearchRule { Query = "peugeot", Category = "91", MinYear = 2016, Fuel = "benzine" };
+    string peugeotSkip = Filters.CheckCarFilters(peugeotAd, benzCarRule);
+    Check("CheckCarFilters ignores Peugeot 2008 model number as year and 'elektrische ramen' as EV fuel",
+        peugeotSkip == "" && peugeotAd.CarYear == 2018 && peugeotAd.CarFuel == "Benzine");
+
+    // 21.3 CommandHandler.TryParseEuro & NormalizeCommand edge cases
+    Check("CommandHandler.TryParseEuro parses EU/US formats cleanly and rejects garbage/negative",
+        CommandHandler.TryParseEuro("€ 1.250,50", out double euVal) && Math.Abs(euVal - 1250.50) < 0.01 &&
+        CommandHandler.TryParseEuro("85", out double simpleVal) && Math.Abs(simpleVal - 85.0) < 0.01 &&
+        !CommandHandler.TryParseEuro("-20", out _) &&
+        !CommandHandler.TryParseEuro("NaN", out _) &&
+        CommandHandler.NormalizeCommand("/menu@MyMarktplaatsBot extra") == "/menu extra");
+
+    // 21.4 FlipTracker.FormatSignedEuro never prints '-€0' and MarkSold reports previousSellPrice on re-sell
+    FlipTracker ftReg = new FlipTracker(Path.Combine(simDir, "flip_reg"));
+    FlipItem fItem = ftReg.AddPurchase("Test GPU", 100);
+    FlipItem? sold1 = ftReg.MarkSold($"#{fItem.Id}", 150, out double? prevSell1);
+    FlipItem? sold2 = ftReg.MarkSold($"#{fItem.Id}", 160, out double? prevSell2);
+    Check("FlipTracker.FormatSignedEuro avoids '-€0' and MarkSold tracks previousSellPrice for budget delta",
+        FlipTracker.FormatSignedEuro(-0.001) == "+€0" &&
+        sold1 != null && prevSell1 == null && sold2 != null && prevSell2 == 150);
+
+    // 21.5 SearchStats.GetQuietSearches doesn't falsely flag brand-new searches with <14 days tracked
+    SearchStats brandNewStats = new SearchStats(Path.Combine(simDir, "new_stats"));
+    DateTime bnNow = new DateTime(2026, 12, 11, 12, 0, 0);
+    List<SearchRule> bnRules = new List<SearchRule> { new SearchRule { Id = 1, Query = "fresh rule", MaxPrice = 100, Category = "322" } };
+    for (int i = 0; i < 15; i++) brandNewStats.RecordCheck("fresh rule|322", bnNow.AddHours(-2));
+    Check("SearchStats.GetQuietSearches does not flag newly added searches (<14d tracked) as 14d silent",
+        brandNewStats.GetQuietSearches(bnRules, silentDays: 14, nowOverride: bnNow).Count == 0);
+
+    // 21.6 FindAccessoryWord handles "iPhone 14 Plus hoesje" (skip) and "Switch incl. hoes" (keep)
+    Check("FindAccessoryWord catches 'iPhone 14 Plus hoesje' & 'B&O kabel' while keeping 'Switch incl. hoes'",
+        Filters.FindAccessoryWord("iPhone 14 Plus hoesje zwart", "iphone") == "hoes" &&
+        Filters.FindAccessoryWord("B&O kabel 2m", "beoplay") == "kabel" &&
+        Filters.FindAccessoryWord("Switch incl. hoes", "switch") == "");
+
+    Console.WriteLine("\n=== 22. New Features (#2 Variant Split, #4 maxBuy, #8b Repair €, #9 Battery %, #10 Stock Photo, #12 Checklists, #13 Silent MAYBE, eBay Auction Guard) ===");
+
+    // 22.1 #2 Model/chip split: MacBook Intel Air NEVER inherits M1/M2/M3 Pro typical price!
+    VariantInfo? vIntelAir = VariantClassifier.Extract("MacBook Air 2018 Intel i5 8GB", "macbook");
+    VariantInfo? vIntelNegM1 = VariantClassifier.Extract("MacBook Air 2019 i5", "macbook", "Intel model, geen M1 chip");
+    VariantInfo? vIntelM2Ssd = VariantClassifier.Extract("MacBook Pro 2015 i5", "macbook", "met nieuwe M2 SSD en M2 2280 adapter");
+    VariantInfo? vDescM2Chip = VariantClassifier.Extract("MacBook Air 13 inch", "macbook", "Met Apple M2 chip en 16GB RAM");
+    VariantInfo? vA2918 = VariantClassifier.Extract("MacBook Pro A2918 512GB", "macbook");
+    VariantInfo? vM1Air = VariantClassifier.Extract("Apple MacBook Air M1 256GB", "macbook");
+    VariantInfo? vM2Air16 = VariantClassifier.Extract("MacBook Air M2 16GB 2022", "macbook");
+    VariantInfo? vM1ProLaptop = VariantClassifier.Extract("MacBook Pro 13 inch M1 2020", "macbook");
+    VariantInfo? vM1ProChip = VariantClassifier.Extract("MacBook Pro 14 inch M1 Pro 16GB", "macbook");
+    VariantInfo? vSwitchOled = VariantClassifier.Extract("Nintendo Switch OLED Wit", "switch");
+    VariantInfo? vSwitchLite = VariantClassifier.Extract("Nintendo Switch Lite Grijs", "switch");
+    VariantInfo? vSwitchNegOled = VariantClassifier.Extract("Nintendo Switch v2 (geen OLED)", "switch");
+    VariantInfo? vPs5Digital = VariantClassifier.Extract("PlayStation 5 Digital Edition", "ps5");
+    VariantInfo? vPs5ProNeg = VariantClassifier.Extract("PS5 Slim Disc (geen Pro)", "ps5");
+    VariantInfo? vRtx4070 = VariantClassifier.Extract("MSI RTX 4070 Ventus 2X", "rtx 4070");
+    VariantInfo? vRtx4070TiS = VariantClassifier.Extract("ASUS RTX 4070 Ti Super 16GB", "rtx 4070");
+    VariantInfo? vRam32 = VariantClassifier.Extract("Corsair Vengeance 2x16GB DDR5 6000", "ddr5");
+    Check("#2 VariantClassifier accurately splits MacBook chips (with negation & M2 SSD guard), Switch, PS5, GPUs & RAM",
+        vIntelAir?.Key == "mac-air-intel" && vIntelNegM1?.Key == "mac-air-intel" &&
+        vIntelM2Ssd?.Key == "mac-pro-intel" && vDescM2Chip?.Key == "mac-air-m2" &&
+        vA2918?.Key == "mac-pro-m3" && vA2918.Label == "MacBook Pro 14\" M3" &&
+        vM1Air?.Key == "mac-air-m1" && vM1Air.Label == "MacBook Air M1" &&
+        vM2Air16?.Key == "mac-air-m2" &&
+        vM1ProLaptop?.Key == "mac-pro-m1" && vM1ProLaptop.Label == "MacBook Pro M1" &&
+        vM1ProChip?.Key == "mac-pro-m1-pro" && vM1ProChip.Label == "MacBook Pro M1 Pro" &&
+        vSwitchOled?.Key == "switch-oled" && vSwitchLite?.Key == "switch-lite" && vSwitchNegOled?.Key == "switch-std" &&
+        vPs5Digital?.Key == "ps5-digital" && vPs5ProNeg?.Key == "ps5-disc" &&
+        vRtx4070?.Key == "gpu-rtx-4070" && vRtx4070TiS?.Key == "gpu-rtx-4070-ti-super" &&
+        vRam32?.Key == "ram-ddr5-32gb");
+
+    ListingHistory macHist = new ListingHistory(Path.Combine(simDir, "mac_split"));
+    // Add 10 M1 Airs at €550 and only 2 Intel Airs at €180 -> Intel Air MUST NOT inherit €550 M1 Air median!
+    for (int i = 0; i < 10; i++)
+    {
+        macHist.Remember(new Listing { Id = $"mac-m1-{i}", Title = $"MacBook Air M1 256GB #{i}", Price = 550, CategoryId = 325 }, "macbook|322/325", uncapped: true);
+    }
+    for (int i = 0; i < 2; i++)
+    {
+        macHist.Remember(new Listing { Id = $"mac-int-{i}", Title = $"MacBook Air 2017 Intel i5 #{i}", Price = 180, CategoryId = 325 }, "macbook|322/325", uncapped: true);
+    }
+    double m1Typical = macHist.TypicalPrice("macbook|322/325", 325, out int m1Cnt, null, "MacBook Air M1 8GB", "", out string m1Lbl);
+    double intelTooFew = macHist.TypicalPrice("macbook|322/325", 325, out int intCntLow, null, "MacBook Air 2018 Intel i5", "", out string intLblLow);
+    // Add 4 more Intel Airs (total 6 >= 5 variant threshold) -> now Intel Air gets its OWN €180 typical AND HasMixedStrictVariants flags the mixed rule!
+    for (int i = 2; i < 6; i++)
+    {
+        macHist.Remember(new Listing { Id = $"mac-int-{i}", Title = $"MacBook Air 2018 Intel i5 #{i}", Price = 180, CategoryId = 325 }, "macbook|322/325", uncapped: true);
+    }
+    double intelOwnTypical = macHist.TypicalPrice("macbook|322/325", 325, out int intCntOwn, null, "MacBook Air 2018 Intel i5", "", out string intLblOwn);
+    bool mixedDetected = macHist.HasMixedStrictVariants("macbook|322/325", 325, out string mixedSummary);
+
+    // Description-derived variant cached on HistoryEntry + persisted across Save/Load + SoldTracker VariantKey caching
+    macHist.Remember(new Listing { Id = "mac-desc-m1", Title = "MacBook Air 13 inch", Description = "Met Apple M1 chip 256GB", Price = 540, CategoryId = 325 }, "macbook|322/325", uncapped: true);
+    macHist.Save();
+    ListingHistory macHistReloaded = new ListingHistory(Path.Combine(simDir, "mac_split"));
+    macHistReloaded.Load();
+    HistoryEntry? reloadedDescM1 = macHistReloaded.GetById("mac-desc-m1");
+    SoldTracker macSold = new SoldTracker(Path.Combine(simDir, "mac_sold"));
+    DateTime soldT0 = new DateTime(2026, 12, 11, 10, 0, 0);
+    macSold.ObserveBatch("cat:325", new List<Listing>
+    {
+        new Listing { Id = "m90000010", Title = "MacBook Air 13 inch", Description = "Apple M1 chip 8GB", Price = 520, CategoryId = 325 },
+        new Listing { Id = "m90000009", Title = "MacBook Air 2018 Intel i5", Price = 175, CategoryId = 325 },
+        new Listing { Id = "m90000001", Title = "MacBook Air M1", Price = 560, CategoryId = 325 }
+    }, _ => "macbook|322/325", nowOverride: soldT0, uncapped: true);
+    macSold.ObserveBatch("cat:325", new List<Listing>
+    {
+        new Listing { Id = "m90000011", Title = "MacBook Air M2", Price = 680, CategoryId = 325 },
+        new Listing { Id = "m90000009", Title = "MacBook Air 2018 Intel i5", Price = 175, CategoryId = 325 },
+        new Listing { Id = "m90000001", Title = "MacBook Air M1", Price = 560, CategoryId = 325 }
+    }, _ => "macbook|322/325", nowOverride: soldT0.AddMinutes(15), uncapped: true);
+    SoldTracker macSoldReloaded = new SoldTracker(Path.Combine(simDir, "mac_sold"));
+    macSoldReloaded.Load();
+    List<double> soldM1Prices = macSoldReloaded.GetRecentSoldPrices("macbook|322/325", 325, 30, uncappedOnly: true, variantKey: "mac-air-m1");
+    List<double> soldIntelPrices = macSoldReloaded.GetRecentSoldPrices("macbook|322/325", 325, 30, uncappedOnly: true, variantKey: "mac-air-intel");
+
+    Check("#2 ListingHistory & SoldTracker precompute/persist VariantKey (incl. description) and isolate MacBook Intel vs M1",
+        Math.Abs(m1Typical - 550) < 1 && m1Cnt == 10 && m1Lbl == "MacBook Air M1" &&
+        intelTooFew == 0 && intCntLow == 2 && intLblLow == "" &&
+        Math.Abs(intelOwnTypical - 180) < 1 && intCntOwn == 6 && intLblOwn == "MacBook Air Intel" &&
+        mixedDetected && mixedSummary.Contains("Intel") && mixedSummary.Contains("M1") &&
+        reloadedDescM1?.VariantKey == "mac-air-m1" && reloadedDescM1.VariantStrict &&
+        soldM1Prices.Count == 1 && Math.Abs(soldM1Prices[0] - 520) < 0.01 &&
+        soldIntelPrices.Count == 0);
+
+    // 22.2 #8b Repair cost in € (hints.txt 4th column + fault-group deduplication so overlapping rules never double-count)
+    string costHintsDir = Path.Combine(simDir, "hints_cost");
+    Directory.CreateDirectory(costHintsDir);
+    RepairHints costHints = new RepairHints(costHintsDir);
+    costHints.Load();
+    int dualDisplayCost = costHints.EstimateRepairCost("Monitor heeft geen beeld wel geluid", out var dualMatched, out bool dualBatt);
+    int multiFaultCost = costHints.EstimateRepairCost("Controller met stick drift en accu kapot", out var multiMatched, out bool multiBatt);
+    int negFaultCost = costHints.EstimateRepairCost("Controller zonder stick drift, geen waterschade", out _, out _);
+    // Custom 4th-column override test
+    File.WriteAllText(Path.Combine(costHintsDir, "hints.txt"), "accu kapot;Bad battery;Ask?;30\nscherm defect;Bad screen;Ask?;0\n");
+    costHints.Load();
+    int customCost = costHints.EstimateRepairCost("Laptop accu kapot en scherm defect", out _, out bool customBatt);
+    Check("#8b RepairHints parses € costs, deduplicates overlapping fault groups, and supports custom 4th-column overrides",
+        dualDisplayCost == 35 && dualMatched.Count == 1 && !dualBatt &&
+        multiFaultCost == 47 && multiMatched.Count == 2 && multiBatt &&
+        negFaultCost == 0 &&
+        customCost == 30 && customBatt);
+
+    // 22.3 #9 Battery % extraction & <80% penalty (with false-positive guards)
+    int b72 = Filters.ExtractBatteryHealthPct("iPhone 13 128GB, accu 72%, verder netjes");
+    int b94 = Filters.ExtractBatteryHealthPct("MacBook Air M1 batterijconditie: 94%");
+    int b78En = Filters.ExtractBatteryHealthPct("iPad Pro battery health 78%");
+    int bBefore = Filters.ExtractBatteryHealthPct("iPhone 12 79% batterij");
+    int bFalseGood = Filters.ExtractBatteryHealthPct("Laptop 100% goed en 100% werkend, 50% korting");
+    int bFalseLimit = Filters.ExtractBatteryHealthPct("ThinkPad accu laadt op tot 80% voor langere levensduur");
+    int bFalseAfter = Filters.ExtractBatteryHealthPct("Accu werkt prima 100% origineel Apple");
+    double penMac = Filters.ComputeBatteryPenalty(72, new Listing { Title = "MacBook Air M1" });
+    double penPhone = Filters.ComputeBatteryPenalty(75, new Listing { Title = "iPhone 13" });
+    double penGood = Filters.ComputeBatteryPenalty(94, new Listing { Title = "MacBook Air M1" });
+    Check("#9 Battery % extraction catches Dutch/English battery percentages, penalizes <80%, and ignores false positives",
+        b72 == 72 && b94 == 94 && b78En == 78 && bBefore == 79 &&
+        bFalseGood == -1 && bFalseLimit == -1 && bFalseAfter == -1 &&
+        penMac == 50 && penPhone == 30 && penGood == 0);
+
+    // 22.4 #4 Deterministic maxBuy formula & AI verdict guardrails (BUY -> MAYBE/SKIP when over maxBuy)
+    SearchRule macRule = new SearchRule { Query = "macbook", MaxPrice = 400, Category = "322", SubCategory = 325 };
+    Listing overpricedMac = new Listing
+    {
+        Title = "MacBook Air M1 256GB accu 72%",
+        Price = 340,
+        TypicalPrice = 500,
+        TypicalCount = 10,
+        EstimatedShipping = 6.95,
+        EstimatedRepairCost = 50,
+        AiVerdict = "BUY",
+        AiReason = "Good M1 MacBook"
+    };
+    overpricedMac.ComputedMaxBuy = Filters.ComputeMaxBuy(overpricedMac, macRule); // 500*0.65 - 50 - 6.95 = €268
+    overpricedMac.EstimatedProfit = Math.Round(500 * 0.85 - 340 - 6.95 - 50); // +€28
+    Filters.ApplyVerdictGuards(overpricedMac, macRule); // 340 > 268*1.25 (335) -> downgraded to SKIP!
+    Listing slightlyOverMac = overpricedMac.Clone();
+    slightlyOverMac.Price = 295; // 295 > 268*1.05 (281.4) and <= 268*1.25 (335), EstProfit = +€73 -> downgraded to MAYBE!
+    slightlyOverMac.EstimatedProfit = Math.Round(500 * 0.85 - 295 - 6.95 - 50);
+    slightlyOverMac.AiVerdict = "BUY";
+    slightlyOverMac.AiReason = "Looks decent";
+    Filters.ApplyVerdictGuards(slightlyOverMac, macRule);
+    Listing goodBuyMac = overpricedMac.Clone();
+    goodBuyMac.Price = 250; // under maxBuy €268 -> stays BUY!
+    goodBuyMac.EstimatedProfit = Math.Round(500 * 0.85 - 250 - 6.95 - 50);
+    goodBuyMac.AiVerdict = "BUY";
+    Filters.ApplyVerdictGuards(goodBuyMac, macRule);
+    Check("#4 Deterministic maxBuy subtracts repair+shipping and downgrades over-maxBuy AI BUY to MAYBE/SKIP",
+        Math.Abs(overpricedMac.ComputedMaxBuy - 268) < 1 &&
+        overpricedMac.AiVerdict == "SKIP" && overpricedMac.AiReason.Contains("maxBuy") &&
+        slightlyOverMac.AiVerdict == "MAYBE" && slightlyOverMac.AiReason.Contains("maxBuy") &&
+        goodBuyMac.AiVerdict == "BUY" &&
+        !Filters.IsSuperDeal(overpricedMac, macRule));
+
+    // 22.5 #10 Stock-photo detection (white studio border Baseline JPEG + History hash reuse + AI stock_photo guard)
+    byte[] studioCutoutJpeg = BuildTestBaselineJpeg(whiteBorder: true);
+    byte[] realPhotoJpeg = BuildTestBaselineJpeg(whiteBorder: false);
+    ImageAnalysis studioAnalysis = ImageHasher.Analyze(studioCutoutJpeg);
+    ImageAnalysis realAnalysis = ImageHasher.Analyze(realPhotoJpeg);
+    ListingHistory stockHist = new ListingHistory(Path.Combine(simDir, "stock_hist"));
+    stockHist.Remember(new Listing { Id = "st1", Title = "Apple AirPods Pro 2 nieuw", Price = 120, CategoryId = 31 }, "airpods|31");
+    stockHist.SetPhotoHash("st1", "d:1111222233334444");
+    stockHist.Remember(new Listing { Id = "st2", Title = "Originele AirPods geseald", Price = 110, CategoryId = 31 }, "airpods|31");
+    stockHist.SetPhotoHash("st2", "d:1111222233334444");
+    int reuseCount = stockHist.CountStockPhotoReuse("d:1111222233334444", "st3", "AirPods Pro 2 USB-C");
+    AiGradeResult? aiStockParsed = AiGrader.ParseGradeJson("""{"match":true,"stock_photo":true,"type":"earbuds","verdict":"BUY","reason":"Cheap price"}""");
+    Listing stockAd = new Listing
+    {
+        Title = "AirPods Pro 2",
+        Price = 80,
+        TypicalPrice = 180,
+        TypicalCount = 12,
+        IsStockPhoto = true,
+        StockPhotoWarning = studioAnalysis.StockReason,
+        AiVerdict = "BUY",
+        AiReason = "Cheap"
+    };
+    Filters.ApplyVerdictGuards(stockAd, new SearchRule { Query = "airpods pro" });
+    Check("#10 Stock-photo check catches pure-white studio cutouts, reused hashes & AI stock_photo, and caps BUY->MAYBE",
+        studioAnalysis.Hash.StartsWith("d:") && studioAnalysis.LooksLikeStockPhoto && studioAnalysis.WhiteBorderRatio >= 0.90 &&
+        realAnalysis.Hash.StartsWith("d:") && !realAnalysis.LooksLikeStockPhoto &&
+        reuseCount == 2 &&
+        aiStockParsed != null && aiStockParsed.StockPhoto &&
+        stockAd.AiVerdict == "MAYBE" && !Filters.IsSuperDeal(stockAd));
+
+    // 22.6 #12 Category red-flag checklist (AirPods, NVMe, Controller vs PS5 bundle, MacBook with SSD, GPU)
+    string rfAirpods = Filters.GetRedFlagChecklist(new Listing { Title = "AirPods Pro 2" }, new SearchRule { Query = "airpods" }, dutch: false);
+    string rfNvme = Filters.GetRedFlagChecklist(new Listing { Title = "Samsung 990 Pro 2TB NVMe SSD" }, new SearchRule { Query = "nvme 2tb" }, dutch: false);
+    string rfController = Filters.GetRedFlagChecklist(new Listing { Title = "PS5 DualSense Controller Wit" }, new SearchRule { Query = "dualsense" }, dutch: false);
+    string rfPs5Bundle = Filters.GetRedFlagChecklist(new Listing { Title = "PS5 Disc Edition met 2 controllers" }, new SearchRule { Query = "ps5", Category = "356" }, dutch: false);
+    string rfMacSsd = Filters.GetRedFlagChecklist(new Listing { Title = "MacBook Pro M1 512GB SSD" }, new SearchRule { Query = "macbook" }, dutch: false);
+    Check("#12 Category red-flag checklists return tailored warnings without misclassifying MacBook SSD or PS5 controller bundles",
+        rfAirpods.Contains("serial", StringComparison.OrdinalIgnoreCase) &&
+        rfNvme.Contains("f3", StringComparison.OrdinalIgnoreCase) &&
+        rfController.Contains("drift", StringComparison.OrdinalIgnoreCase) &&
+        rfPs5Bundle.Contains("HDMI", StringComparison.OrdinalIgnoreCase) && !rfPs5Bundle.Contains("drift", StringComparison.OrdinalIgnoreCase) &&
+        rfMacSsd.Contains("battery", StringComparison.OrdinalIgnoreCase) && !rfMacSsd.Contains("f3", StringComparison.OrdinalIgnoreCase));
+
+    // 22.7 #13 Silent MAYBE alerts all day (while BUY / URGENT / SUPER DEAL stay loud during daytime)
+    Listing maybeDayAd = new Listing { Title = "RTX 3070", Price = 180, AiVerdict = "MAYBE" };
+    Listing buyDayAd = new Listing { Title = "RTX 3070", Price = 120, AiVerdict = "BUY" };
+    Listing noAiDayAd = new Listing { Title = "RTX 3070", Price = 120, AiVerdict = "" };
+    Check("#13 MAYBE alerts are silent all day (even with URGENT/SUPER DEAL); BUY/normal stay loud during day and silent at night",
+        Telegram.ShouldSendSilently(maybeDayAd, night: false, alert: "") &&
+        Telegram.ShouldSendSilently(maybeDayAd, night: false, alert: "URGENT") &&
+        !Telegram.ShouldSendSilently(buyDayAd, night: false, alert: "") &&
+        !Telegram.ShouldSendSilently(noAiDayAd, night: false, alert: "") &&
+        Telegram.ShouldSendSilently(noAiDayAd, night: true, alert: "") &&
+        !Telegram.ShouldSendSilently(buyDayAd, night: true, alert: "SUPER DEAL"));
+
+    // 22.8 eBay auction BUY guard: €7.25 opening bid RAM NEVER gets BUY or SUPER DEAL or 'Great deal' banner
+    Listing ebayAuctionRam = new Listing
+    {
+        Source = "eBay.de",
+        IsAuction = true,
+        Title = "32GB DDR5 6000MHz Corsair Vengeance",
+        Price = 7.25,
+        PriceText = "€7.25 (bod €1 + €6.25 verz.)",
+        TypicalPrice = 95,
+        TypicalCount = 15,
+        AiVerdict = "BUY",
+        AiReason = "Amazing €7.25 DDR5!",
+        Link = "https://www.ebay.de/itm/123456"
+    };
+    SearchRule ramAucRule = new SearchRule { Query = "ddr5 32gb", Ebay = true, EbayAuction = true, MaxPrice = 70 };
+    string aucPrompt = AiGrader.BuildPrompt(ebayAuctionRam, ramAucRule);
+    Filters.ApplyVerdictGuards(ebayAuctionRam, ramAucRule);
+    string aucRendered = Telegram.BuildListingMessageBody(ebayAuctionRam, "", dutch: false);
+    string mpLinkKeep = Telegram.FullListingUrl(new Listing { Link = "/v/computers/m2189123456" });
+    Check("eBay auctions NEVER receive BUY, SUPER DEAL, or Great deal banner; #17 Marktplaats /v/ link preserved",
+        aucPrompt.Contains("AUCTION") && aucPrompt.Contains("NEVER return verdict \"BUY\"") &&
+        ebayAuctionRam.AiVerdict == "MAYBE" &&
+        Telegram.ShouldSendSilently(ebayAuctionRam, night: false, alert: "") &&
+        !Filters.IsSuperDeal(ebayAuctionRam, ramAucRule) &&
+        !aucRendered.Contains("Great deal") &&
+        mpLinkKeep == "https://www.marktplaats.nl/v/computers/m2189123456");
+
     Console.WriteLine($"\n=== RESULT: {passed} passed, {failed} failed ===");
     Environment.Exit(failed == 0 ? 0 : 1);
 }
 finally
 {
     try { Directory.Delete(simDir, recursive: true); } catch { }
+}
+
+static byte[] BuildTestBaselineJpeg(bool whiteBorder)
+{
+    // Builds a minimal valid 64x64 (8x8 blocks) 1-component Baseline JPEG (SOF0) with DQT q0=16.
+    // whiteBorder=true: outer border blocks DC=63 (~lum 254), inner subject blocks DC=-40 (~lum 48).
+    // whiteBorder=false: varied room/desk border blocks DC in [-20..10] (~lum 88..148), inner subject DC=-40.
+    List<byte> jpg = new List<byte> { 0xFF, 0xD8 };
+
+    // DQT: table 0, 8-bit, q[0]=16, rest=16
+    jpg.AddRange(new byte[] { 0xFF, 0xDB, 0x00, 0x43, 0x00 });
+    for (int i = 0; i < 64; i++) jpg.Add(16);
+
+    // SOF0: 8-bit, 64x64, 1 component (id=1, 1x1, quant=0)
+    jpg.AddRange(new byte[] { 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x40, 0x00, 0x40, 0x01, 0x01, 0x11, 0x00 });
+
+    // DHT DC table 0: len1->sym 0 (code 0), len2->sym 4 (10), len3->sym 5 (110), len4->sym 6 (1110), len5->sym 7 (11110)
+    byte[] dcCounts = new byte[] { 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    byte[] dcSyms = new byte[] { 0, 4, 5, 6, 7 };
+    int dcLen = 2 + 1 + 16 + dcSyms.Length;
+    jpg.AddRange(new byte[] { 0xFF, 0xC4, (byte)(dcLen >> 8), (byte)(dcLen & 0xFF), 0x00 });
+    jpg.AddRange(dcCounts);
+    jpg.AddRange(dcSyms);
+
+    // DHT AC table 0: len1->sym 0x00 EOB (code 0)
+    byte[] acCounts = new byte[] { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    byte[] acSyms = new byte[] { 0x00 };
+    int acLen = 2 + 1 + 16 + acSyms.Length;
+    jpg.AddRange(new byte[] { 0xFF, 0xC4, (byte)(acLen >> 8), (byte)(acLen & 0xFF), 0x10 });
+    jpg.AddRange(acCounts);
+    jpg.AddRange(acSyms);
+
+    // SOS: 1 component (id=1, DC=0 AC=0)
+    jpg.AddRange(new byte[] { 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00 });
+
+    int bitBuf = 0, bitCount = 0;
+    void WriteBits(int value, int nBits)
+    {
+        for (int i = nBits - 1; i >= 0; i--)
+        {
+            bitBuf = (bitBuf << 1) | ((value >> i) & 1);
+            bitCount++;
+            if (bitCount == 8)
+            {
+                byte b = (byte)bitBuf;
+                jpg.Add(b);
+                if (b == 0xFF) jpg.Add(0x00); // JPEG byte stuffing
+                bitBuf = 0;
+                bitCount = 0;
+            }
+        }
+    }
+
+    int prevDc = 0;
+    for (int by = 0; by < 8; by++)
+    {
+        for (int bx = 0; bx < 8; bx++)
+        {
+            bool isBorder = bx == 0 || bx == 7 || by == 0 || by == 7;
+            int targetDc = isBorder
+                ? (whiteBorder ? 63 : (-16 + ((bx + by) % 2) * 24))
+                : -40;
+            int diff = targetDc - prevDc;
+            prevDc = targetDc;
+
+            if (diff == 0)
+            {
+                WriteBits(0b0, 1); // sym 0
+            }
+            else
+            {
+                int abs = Math.Abs(diff);
+                int cat = abs < 16 ? 4 : (abs < 32 ? 5 : (abs < 64 ? 6 : 7));
+                if (cat == 4) WriteBits(0b10, 2);
+                else if (cat == 5) WriteBits(0b110, 3);
+                else if (cat == 6) WriteBits(0b1110, 4);
+                else WriteBits(0b11110, 5);
+
+                int enc = diff > 0 ? diff : diff + ((1 << cat) - 1);
+                WriteBits(enc, cat);
+            }
+
+            WriteBits(0b0, 1); // AC EOB
+        }
+    }
+
+    if (bitCount > 0)
+    {
+        byte b = (byte)((bitBuf << (8 - bitCount)) | ((1 << (8 - bitCount)) - 1));
+        jpg.Add(b);
+        if (b == 0xFF) jpg.Add(0x00);
+    }
+
+    jpg.AddRange(new byte[] { 0xFF, 0xD9 });
+    return jpg.ToArray();
 }
 
 static string FindRepoRoot()

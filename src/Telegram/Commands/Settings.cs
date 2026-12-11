@@ -35,7 +35,7 @@ public partial class CommandHandler
 
             if (lowerName == "searches.txt")
             {
-                string content = Encoding.UTF8.GetString(bytes);
+                string content = Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF');
                 string err = SearchList.ValidateContent(content);
                 if (err != "")
                 {
@@ -43,11 +43,23 @@ public partial class CommandHandler
                     return;
                 }
 
+                List<string> oldKeys = session.SearchList.GetKeysSnapshot();
                 string target = Path.Combine(session.DataDir, "searches.txt");
                 string tempPath = target + ".upload.tmp";
-                await File.WriteAllBytesAsync(tempPath, bytes);
+                await File.WriteAllTextAsync(tempPath, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
                 File.Move(tempPath, target, overwrite: true);
                 session.SearchList.Load();
+
+                foreach (string oldKey in oldKeys)
+                {
+                    if (!session.SearchList.ContainsKey(oldKey))
+                    {
+                        session.RemoveWatermark(oldKey);
+                        session.Scheduler.Remove(oldKey);
+                        session.Stats.Remove(oldKey);
+                        session.AutoPrices.RemoveOverride(oldKey);
+                    }
+                }
 
                 await session.Telegram.SendText(
                     $"✅ Restored <b>searches.txt</b> ({session.SearchList.Count} searches loaded)!",

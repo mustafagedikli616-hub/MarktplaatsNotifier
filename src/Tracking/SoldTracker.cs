@@ -11,6 +11,8 @@ public class SoldRecord
     public double Price { get; set; }
     public int MinutesOnline { get; set; }
     public bool WasAlerted { get; set; }
+    public bool Uncapped { get; set; }
+    public string VariantKey { get; set; } = "";
     public DateTime SoldAt { get; set; } = DateTime.Now;
 }
 
@@ -29,6 +31,8 @@ public class SoldTracker
         public string SearchKey { get; set; } = "";
         public int CategoryId { get; set; }
         public double Price { get; set; }
+        public bool Uncapped { get; set; }
+        public string VariantKey { get; set; } = "";
         public DateTime FirstSeen { get; set; }
         public DateTime LastSeen { get; set; }
     }
@@ -71,6 +75,13 @@ public class SoldTracker
                     {
                         if (!string.IsNullOrWhiteSpace(rec.Id) && rec.SoldAt >= cutoff)
                         {
+                            if (string.IsNullOrEmpty(rec.VariantKey) && !string.IsNullOrEmpty(rec.Title))
+                            {
+                                string baseQ = rec.SearchKey.Contains('|')
+                                    ? rec.SearchKey.Substring(0, rec.SearchKey.IndexOf('|'))
+                                    : rec.SearchKey;
+                                rec.VariantKey = VariantClassifier.Extract(rec.Title, baseQ)?.Key ?? "";
+                            }
                             soldRecords[rec.Id] = rec;
                         }
                     }
@@ -96,21 +107,27 @@ public class SoldTracker
         string? dir = Path.GetDirectoryName(filePath);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
         DateTime cutoff = DateTime.Now.AddDays(-KeepDays);
-        List<SoldRecord> keep = soldRecords.Values.Where(r => r.SoldAt >= cutoff).ToList();
+        List<string> expired = soldRecords.Where(kv => kv.Value.SoldAt < cutoff).Select(kv => kv.Key).ToList();
+        foreach (string id in expired)
+        {
+            soldRecords.Remove(id);
+        }
+        List<SoldRecord> keep = soldRecords.Values.ToList();
         string tmp = filePath + ".tmp";
         File.WriteAllText(tmp, JsonSerializer.Serialize(keep, JsonOptions));
         File.Move(tmp, filePath, overwrite: true);
     }
 
     // Observes a fresh page of Marktplaats listings for a scope (e.g. "cat:322" or "search:rtx 3070|322").
-    // Listings that disappear while their numeric ID is STILL newer than the oldest ID on the page
+    // Listings that disappear while their numeric ID is STILL newer than the oldest non-bumped ID on the page
     // didn't scroll off page 1 — they were removed/sold.
     public List<SoldRecord> ObserveBatch(
         string scopeKey,
         IReadOnlyList<Listing> ads,
         Func<Listing, string>? resolveSearchKey = null,
         Func<string, bool>? wasAlertedCheck = null,
-        DateTime? nowOverride = null)
+        DateTime? nowOverride = null,
+        bool uncapped = false)
     {
         List<SoldRecord> newlySold = new List<SoldRecord>();
         if (ads.Count < 3)
@@ -121,12 +138,19 @@ public class SoldTracker
         DateTime now = nowOverride ?? DateTime.Now;
         HashSet<string> currentIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         long minNumericId = long.MaxValue;
+        int nonBumpedNumericCount = 0;
 
         foreach (Listing ad in ads)
         {
+            if (ad.IsBumped)
+            {
+                continue;
+            }
+
             if (ad.Id.Length > 1 && ad.Id[0] == 'm' && long.TryParse(ad.Id.AsSpan(1), out long numId))
             {
                 currentIds.Add(ad.Id);
+                nonBumpedNumericCount++;
                 if (numId < minNumericId)
                 {
                     minNumericId = numId;
@@ -134,7 +158,7 @@ public class SoldTracker
             }
         }
 
-        if (minNumericId == long.MaxValue)
+        if (minNumericId == long.MaxValue || nonBumpedNumericCount < 3)
         {
             return newlySold;
         }
@@ -142,6 +166,18 @@ public class SoldTracker
         bool changed = false;
         lock (syncLock)
         {
+            // Prune stale idle windows (>2h without any tracked activity) so removed scopes don't leak memory
+            DateTime windowStaleCutoff = now.AddHours(-2);
+            List<string> staleScopes = activeWindows
+                .Where(kv => !kv.Key.Equals(scopeKey, StringComparison.OrdinalIgnoreCase) &&
+                             (kv.Value.Count == 0 || kv.Value.Values.All(t => t.LastSeen < windowStaleCutoff)))
+                .Select(kv => kv.Key)
+                .ToList();
+            foreach (string staleKey in staleScopes)
+            {
+                activeWindows.Remove(staleKey);
+            }
+
             if (!activeWindows.TryGetValue(scopeKey, out Dictionary<string, TrackedAd>? window))
             {
                 window = new Dictionary<string, TrackedAd>(StringComparer.OrdinalIgnoreCase);
@@ -180,6 +216,8 @@ public class SoldTracker
                             Price = tracked.Price,
                             MinutesOnline = mins,
                             WasAlerted = wasAlertedCheck?.Invoke(tracked.Id) ?? false,
+                            Uncapped = tracked.Uncapped,
+                            VariantKey = tracked.VariantKey,
                             SoldAt = now
                         };
                         soldRecords[rec.Id] = rec;
@@ -201,7 +239,18 @@ public class SoldTracker
 
             foreach (Listing ad in ads)
             {
-                if (ad.Price <= 0 || ad.Id.Length <= 1 || ad.Id[0] != 'm' || !long.TryParse(ad.Id.AsSpan(1), out long numId))
+                if (ad.IsBumped || ad.Price <= 0 || ad.Id.Length <= 1 || ad.Id[0] != 'm' || !long.TryParse(ad.Id.AsSpan(1), out long numId))
+                {
+                    continue;
+                }
+
+                // Skip ads known to be older than 60m so old deleted ads never look like <60m fast sales
+                if (ad.PostedAt != DateTime.MinValue && (now - ad.PostedAt).TotalMinutes > 60)
+                {
+                    continue;
+                }
+
+                if (Filters.IsNotForSale(ad.Title))
                 {
                     continue;
                 }
@@ -210,12 +259,33 @@ public class SoldTracker
                 {
                     existing.LastSeen = now;
                     existing.Price = ad.Price;
+                    if (uncapped)
+                    {
+                        existing.Uncapped = true;
+                    }
+                    if (VariantClassifier.IsAmbiguousKey(existing.VariantKey) && !string.IsNullOrEmpty(ad.Description))
+                    {
+                        string exBase = existing.SearchKey.Contains('|')
+                            ? existing.SearchKey.Substring(0, existing.SearchKey.IndexOf('|'))
+                            : existing.SearchKey;
+                        string newKey = VariantClassifier.Extract(ad.Title, exBase, ad.Description)?.Key ?? "";
+                        if (!VariantClassifier.IsAmbiguousKey(newKey))
+                        {
+                            existing.VariantKey = newKey;
+                        }
+                    }
                 }
                 else
                 {
                     string sKey = resolveSearchKey?.Invoke(ad) ?? "";
                     if (sKey != "")
                     {
+                        string baseQ = sKey.Contains('|') ? sKey.Substring(0, sKey.IndexOf('|')) : sKey;
+                        if (Filters.FindAccessoryWord(ad.Title, baseQ) != "")
+                        {
+                            continue;
+                        }
+
                         window[ad.Id] = new TrackedAd
                         {
                             Id = ad.Id,
@@ -224,6 +294,8 @@ public class SoldTracker
                             SearchKey = sKey,
                             CategoryId = ad.CategoryId,
                             Price = ad.Price,
+                            Uncapped = uncapped,
+                            VariantKey = VariantClassifier.Extract(ad.Title, baseQ, ad.Description)?.Key ?? "",
                             FirstSeen = ad.PostedAt != DateTime.MinValue && (now - ad.PostedAt).TotalMinutes is >= 0 and <= 60
                                 ? ad.PostedAt
                                 : now,
@@ -256,7 +328,12 @@ public class SoldTracker
         return newlySold;
     }
 
-    public List<double> GetRecentSoldPrices(string searchKey, int subCategory = 0, int days = 30)
+    public List<double> GetRecentSoldPrices(
+        string searchKey,
+        int subCategory = 0,
+        int days = 30,
+        bool uncappedOnly = false,
+        string? variantKey = null)
     {
         string baseQuery = searchKey.Contains('|')
             ? searchKey.Substring(0, searchKey.IndexOf('|'))
@@ -273,6 +350,11 @@ public class SoldTracker
                     continue;
                 }
 
+                if (uncappedOnly && !rec.Uncapped)
+                {
+                    continue;
+                }
+
                 if (subCategory > 0 && rec.CategoryId != subCategory)
                 {
                     continue;
@@ -280,10 +362,18 @@ public class SoldTracker
 
                 bool match = rec.SearchKey.Equals(searchKey, StringComparison.OrdinalIgnoreCase) ||
                              rec.SearchKey.Equals(baseQuery, StringComparison.OrdinalIgnoreCase);
-                if (match)
+                if (!match)
                 {
-                    prices.Add(rec.Price);
+                    continue;
                 }
+
+                if (!string.IsNullOrEmpty(variantKey) &&
+                    !rec.VariantKey.Equals(variantKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                prices.Add(rec.Price);
             }
 
             return prices;
@@ -311,7 +401,7 @@ public class SoldTracker
         DateTime cutoff = DateTime.Now.AddDays(-days);
 
         List<int> minutesCat = new List<int>();
-        List<int> minutesAll = new List<int>();
+        List<int> minutesUntyped = new List<int>();
         lock (syncLock)
         {
             foreach (SoldRecord rec in soldRecords.Values)
@@ -330,15 +420,27 @@ public class SoldTracker
                     continue;
                 }
 
-                minutesAll.Add(rec.MinutesOnline);
-                if (categoryId > 0 && rec.CategoryId == categoryId)
+                if (categoryId > 0)
                 {
-                    minutesCat.Add(rec.MinutesOnline);
+                    if (rec.CategoryId == categoryId)
+                    {
+                        minutesCat.Add(rec.MinutesOnline);
+                    }
+                    else if (rec.CategoryId == 0)
+                    {
+                        minutesUntyped.Add(rec.MinutesOnline);
+                    }
+                }
+                else
+                {
+                    minutesUntyped.Add(rec.MinutesOnline);
                 }
             }
         }
 
-        List<int> picked = minutesCat.Count >= 3 ? minutesCat : minutesAll;
+        List<int> picked = categoryId > 0
+            ? (minutesCat.Count >= 3 ? minutesCat : minutesCat.Concat(minutesUntyped).ToList())
+            : minutesUntyped;
         if (picked.Count >= 3)
         {
             picked.Sort();

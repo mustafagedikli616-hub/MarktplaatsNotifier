@@ -11,9 +11,16 @@ public class CoolblueSource : IListingSource
 {
     public string Name => "Coolblue Tweedekans";
     public bool IsEnabledFor(BotSettings settings) => settings.EnableCoolblue;
-    public string HealthSummary => DateTime.Now < blockedUntil
-        ? $"paused until {blockedUntil:HH:mm}"
-        : (Throttler?.IsCoolingDown(Name) == true ? "throttled" : "OK");
+    public string HealthSummary
+    {
+        get
+        {
+            DateTime blockedUtc;
+            lock (stateLock) { blockedUtc = blockedUntilUtc; }
+            if (DateTime.UtcNow < blockedUtc) return $"paused until {blockedUtc.ToLocalTime():HH:mm}";
+            return Throttler?.IsCoolingDown(Name) == true ? "throttled" : "OK";
+        }
+    }
 
     public ParserHealthMonitor? Health { get; set; }
     public DomainThrottler? Throttler { get; set; }
@@ -37,9 +44,9 @@ public class CoolblueSource : IListingSource
         @"https://www\.coolblue\.nl/product-tweedekans/(\d+)/(\d+)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
-    // Dutch prices: matches "1.299,-", "1299,-", and "219,- 198,-" without splitting 4-digit no-dot prices into 129 + 9
+    // Dutch prices: matches "Nieuwprijs 1.299,- 899,-" or "Nieuwprijs 219,- 198,95" requiring decimal/dash suffix on both prices so specs like "144 Hz" / "128 GB" can never match
     private static readonly Regex NieuwprijsRegex = new Regex(
-        @"Nieuwprijs\s*(\d{1,3}(?:\.\d{3})+|\d{1,5})(?![\d.])\s*(?:,\s*-|,(\d{2}))?\s*(\d{1,3}(?:\.\d{3})+|\d{1,5})(?![\d.])\s*(?:,\s*-|,(\d{2}))?",
+        @"Nieuwprijs\s*€?\s*(\d{1,3}(?:\.\d{3})+|\d{1,5})(?![\d.])\s*(?:,\s*-|,(\d{2}))\s*€?\s*(\d{1,3}(?:\.\d{3})+|\d{1,5})(?![\d.])\s*(?:,\s*-|,(\d{2}))(?!\s*(?:hz|gb|tb|inch|w|mah)\b)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly Regex ConditionRegex = new Regex(
@@ -50,8 +57,9 @@ public class CoolblueSource : IListingSource
     private static readonly Regex HtmlTags = new Regex("<[^>]+>", RegexOptions.Compiled);
     private static readonly Regex Whitespace = new Regex(@"\s+", RegexOptions.Compiled);
 
-    private DateTime lastFetch = DateTime.MinValue;
-    private DateTime blockedUntil = DateTime.MinValue;
+    private readonly object stateLock = new object();
+    private DateTime lastFetchUtc = DateTime.MinValue;
+    private DateTime blockedUntilUtc = DateTime.MinValue;
     private int nextCategoryIndex = 0;
     private readonly Dictionary<string, HashSet<string>> seenPerCategory = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
 
@@ -61,12 +69,15 @@ public class CoolblueSource : IListingSource
         TimeSpan effectiveInterval = Throttler != null
             ? TimeSpan.FromMilliseconds(Math.Max(interval.TotalMilliseconds, Throttler.GetDelayMs(Name)))
             : interval;
-        if (DateTime.Now < blockedUntil || Throttler?.IsCoolingDown(Name) == true || DateTime.Now - lastFetch < effectiveInterval)
+        DateTime nowUtc = DateTime.UtcNow;
+        lock (stateLock)
         {
-            return empty;
+            if (nowUtc < blockedUntilUtc || Throttler?.IsCoolingDown(Name) == true || nowUtc - lastFetchUtc < effectiveInterval)
+            {
+                return empty;
+            }
+            lastFetchUtc = nowUtc;
         }
-
-        lastFetch = DateTime.Now;
         string url = CategoryUrls[nextCategoryIndex % CategoryUrls.Length];
         nextCategoryIndex = (nextCategoryIndex + 1) % CategoryUrls.Length;
 
@@ -83,7 +94,7 @@ public class CoolblueSource : IListingSource
             if (resp.StatusCode == HttpStatusCode.Forbidden || resp.StatusCode == HttpStatusCode.TooManyRequests)
             {
                 Throttler?.RecordFailure(Name, (int)resp.StatusCode);
-                blockedUntil = DateTime.Now.AddMinutes(30);
+                lock (stateLock) { blockedUntilUtc = DateTime.UtcNow.AddMinutes(30); }
                 BotLog.Write($"Coolblue Tweedekans returned {(int)resp.StatusCode}: pausing Coolblue checks for 30 min.");
                 return empty;
             }
@@ -101,6 +112,10 @@ public class CoolblueSource : IListingSource
 
             if (!seenPerCategory.TryGetValue(url, out HashSet<string>? seen))
             {
+                if (parsed.Count == 0)
+                {
+                    return empty;
+                }
                 seen = new HashSet<string>(parsed.Select(a => a.Id));
                 seenPerCategory[url] = seen;
                 BotLog.Write($"Coolblue Tweedekans ({url.Split('/').Last()}): baseline remembered ({parsed.Count} offers).");
@@ -178,7 +193,8 @@ public class CoolblueSource : IListingSource
                     string img = "";
                     if (item.TryGetProperty("image", out JsonElement imgEl))
                     {
-                        if (imgEl.ValueKind == JsonValueKind.Array && imgEl.GetArrayLength() > 0)
+                        if (imgEl.ValueKind == JsonValueKind.Array && imgEl.GetArrayLength() > 0 &&
+                            imgEl[0].ValueKind == JsonValueKind.String)
                         {
                             img = imgEl[0].GetString() ?? "";
                         }
@@ -191,20 +207,26 @@ public class CoolblueSource : IListingSource
                     double retailPrice = 0;
                     if (item.TryGetProperty("offers", out JsonElement offersEl))
                     {
-                        if (offersEl.TryGetProperty("price", out JsonElement pEl))
+                        JsonElement offerObj = offersEl.ValueKind == JsonValueKind.Array && offersEl.GetArrayLength() > 0
+                            ? offersEl[0]
+                            : offersEl;
+                        if (offerObj.ValueKind == JsonValueKind.Object)
                         {
-                            if (pEl.ValueKind == JsonValueKind.Number)
+                            if (offerObj.TryGetProperty("price", out JsonElement pEl))
                             {
-                                retailPrice = pEl.GetDouble();
+                                if (pEl.ValueKind == JsonValueKind.Number && pEl.TryGetDouble(out double numP))
+                                {
+                                    retailPrice = numP;
+                                }
+                                else if (pEl.ValueKind == JsonValueKind.String)
+                                {
+                                    AdaptiveHtmlExtractor.TryParseFlexiblePrice(pEl.GetString(), out retailPrice);
+                                }
                             }
-                            else if (pEl.ValueKind == JsonValueKind.String)
+                            if (itemUrl == "" && offerObj.TryGetProperty("url", out JsonElement ouEl) && ouEl.ValueKind == JsonValueKind.String)
                             {
-                                double.TryParse(pEl.GetString(), NumberStyles.Any, CultureInfo.InvariantCulture, out retailPrice);
+                                itemUrl = (ouEl.GetString() ?? "").Trim();
                             }
-                        }
-                        if (itemUrl == "" && offersEl.TryGetProperty("url", out JsonElement ouEl))
-                        {
-                            itemUrl = (ouEl.GetString() ?? "").Trim();
                         }
                     }
 
@@ -350,26 +372,23 @@ public class CoolblueSource : IListingSource
         return ads;
     }
 
-    // Strict price-error filter: only alert when Coolblue Tweedekans is way below max price (<=65%, max €200),
-    // at least 40% below Nieuwprijs, and not an obvious parse glitch (<10% of retail, or <€20 on >€200 items).
+    // Strict price-error filter: only alert when Coolblue Tweedekans has a verified Nieuwprijs discount >= 40%,
+    // is way below max price (<=65%, max €200), and is not an obvious parse glitch (<10% of retail, or <€20 on >€200 items).
     public static bool IsPriceErrorDeal(Listing ad, int ruleMaxPrice)
     {
-        if (ad.UsedFallbackParse || ad.Price <= 0 || ruleMaxPrice <= 0)
+        if (ad.UsedFallbackParse || ad.Price <= 0 || ruleMaxPrice <= 0 || ad.OldPrice <= ad.Price)
         {
             return false;
         }
 
-        if (ad.OldPrice > 0)
+        if (ad.Price < ad.OldPrice * 0.10)
         {
-            if (ad.Price < ad.OldPrice * 0.10)
-            {
-                return false;
-            }
+            return false;
+        }
 
-            if (ad.OldPrice > 200 && ad.Price < 20)
-            {
-                return false;
-            }
+        if (ad.OldPrice > 200 && ad.Price < 20)
+        {
+            return false;
         }
 
         double strictCap = Math.Min(ruleMaxPrice * 0.65, 200.0);
@@ -378,16 +397,8 @@ public class CoolblueSource : IListingSource
             return false;
         }
 
-        if (ad.OldPrice > 0)
-        {
-            double discountPct = (ad.OldPrice - ad.Price) / ad.OldPrice;
-            if (discountPct < 0.40)
-            {
-                return false;
-            }
-        }
-
-        return true;
+        double discountPct = (ad.OldPrice - ad.Price) / ad.OldPrice;
+        return discountPct >= 0.40;
     }
 
     private static double ParseEuroParts(string eurosStr, string centsStr)

@@ -45,7 +45,7 @@ public class Telegram
         return new { text, url };
     }
 
-    public static string ListingButtons(string fullUrl, string itemId, bool watching, bool dutch = false, string source = "Marktplaats")
+    public static string ListingButtons(string fullUrl, string itemId, bool watching, bool dutch = false, string source = "Marktplaats", bool isAuction = false)
     {
         string openLabel = source.ToLowerInvariant() switch
         {
@@ -58,6 +58,7 @@ public class Telegram
         };
 
         bool isMarktplaats = source.Equals("Marktplaats", StringComparison.OrdinalIgnoreCase);
+        bool isRetailOutlet = source.Equals("Coolblue Tweedekans", StringComparison.OrdinalIgnoreCase);
         if (string.IsNullOrWhiteSpace(itemId) || Encoding.UTF8.GetByteCount(itemId) > 50)
         {
             return InlineKeyboard(new[]
@@ -66,12 +67,14 @@ public class Telegram
             });
         }
 
-        object[] feedbackRow = new[]
+        List<object> feedbackButtons = new List<object>();
+        if (!isRetailOutlet && !isAuction)
         {
-            CallbackButton(dutch ? "💬 Bericht" : "💬 Copy msg", $"msg:{itemId}"),
-            CallbackButton(dutch ? "👍 Goed" : "👍 Good", $"fb:good:{itemId}"),
-            CallbackButton(dutch ? "👎 Rommel" : "👎 Junk", $"fb:bad:{itemId}")
-        };
+            feedbackButtons.Add(CallbackButton(dutch ? "💬 Bericht" : "💬 Copy msg", $"msg:{itemId}"));
+        }
+        feedbackButtons.Add(CallbackButton(dutch ? "👍 Goed" : "👍 Good", $"fb:good:{itemId}"));
+        feedbackButtons.Add(CallbackButton(dutch ? "👎 Rommel" : "👎 Junk", $"fb:bad:{itemId}"));
+        object[] feedbackRow = feedbackButtons.ToArray();
 
         if (!isMarktplaats)
         {
@@ -120,7 +123,7 @@ public class Telegram
 
     public async Task SendText(string text, string replyMarkup = "", string parseMode = "", bool silent = false)
     {
-        List<string> chunks = SplitIntoChunks(text, MaxMessageLength);
+        List<string> chunks = SplitIntoChunks(text, MaxMessageLength, isHtml: parseMode.Equals("HTML", StringComparison.OrdinalIgnoreCase));
         for (int i = 0; i < chunks.Count; i++)
         {
             Dictionary<string, string> fields = new Dictionary<string, string>
@@ -150,20 +153,39 @@ public class Telegram
 
     public async Task SendDocument(byte[] fileBytes, string fileName, string caption = "")
     {
-        using MultipartFormDataContent form = new MultipartFormDataContent();
-        form.Add(new StringContent(chatId), "chat_id");
-        if (caption != "")
+        string mediaType = fileName.EndsWith(".txt", StringComparison.OrdinalIgnoreCase)
+            ? "text/plain"
+            : "application/zip";
+        for (int attempt = 0; attempt < 3; attempt++)
         {
-            form.Add(new StringContent(caption), "caption");
+            using MultipartFormDataContent form = new MultipartFormDataContent();
+            form.Add(new StringContent(chatId), "chat_id");
+            if (caption != "")
+            {
+                form.Add(new StringContent(caption), "caption");
+            }
+
+            ByteArrayContent fileContent = new ByteArrayContent(fileBytes);
+            fileContent.Headers.ContentType = new MediaTypeHeaderValue(mediaType);
+            form.Add(fileContent, "document", fileName);
+
+            using HttpResponseMessage response =
+                await pollClient.PostAsync($"https://api.telegram.org/bot{token}/sendDocument", form);
+            if (response.StatusCode == HttpStatusCode.TooManyRequests && attempt < 2)
+            {
+                string body = await response.Content.ReadAsStringAsync();
+                int retryAfter = ExtractRetryAfterSeconds(body);
+                await Task.Delay(TimeSpan.FromSeconds(retryAfter));
+                continue;
+            }
+
+            if (!response.IsSuccessStatusCode)
+            {
+                string errBody = await response.Content.ReadAsStringAsync();
+                throw new HttpRequestException($"Telegram sendDocument HTTP {(int)response.StatusCode}: {ExtractErrorDescription(errBody)}");
+            }
+            return;
         }
-
-        ByteArrayContent fileContent = new ByteArrayContent(fileBytes);
-        fileContent.Headers.ContentType = new MediaTypeHeaderValue("application/zip");
-        form.Add(fileContent, "document", fileName);
-
-        using HttpResponseMessage response =
-            await client.PostAsync($"https://api.telegram.org/bot{token}/sendDocument", form);
-        response.EnsureSuccessStatusCode();
     }
 
     public async Task<byte[]?> DownloadFileAsync(string fileId)
@@ -185,11 +207,24 @@ public class Telegram
             return null;
         }
 
-        return await client.GetByteArrayAsync($"https://api.telegram.org/file/bot{token}/{filePath}");
+        return await pollClient.GetByteArrayAsync($"https://api.telegram.org/file/bot{token}/{filePath}");
     }
 
     public async Task EditMessage(long messageId, string text, string replyMarkup = "", string parseMode = "")
     {
+        if (text.Length > MaxMessageLength)
+        {
+            if (parseMode.Equals("HTML", StringComparison.OrdinalIgnoreCase))
+            {
+                text = SafeTruncate(WebUtility.HtmlDecode(HtmlTags.Replace(text, "")), MaxMessageLength - 4);
+                parseMode = "";
+            }
+            else
+            {
+                text = SafeTruncate(text, MaxMessageLength - 4);
+            }
+        }
+
         Dictionary<string, string> fields = new Dictionary<string, string>
         {
             ["chat_id"] = chatId,
@@ -211,8 +246,12 @@ public class Telegram
         {
             await PostAsync("editMessageText", fields);
         }
-        catch (HttpRequestException)
+        catch (HttpRequestException ex)
         {
+            if (!ex.Message.Contains("message is not modified", StringComparison.OrdinalIgnoreCase))
+            {
+                BotLog.Write($"Telegram editMessageText failed: {ex.Message}");
+            }
         }
     }
 
@@ -239,8 +278,12 @@ public class Telegram
         {
             await PostAsync("editMessageCaption", fields);
         }
-        catch (HttpRequestException)
+        catch (HttpRequestException ex)
         {
+            if (!ex.Message.Contains("message is not modified", StringComparison.OrdinalIgnoreCase))
+            {
+                BotLog.Write($"Telegram editMessageCaption failed: {ex.Message}");
+            }
         }
     }
 
@@ -275,8 +318,12 @@ public class Telegram
         {
             await PostAsync("editMessageReplyMarkup", fields);
         }
-        catch (HttpRequestException)
+        catch (HttpRequestException ex)
         {
+            if (!ex.Message.Contains("message is not modified", StringComparison.OrdinalIgnoreCase))
+            {
+                BotLog.Write($"Telegram editMessageReplyMarkup failed: {ex.Message}");
+            }
         }
     }
 
@@ -306,6 +353,18 @@ public class Telegram
         return result.MessageId;
     }
 
+    // MAYBE (and non-auto-skipped SKIP) alerts arrive silently 24/7; other normal alerts only go silent at night.
+    public static bool ShouldSendSilently(Listing ad, bool night, string alert)
+    {
+        if (ad.AiVerdict.Equals("MAYBE", StringComparison.OrdinalIgnoreCase) ||
+            ad.AiVerdict.Equals("SKIP", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return night && alert == "";
+    }
+
     public async Task<(long MessageId, bool IsPhoto)> SendListingDetailed(
         Listing ad,
         bool night,
@@ -316,9 +375,9 @@ public class Telegram
     {
         string message = BuildListingMessageBody(ad, alert, dutch, aiPending);
         string fullUrl = FullListingUrl(ad);
-        string replyMarkup = ListingButtons(fullUrl, ad.Id, isWatched, dutch, ad.Source);
+        string replyMarkup = ListingButtons(fullUrl, ad.Id, isWatched, dutch, ad.Source, ad.IsAuction);
 
-        bool silent = night && alert == "";
+        bool silent = ShouldSendSilently(ad, night, alert);
         string photoCaption = message;
         if (ad.Photo != "" && PlainTextLength(photoCaption) > MaxCaptionLength)
         {
@@ -327,6 +386,10 @@ public class Telegram
         if (ad.Photo != "" && PlainTextLength(photoCaption) > MaxCaptionLength)
         {
             photoCaption = BuildListingMessageBody(ad, alert, dutch, aiPending, maxDescriptionLength: 0);
+        }
+        if (ad.Photo != "" && PlainTextLength(photoCaption) > MaxCaptionLength)
+        {
+            photoCaption = BuildListingMessageBody(ad, alert, dutch, aiPending, maxDescriptionLength: 0, compact: true);
         }
 
         if (ad.Photo != "" && PlainTextLength(photoCaption) <= MaxCaptionLength)
@@ -355,13 +418,23 @@ public class Telegram
             }
         }
 
+        string textParseMode = "HTML";
+        if (PlainTextLength(message) > MaxMessageLength)
+        {
+            message = SafeTruncate(WebUtility.HtmlDecode(HtmlTags.Replace(message, "")), MaxMessageLength - 4);
+            textParseMode = "";
+        }
+
         Dictionary<string, string> textFields = new Dictionary<string, string>
         {
             ["chat_id"] = chatId,
             ["text"] = message,
-            ["parse_mode"] = "HTML",
             ["reply_markup"] = replyMarkup
         };
+        if (textParseMode != "")
+        {
+            textFields["parse_mode"] = textParseMode;
+        }
         if (silent)
         {
             textFields["disable_notification"] = "true";
@@ -385,7 +458,7 @@ public class Telegram
         }
 
         string fullUrl = FullListingUrl(ad);
-        string replyMarkup = ListingButtons(fullUrl, ad.Id, isWatched, dutch, ad.Source);
+        string replyMarkup = ListingButtons(fullUrl, ad.Id, isWatched, dutch, ad.Source, ad.IsAuction);
         string message = BuildListingMessageBody(ad, alert, dutch, aiPending: false);
 
         if (isPhotoMessage)
@@ -398,6 +471,10 @@ public class Telegram
             if (PlainTextLength(message) > MaxCaptionLength)
             {
                 message = BuildListingMessageBody(ad, alert, dutch, aiPending: false, maxDescriptionLength: 0);
+            }
+            if (PlainTextLength(message) > MaxCaptionLength)
+            {
+                message = BuildListingMessageBody(ad, alert, dutch, aiPending: false, maxDescriptionLength: 0, compact: true);
             }
             if (PlainTextLength(message) > MaxCaptionLength)
             {
@@ -417,7 +494,8 @@ public class Telegram
         string alert,
         bool dutch,
         bool aiPending = false,
-        int maxDescriptionLength = 150)
+        int maxDescriptionLength = 150,
+        bool compact = false)
     {
         string place = ad.City;
         if (ad.DistanceKm >= 0)
@@ -471,7 +549,15 @@ public class Telegram
                 : $"⚠️ <b>Fallback parse{note}</b> — verify price on site\n");
         }
 
-        if (ad.Price > 0 && ad.TypicalPrice > 0 && !ad.UsedFallbackParse && !ad.LikelyBusiness &&
+        if (ad.IsStockPhoto)
+        {
+            string stockDetail = ad.StockPhotoWarning != "" ? $" ({Encode(ad.StockPhotoWarning)})" : "";
+            sb.Append(dutch
+                ? $"🖼️ <b>Stock/catalogusfoto{stockDetail}</b> — vraag om echte foto's\n"
+                : $"🖼️ <b>Stock/catalog photo{stockDetail}</b> — ask for real photos\n");
+        }
+
+        if (ad.Price > 0 && ad.TypicalPrice > 0 && !ad.IsAuction && !ad.IsStockPhoto && !ad.UsedFallbackParse && !ad.LikelyBusiness &&
             ad.SellerType != "TRADER" && !Filters.IsRiskyNewAccount(ad) && !ad.CrossSellerRepost &&
             !isCheckSellerAlert && !Filters.IsTooGoodToBeTrue(ad))
         {
@@ -551,21 +637,49 @@ public class Telegram
         {
             int difference = (int)Math.Round((ad.Price - ad.TypicalPrice) / ad.TypicalPrice * 100);
             string compared = difference <= 0 ? $"{-difference}% under" : $"{difference}% over";
-            sb.Append($"📊 Typical {Listing.FormatEuro(ad.TypicalPrice)} ({ad.TypicalCount} similar listings) · {compared}\n");
+            string poolDesc = ad.TypicalVariantLabel != ""
+                ? $"{Encode(ad.TypicalVariantLabel)}, {ad.TypicalCount} ads"
+                : $"{ad.TypicalCount} similar listings";
+            string maxBuyTag = ad.ComputedMaxBuy > 0 ? $" · 🎯 Max buy {Listing.FormatEuro(ad.ComputedMaxBuy)}" : "";
+            sb.Append($"📊 Typical {Listing.FormatEuro(ad.TypicalPrice)} ({poolDesc}) · {compared}{maxBuyTag}\n");
         }
 
         if (ad.EstimatedProfit.HasValue)
         {
-            string shipNote = ad.EstimatedShipping > 0 ? $" − {Listing.FormatEuro(ad.EstimatedShipping)} ship" : "";
-            sb.Append($"💵 Est. profit: <b>{FlipTracker.FormatSignedEuro(ad.EstimatedProfit.Value)}</b> (85% typical{shipNote})\n");
+            bool ebayShipIncluded = ad.Source.Equals("eBay.de", StringComparison.OrdinalIgnoreCase);
+            string shipNote = !ebayShipIncluded && ad.EstimatedShipping > 0 ? $" − {Listing.FormatEuro(ad.EstimatedShipping)} ship" : "";
+            string repairNote = ad.EstimatedRepairCost > 0 ? $" − {Listing.FormatEuro(ad.EstimatedRepairCost)} repair" : "";
+            sb.Append($"💵 Est. profit: <b>{FlipTracker.FormatSignedEuro(ad.EstimatedProfit.Value)}</b> (85% typical{shipNote}{repairNote})\n");
+        }
+        else if (ad.EstimatedRepairCost > 0)
+        {
+            string repairDetail = ad.RepairCostSummary != "" ? $" ({Encode(ad.RepairCostSummary)})" : "";
+            sb.Append($"🔧 Repair reserve: <b>−{Listing.FormatEuro(ad.EstimatedRepairCost)}</b>{repairDetail}\n");
         }
 
-        if (ad.LiquidityNote != "")
+        if (ad.BatteryHealthPct > 0)
+        {
+            if (ad.BatteryHealthPct < 80)
+            {
+                string penNote = ad.BatteryPenalty > 0 ? $" · −{Listing.FormatEuro(ad.BatteryPenalty)} reserve" : "";
+                sb.Append(dutch
+                    ? $"🔋 <b>Accu: {ad.BatteryHealthPct}%</b> (onder 80%{penNote})\n"
+                    : $"🔋 <b>Battery: {ad.BatteryHealthPct}%</b> (under 80%{penNote})\n");
+            }
+            else
+            {
+                sb.Append(dutch
+                    ? $"🔋 Accu: {ad.BatteryHealthPct}%\n"
+                    : $"🔋 Battery: {ad.BatteryHealthPct}%\n");
+            }
+        }
+
+        if (!compact && ad.LiquidityNote != "")
         {
             sb.Append($"{Encode(ad.LiquidityNote)}\n");
         }
 
-        if (ad.RepostInfo != "")
+        if (!compact && ad.RepostInfo != "")
         {
             string icon = ad.CrossSellerRepost ? "⚠️ <b>REPOST:</b> " : "🔁 ";
             sb.Append($"{icon}{Encode(ad.RepostInfo)}\n");
@@ -686,13 +800,18 @@ public class Telegram
             sb.Append(dutch ? "🤖 <i>⚡ AI beoordeelt...</i>\n" : "🤖 <i>⚡ Grading with AI...</i>\n");
         }
 
-        if (ad.Hint != "")
+        if (!compact && ad.Hint != "")
         {
             sb.Append($"{Encode(ad.Hint)}\n");
             if (ad.HintQuestion != "")
             {
                 sb.Append($"💬 Ask: <code>{Encode(ad.HintQuestion)}</code>\n");
             }
+        }
+
+        if (!compact && ad.RedFlagLine != "")
+        {
+            sb.Append($"🚩 <b>Check:</b> {Encode(ad.RedFlagLine)}\n");
         }
 
         sb.Append($"🔍 via: {Encode(ad.MatchedSearch)}");
@@ -759,10 +878,37 @@ public class Telegram
         return dutch ? "zojuist gespot" : "posted: just spotted";
     }
 
-    private static string FullListingUrl(Listing ad) =>
-        ad.Link.StartsWith("http", StringComparison.OrdinalIgnoreCase)
-            ? ad.Link
-            : "https://www.marktplaats.nl" + ad.Link;
+    public static string FullListingUrl(Listing ad)
+    {
+        string raw = (ad.Link ?? "").Trim();
+        if (raw == "")
+        {
+            return "https://www.marktplaats.nl";
+        }
+
+        if (raw.StartsWith("//", StringComparison.Ordinal))
+        {
+            raw = "https:" + raw;
+        }
+
+        if (Uri.TryCreate(raw, UriKind.Absolute, out Uri? abs) &&
+            (abs.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
+             abs.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)))
+        {
+            return abs.AbsoluteUri;
+        }
+
+        string baseHost = ad.Source.ToLowerInvariant() switch
+        {
+            "2dehands.be" => "https://www.2dehands.be",
+            "tweakers" => "https://tweakers.net",
+            "coolblue tweedekans" => "https://www.coolblue.nl",
+            "vinted" => "https://www.vinted.nl",
+            "ebay.de" => "https://www.ebay.de",
+            _ => "https://www.marktplaats.nl"
+        };
+        return raw.StartsWith("/", StringComparison.Ordinal) ? baseHost + raw : baseHost + "/" + raw;
+    }
 
     private static int PlainTextLength(string html) =>
         WebUtility.HtmlDecode(HtmlTags.Replace(html, "")).Length;
@@ -796,20 +942,45 @@ public class Telegram
             using HttpResponseMessage response =
                 await targetClient.PostAsync($"https://api.telegram.org/bot{token}/{method}", content);
 
+            string body = await response.Content.ReadAsStringAsync();
             if (response.StatusCode == HttpStatusCode.TooManyRequests && attempt < 2)
             {
-                string body = await response.Content.ReadAsStringAsync();
                 int retryAfter = ExtractRetryAfterSeconds(body);
                 BotLog.Write($"Telegram 429 on {method}: waiting {retryAfter}s before retrying...");
                 await Task.Delay(TimeSpan.FromSeconds(retryAfter));
                 continue;
             }
 
-            response.EnsureSuccessStatusCode();
-            return await response.Content.ReadAsStringAsync();
+            if (!response.IsSuccessStatusCode)
+            {
+                throw new HttpRequestException(
+                    $"Telegram {method} HTTP {(int)response.StatusCode}: {ExtractErrorDescription(body)}",
+                    null,
+                    response.StatusCode);
+            }
+
+            return body;
         }
 
         throw new HttpRequestException($"Telegram {method} failed after retries.");
+    }
+
+    private static string ExtractErrorDescription(string body)
+    {
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(body);
+            if (doc.RootElement.TryGetProperty("description", out JsonElement descEl) &&
+                descEl.ValueKind == JsonValueKind.String)
+            {
+                return descEl.GetString() ?? body;
+            }
+        }
+        catch
+        {
+        }
+
+        return body.Length > 200 ? body.Substring(0, 200) : body;
     }
 
     private static int ExtractRetryAfterSeconds(string json)
@@ -850,7 +1021,7 @@ public class Telegram
         return text.Substring(0, cut) + "...";
     }
 
-    private static List<string> SplitIntoChunks(string text, int maxLength)
+    private static List<string> SplitIntoChunks(string text, int maxLength, bool isHtml = false)
     {
         List<string> chunks = new List<string>();
         if (text.Length <= maxLength)
@@ -873,6 +1044,26 @@ public class Telegram
             if (cut <= start)
             {
                 cut = start + maxLength;
+                if (isHtml)
+                {
+                    // Avoid splitting mid-HTML tag or entity
+                    int lastLt = text.LastIndexOf('<', cut - 1, Math.Min(cut - start, 80));
+                    int lastGt = text.LastIndexOf('>', cut - 1, Math.Min(cut - start, 80));
+                    if (lastLt > start && lastLt > lastGt)
+                    {
+                        cut = lastLt;
+                    }
+                }
+            }
+
+            if (cut > start && cut < text.Length && char.IsHighSurrogate(text[cut - 1]))
+            {
+                cut--;
+            }
+
+            if (cut <= start)
+            {
+                cut = Math.Min(text.Length, start + maxLength);
             }
 
             chunks.Add(text.Substring(start, cut - start));

@@ -61,7 +61,7 @@ public static class CrashReporter
         }
     }
 
-    public static string? ConsumePendingCrashHtml(string dataDir)
+    public static string? PeekPendingCrashHtml(string dataDir)
     {
         string pendingPath = Path.Combine(dataDir, "pending_crash.json");
         try
@@ -75,7 +75,6 @@ public static class CrashReporter
                 }
 
                 string json = File.ReadAllText(pendingPath);
-                File.Delete(pendingPath);
                 info = JsonSerializer.Deserialize<CrashInfo>(json);
             }
 
@@ -84,10 +83,16 @@ public static class CrashReporter
                 return null;
             }
 
+            string msgText = info.Message ?? "";
+            if (msgText.Length > 1500)
+            {
+                msgText = msgText.Substring(0, 1500) + "…";
+            }
+
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("💥 <b>Bot restarted after a crash</b>");
             sb.AppendLine($"🕒 {info.OccurredAt:yyyy-MM-dd HH:mm:ss} ({System.Net.WebUtility.HtmlEncode(info.Source)})");
-            sb.AppendLine($"❌ <code>{System.Net.WebUtility.HtmlEncode(info.ExceptionType)}</code>: {System.Net.WebUtility.HtmlEncode(info.Message)}");
+            sb.AppendLine($"❌ <code>{System.Net.WebUtility.HtmlEncode(info.ExceptionType)}</code>: {System.Net.WebUtility.HtmlEncode(msgText)}");
             if (!string.IsNullOrWhiteSpace(info.Location))
             {
                 sb.AppendLine($"📍 <code>{System.Net.WebUtility.HtmlEncode(info.Location)}</code>");
@@ -99,6 +104,34 @@ public static class CrashReporter
         {
             return null;
         }
+    }
+
+    public static void ClearPendingCrash(string dataDir)
+    {
+        string pendingPath = Path.Combine(dataDir, "pending_crash.json");
+        try
+        {
+            lock (FileLock)
+            {
+                if (File.Exists(pendingPath))
+                {
+                    File.Delete(pendingPath);
+                }
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    public static string? ConsumePendingCrashHtml(string dataDir)
+    {
+        string? html = PeekPendingCrashHtml(dataDir);
+        if (html != null)
+        {
+            ClearPendingCrash(dataDir);
+        }
+        return html;
     }
 
     public static string ExtractLocation(Exception ex)

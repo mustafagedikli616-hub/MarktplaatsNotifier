@@ -9,9 +9,20 @@ public class TweedehandsSource : IListingSource
 {
     public string Name => "2dehands.be";
     public bool IsEnabledFor(BotSettings settings) => settings.EnableTweedehands;
-    public string HealthSummary => DateTime.Now < blockedUntil
-        ? $"paused until {blockedUntil:HH:mm}"
-        : (Throttler?.IsCoolingDown(Name) == true ? "throttled" : "OK");
+    public string HealthSummary
+    {
+        get
+        {
+            DateTime untilUtc;
+            lock (stateLock)
+            {
+                untilUtc = blockedUntilUtc;
+            }
+            return DateTime.UtcNow < untilUtc
+                ? $"paused until {untilUtc.ToLocalTime():HH:mm}"
+                : (Throttler?.IsCoolingDown(Name) == true ? "throttled" : "OK");
+        }
+    }
 
     public ParserHealthMonitor? Health { get; set; }
     public DomainThrottler? Throttler { get; set; }
@@ -29,9 +40,10 @@ public class TweedehandsSource : IListingSource
         "odyssey", "ultragear", "laptop", "ps5", "ps4", "xbox", "switch", "voeding"
     };
 
-    private DateTime lastFetch = DateTime.MinValue;
-    private DateTime blockedUntil = DateTime.MinValue;
-    private readonly Dictionary<string, DateTime> lastCheckPerQuery = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+    private readonly object stateLock = new object();
+    private DateTime lastFetchUtc = DateTime.MinValue;
+    private DateTime blockedUntilUtc = DateTime.MinValue;
+    private readonly Dictionary<string, DateTime> lastCheckPerQueryUtc = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
     // Per-search memory of returned IDs; persisted by Program so restarts don't go quiet.
     public QuerySeenCache Seen { get; } = new QuerySeenCache();
 
@@ -72,6 +84,11 @@ public class TweedehandsSource : IListingSource
     // Stricter price cap for cross-border Belgian listings (15% buffer for shipping & risk)
     public static int StrictMaxPrice(int ruleMaxPrice)
     {
+        if (ruleMaxPrice <= 0)
+        {
+            return 0;
+        }
+
         return Math.Max(1, (int)Math.Floor(ruleMaxPrice * 0.85));
     }
 
@@ -85,19 +102,25 @@ public class TweedehandsSource : IListingSource
         TimeSpan effectiveGap = Throttler != null
             ? TimeSpan.FromMilliseconds(Math.Max(minGlobalGap.TotalMilliseconds, Throttler.GetDelayMs(Name)))
             : minGlobalGap;
-        if (rules.Count == 0 || DateTime.Now < blockedUntil || Throttler?.IsCoolingDown(Name) == true || DateTime.Now - lastFetch < effectiveGap)
-        {
-            return ("", empty);
-        }
 
-        SearchRule? picked = PickDueRule(rules, perQueryInterval);
-        if (picked == null)
+        SearchRule? picked;
+        lock (stateLock)
         {
-            return ("", empty);
-        }
+            DateTime nowUtc = DateTime.UtcNow;
+            if (rules.Count == 0 || nowUtc < blockedUntilUtc || Throttler?.IsCoolingDown(Name) == true || nowUtc - lastFetchUtc < effectiveGap)
+            {
+                return ("", empty);
+            }
 
-        lastFetch = DateTime.Now;
-        lastCheckPerQuery[picked.Query] = DateTime.Now;
+            picked = PickDueRuleUnlocked(rules, perQueryInterval, nowUtc);
+            if (picked == null)
+            {
+                return ("", empty);
+            }
+
+            lastFetchUtc = nowUtc;
+            lastCheckPerQueryUtc[picked.Query] = nowUtc;
+        }
 
         string url =
             $"https://www.2dehands.be/lrp/api/search?query={Uri.EscapeDataString(picked.Query)}&limit=20&sortBy=SORT_INDEX&sortOrder=DECREASING";
@@ -114,7 +137,10 @@ public class TweedehandsSource : IListingSource
             if (resp.StatusCode == HttpStatusCode.Forbidden || resp.StatusCode == HttpStatusCode.TooManyRequests)
             {
                 Throttler?.RecordFailure(Name, (int)resp.StatusCode);
-                blockedUntil = DateTime.Now.AddMinutes(30);
+                lock (stateLock)
+                {
+                    blockedUntilUtc = DateTime.UtcNow.AddMinutes(30);
+                }
                 BotLog.Write($"2dehands.be returned {(int)resp.StatusCode}: pausing 2dehands checks for 30 min.");
                 return (picked.Query, empty);
             }
@@ -152,28 +178,44 @@ public class TweedehandsSource : IListingSource
 
             foreach (JsonElement item in listingsEl.EnumerateArray())
             {
-                Listing ad = Listing.FromJson(item);
-                if (string.IsNullOrWhiteSpace(ad.Id) || string.IsNullOrWhiteSpace(ad.Title))
+                try
                 {
-                    continue;
-                }
+                    Listing ad = Listing.FromJson(item);
+                    if (string.IsNullOrWhiteSpace(ad.Id) || string.IsNullOrWhiteSpace(ad.Title))
+                    {
+                        continue;
+                    }
 
-                ad.Id = "2dh-" + ad.Id;
-                ad.Source = "2dehands.be";
-                if (!string.IsNullOrWhiteSpace(ad.Link) && !ad.Link.StartsWith("http", StringComparison.OrdinalIgnoreCase))
-                {
-                    ad.Link = "https://www.2dehands.be" + ad.Link;
-                }
-                if (ad.City != "" && !ad.City.EndsWith("(BE)", StringComparison.OrdinalIgnoreCase))
-                {
-                    ad.City += " (BE)";
-                }
-                else if (ad.City == "")
-                {
-                    ad.City = "België (BE)";
-                }
+                    // Skip sponsored / commercial "a..." ads (same convention as Marktplaats)
+                    if (ad.Id.StartsWith("a", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
 
-                ads.Add(ad);
+                    ad.Id = "2dh-" + ad.Id;
+                    ad.Source = "2dehands.be";
+                    if (!string.IsNullOrWhiteSpace(ad.Link) && !ad.Link.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ad.Link = ad.Link.StartsWith("/", StringComparison.Ordinal)
+                            ? "https://www.2dehands.be" + ad.Link
+                            : "https://www.2dehands.be/" + ad.Link;
+                    }
+                    if (string.IsNullOrWhiteSpace(ad.City) ||
+                        ad.City.Equals("Onbekend", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ad.City = "België (BE)";
+                    }
+                    else if (!ad.City.EndsWith("(BE)", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ad.City += " (BE)";
+                    }
+
+                    ads.Add(ad);
+                }
+                catch
+                {
+                    // Skip single malformed listing without discarding the rest of the batch
+                }
             }
         }
         catch (Exception ex)
@@ -184,17 +226,16 @@ public class TweedehandsSource : IListingSource
         return ads;
     }
 
-    private SearchRule? PickDueRule(IReadOnlyList<SearchRule> rules, TimeSpan perQueryInterval)
+    private SearchRule? PickDueRuleUnlocked(IReadOnlyList<SearchRule> rules, TimeSpan perQueryInterval, DateTime nowUtc)
     {
-        DateTime now = DateTime.Now;
         SearchRule? best = null;
         DateTime oldest = DateTime.MaxValue;
 
         foreach (SearchRule rule in rules)
         {
-            DateTime last = lastCheckPerQuery.GetValueOrDefault(rule.Query, DateTime.MinValue);
+            DateTime last = lastCheckPerQueryUtc.GetValueOrDefault(rule.Query, DateTime.MinValue);
             TimeSpan wait = rule.Urgent ? TimeSpan.FromSeconds(Math.Max(90, perQueryInterval.TotalSeconds / 2)) : perQueryInterval;
-            if (now - last >= wait && last < oldest)
+            if (nowUtc - last >= wait && last < oldest)
             {
                 oldest = last;
                 best = rule;

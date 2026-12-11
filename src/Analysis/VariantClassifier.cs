@@ -1,0 +1,538 @@
+using System.Text.RegularExpressions;
+
+namespace MarktplaatsNotifier;
+
+public sealed record VariantInfo(string Key, string Label, string Family, bool StrictIsolation);
+
+// Classifies listings into fine-grained model/chip/tier buckets so mixed searches like "macbook",
+// "ps5", "switch", "iphone", "rtx 4070", or "ddr5" never blend incompatible generations into one price pool.
+public static class VariantClassifier
+{
+    // Matches Apple Silicon chip tokens (M1..M5 + optional Pro/Max/Ultra), excluding M.2 storage/slots
+    // (m.2, m2 ssd/nvme/sata/slot/schijf/drive/2280) while still matching "M1 256GB", "M2 16GB", "M3 14 inch".
+    private static readonly Regex AppleSiliconRegex = new Regex(
+        @"(?<![./])\bm([1-5])(?:\s+(pro|max|ultra))?\b(?!\s*(?:ssd|nvme|sata|pcie|slot|schijf|drive|adapter|behuizing|enclosure|kaart|2230|2242|2260|2280|22110)\b)",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex IntelCpuRegex = new Regex(
+        @"\b(?:intel|core\s*i[3579]|core\s*m\d?|i[3579](?:[\s\-]\d{4,5}[a-z]{0,2})?)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex MacOldYearRegex = new Regex(
+        @"\b(201[0-9])\b",
+        RegexOptions.Compiled);
+
+    private static readonly Regex MacModelARegex = new Regex(
+        @"\b(a\d{4})\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    // Known Apple Silicon vs Intel MacBook A-model identifiers
+    private static readonly Dictionary<string, (string Form, string Chip, string Label)> AppleSiliconANumbers =
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["a2337"] = ("air", "m1", "M1 Air"),
+            ["a2338"] = ("pro", "m1", "M1/M2 13\" Pro"),
+            ["a2442"] = ("pro", "m1-pro", "M1 Pro 14\""),
+            ["a2485"] = ("pro", "m1-pro", "M1 Pro 16\""),
+            ["a2681"] = ("air", "m2", "M2 Air"),
+            ["a2779"] = ("pro", "m2-pro", "M2 Pro 14\""),
+            ["a2780"] = ("pro", "m2-pro", "M2 Pro 16\""),
+            ["a2941"] = ("air", "m2", "MacBook Air 15\" M2"),
+            ["a2918"] = ("pro", "m3", "MacBook Pro 14\" M3"),
+            ["a2992"] = ("pro", "m3-pro", "MacBook Pro 14\" M3 Pro"),
+            ["a2991"] = ("pro", "m3-pro", "M3 Pro 16\""),
+            ["a3113"] = ("air", "m3", "M3 Air"),
+            ["a3114"] = ("air", "m3", "M3 Air 15\""),
+            ["a3240"] = ("air", "m4", "M4 Air"),
+            ["a3241"] = ("air", "m4", "M4 Air 15\"")
+        };
+
+    private static readonly Dictionary<string, (string Form, string Label)> IntelMacANumbers =
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["a1465"] = ("air", "Intel Air"),
+            ["a1466"] = ("air", "Intel Air"),
+            ["a1932"] = ("air", "Intel Air"),
+            ["a2179"] = ("air", "Intel Air"),
+            ["a1398"] = ("pro", "Intel Pro"),
+            ["a1502"] = ("pro", "Intel Pro"),
+            ["a1706"] = ("pro", "Intel Pro"),
+            ["a1707"] = ("pro", "Intel Pro"),
+            ["a1708"] = ("pro", "Intel Pro"),
+            ["a1989"] = ("pro", "Intel Pro"),
+            ["a1990"] = ("pro", "Intel Pro"),
+            ["a2141"] = ("pro", "Intel Pro"),
+            ["a2159"] = ("pro", "Intel Pro"),
+            ["a2251"] = ("pro", "Intel Pro"),
+            ["a2289"] = ("pro", "Intel Pro"),
+            ["a1534"] = ("base", "Intel MacBook")
+        };
+
+    private static readonly Regex NegatedBeforeRegex = new Regex(
+        @"\b(?:geen|niet|zonder|no|not)\s+(?:(?:de|een|the|a)\s+)?$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex Switch2Regex = new Regex(@"\bswitch\s*2\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex ProControllerAfterRegex = new Regex(@"^\s*(?:controller|controllers|dualsense|pad)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex AirPodsPro2Regex = new Regex(@"\b(?:pro\s*2(?:e|nd|de)?|2(?:e|nd|de)\s*gen|usb[\s\-]?c|a2931|a3047)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex AirPods4Regex = new Regex(@"\bairpods\s*4\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex AirPods3Regex = new Regex(@"\bairpods\s*3\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex AirPods2Regex = new Regex(@"\bairpods\s*2\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex WhitespaceCollapseRegex = new Regex(@"\s+", RegexOptions.Compiled);
+
+    private static readonly Regex IphoneRegex = new Regex(
+        @"\biphone\s*(se(?:\s*(?:2020|2022|2|3))?|x[rs]?|1[1-7]e?)(?:\s+(pro\s+max|pro|plus|mini|max|air))?\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex GpuModelRegex = new Regex(
+        @"\b(rtx|gtx|rx)\s*([1-9]\d{3})\s*(ti\s*super|super|ti|xtx|xt|gre)?\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex RamSpecRegex = new Regex(
+        @"\b(ddr[345])\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex CapacityGbRegex = new Regex(
+        @"\b(8|16|24|32|48|64|96|128)\s*gb\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex KitMultiplierGbRegex = new Regex(
+        @"\b([24])\s*[x×]\s*(4|8|16|24|32|48|64)\s*gb\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    // Extracts a canonical variant bucket from listing text (title preferred, optional description fallback for chip/tier).
+    // Returns null when the product does not belong to a multi-tier family needing price-pool splitting.
+    public static VariantInfo? Extract(string title, string query = "", string description = "")
+    {
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            return null;
+        }
+
+        string tLower = title.ToLowerInvariant();
+        string qLower = (query ?? "").ToLowerInvariant();
+        string descShort = string.IsNullOrWhiteSpace(description)
+            ? ""
+            : (description.Length > 500 ? description.Substring(0, 500) : description).ToLowerInvariant();
+        string titleAndDesc = descShort == "" ? tLower : (tLower + " " + descShort);
+
+        // 1. Apple MacBook / Mac (strict chip + form-factor isolation: Intel Air NEVER mixes with M1/M2/M3/M4!)
+        if (tLower.Contains("macbook", StringComparison.Ordinal) ||
+            qLower.Contains("macbook", StringComparison.Ordinal) ||
+            tLower.Contains("mac mini", StringComparison.Ordinal) ||
+            qLower.Contains("mac mini", StringComparison.Ordinal) ||
+            tLower.Contains("imac", StringComparison.Ordinal) ||
+            qLower.Contains("imac", StringComparison.Ordinal) ||
+            tLower.Contains("mac studio", StringComparison.Ordinal))
+        {
+            return ClassifyMac(tLower, descShort);
+        }
+
+        bool queryIsControllerOrGame = HasWord(qLower, "controller") || HasWord(qLower, "dualsense") ||
+                                       HasWord(qLower, "dualshock") || qLower.Contains("joycon", StringComparison.Ordinal) ||
+                                       qLower.Contains("joy-con", StringComparison.Ordinal) ||
+                                       HasWord(qLower, "game") || HasWord(qLower, "games") || HasWord(qLower, "spel");
+
+        // 2. Nintendo Switch (Lite vs Standard v1/v2 vs OLED vs Switch 2)
+        if (!queryIsControllerOrGame && (HasWord(tLower, "switch") || HasWord(qLower, "switch")))
+        {
+            if (Switch2Regex.IsMatch(tLower))
+            {
+                return new VariantInfo("switch-2", "Switch 2", "switch", StrictIsolation: true);
+            }
+            if (HasUnnegatedWord(tLower, "oled") || tLower.Contains("heg-001", StringComparison.Ordinal))
+            {
+                return new VariantInfo("switch-oled", "Switch OLED", "switch", StrictIsolation: true);
+            }
+            if (HasUnnegatedWord(tLower, "lite") || tLower.Contains("hdh-001", StringComparison.Ordinal))
+            {
+                return new VariantInfo("switch-lite", "Switch Lite", "switch", StrictIsolation: true);
+            }
+            if (descShort != "")
+            {
+                if (HasUnnegatedWord(descShort, "oled"))
+                {
+                    return new VariantInfo("switch-oled", "Switch OLED", "switch", StrictIsolation: true);
+                }
+                if (HasUnnegatedWord(descShort, "lite"))
+                {
+                    return new VariantInfo("switch-lite", "Switch Lite", "switch", StrictIsolation: true);
+                }
+            }
+            return new VariantInfo("switch-std", "Switch v1/v2", "switch", StrictIsolation: true);
+        }
+
+        // 3. PlayStation 5 (Pro vs Digital vs Disc)
+        if (!queryIsControllerOrGame &&
+            (tLower.Contains("ps5", StringComparison.Ordinal) || tLower.Contains("playstation 5", StringComparison.Ordinal) ||
+             qLower.Contains("ps5", StringComparison.Ordinal) || qLower.Contains("playstation 5", StringComparison.Ordinal)))
+        {
+            if (HasUnnegatedConsolePro(tLower))
+            {
+                return new VariantInfo("ps5-pro", "PS5 Pro", "ps5", StrictIsolation: true);
+            }
+            if (HasUnnegatedWord(tLower, "digital") || HasUnnegatedWord(tLower, "digitaal") || tLower.Contains("zonder disc", StringComparison.Ordinal))
+            {
+                return new VariantInfo("ps5-digital", "PS5 Digital", "ps5", StrictIsolation: true);
+            }
+            if (HasUnnegatedWord(tLower, "disc") || HasUnnegatedWord(tLower, "disk") || HasUnnegatedWord(tLower, "bluray") || tLower.Contains("blu-ray", StringComparison.Ordinal))
+            {
+                return new VariantInfo("ps5-disc", "PS5 Disc", "ps5", StrictIsolation: true);
+            }
+            if (descShort != "")
+            {
+                if (HasUnnegatedWord(descShort, "digital") || HasUnnegatedWord(descShort, "digitaal"))
+                {
+                    return new VariantInfo("ps5-digital", "PS5 Digital", "ps5", StrictIsolation: true);
+                }
+                if (HasUnnegatedWord(descShort, "disc") || HasUnnegatedWord(descShort, "disk"))
+                {
+                    return new VariantInfo("ps5-disc", "PS5 Disc", "ps5", StrictIsolation: true);
+                }
+            }
+            return new VariantInfo("ps5-base", "PS5", "ps5", StrictIsolation: false);
+        }
+
+        // 4. PlayStation 4 (Pro vs Slim vs Fat)
+        if (!queryIsControllerOrGame && (tLower.Contains("ps4", StringComparison.Ordinal) || tLower.Contains("playstation 4", StringComparison.Ordinal)))
+        {
+            if (HasUnnegatedConsolePro(tLower)) return new VariantInfo("ps4-pro", "PS4 Pro", "ps4", StrictIsolation: true);
+            if (HasUnnegatedWord(tLower, "slim")) return new VariantInfo("ps4-slim", "PS4 Slim", "ps4", StrictIsolation: true);
+            return new VariantInfo("ps4-std", "PS4", "ps4", StrictIsolation: true);
+        }
+
+        // 5. Steam Deck (OLED vs LCD)
+        if (tLower.Contains("steam deck", StringComparison.Ordinal) || tLower.Contains("steamdeck", StringComparison.Ordinal) ||
+            qLower.Contains("steam deck", StringComparison.Ordinal))
+        {
+            if (HasUnnegatedWord(titleAndDesc, "oled"))
+            {
+                return new VariantInfo("steamdeck-oled", "Steam Deck OLED", "steamdeck", StrictIsolation: true);
+            }
+            return new VariantInfo("steamdeck-lcd", "Steam Deck LCD", "steamdeck", StrictIsolation: true);
+        }
+
+        // 6. AirPods (Max vs Pro 2 vs Pro vs Gen 4/3/2)
+        if (tLower.Contains("airpods", StringComparison.Ordinal) || qLower.Contains("airpods", StringComparison.Ordinal))
+        {
+            if (HasUnnegatedWord(tLower, "max")) return new VariantInfo("airpods-max", "AirPods Max", "airpods", StrictIsolation: true);
+            if (HasUnnegatedWord(tLower, "pro"))
+            {
+                if (AirPodsPro2Regex.IsMatch(titleAndDesc))
+                {
+                    return new VariantInfo("airpods-pro-2", "AirPods Pro 2", "airpods", StrictIsolation: true);
+                }
+                return new VariantInfo("airpods-pro-1", "AirPods Pro 1", "airpods", StrictIsolation: true);
+            }
+            if (AirPods4Regex.IsMatch(tLower)) return new VariantInfo("airpods-4", "AirPods 4", "airpods", StrictIsolation: true);
+            if (AirPods3Regex.IsMatch(tLower)) return new VariantInfo("airpods-3", "AirPods 3", "airpods", StrictIsolation: true);
+            if (AirPods2Regex.IsMatch(tLower)) return new VariantInfo("airpods-2", "AirPods 2", "airpods", StrictIsolation: true);
+            return new VariantInfo("airpods-std", "AirPods", "airpods", StrictIsolation: true);
+        }
+
+        // 7. iPhone (model + tier)
+        Match ipm = IphoneRegex.Match(tLower);
+        if (ipm.Success)
+        {
+            string gen = WhitespaceCollapseRegex.Replace(ipm.Groups[1].Value.Trim(), "-");
+            string tier = ipm.Groups[2].Success ? WhitespaceCollapseRegex.Replace(ipm.Groups[2].Value.Trim(), "-") : "";
+            string key = tier != "" ? $"iphone-{gen}-{tier}" : $"iphone-{gen}";
+            string label = tier != ""
+                ? $"iPhone {gen.ToUpperInvariant()} {System.Globalization.CultureInfo.InvariantCulture.TextInfo.ToTitleCase(tier.Replace('-', ' '))}"
+                : $"iPhone {gen.ToUpperInvariant()}";
+            return new VariantInfo(key, label, "iphone", StrictIsolation: true);
+        }
+
+        // 8. iPad (Pro / Air / Mini + M-chip)
+        if (HasWord(tLower, "ipad") || HasWord(qLower, "ipad"))
+        {
+            string tier = HasUnnegatedWord(tLower, "pro") ? "pro"
+                : (HasUnnegatedWord(tLower, "air") ? "air"
+                : (HasUnnegatedWord(tLower, "mini") ? "mini" : "base"));
+            Match? mChip = FindUnnegatedMatch(tLower, AppleSiliconRegex) ?? FindUnnegatedMatch(titleAndDesc, AppleSiliconRegex);
+            string chip = mChip != null ? $"m{mChip.Groups[1].Value}" : "";
+            string key = chip != "" ? $"ipad-{tier}-{chip}" : $"ipad-{tier}";
+            string tierLbl = tier == "base" ? "iPad" : $"iPad {char.ToUpperInvariant(tier[0])}{tier.Substring(1)}";
+            string label = chip != "" ? $"{tierLbl} {chip.ToUpperInvariant()}" : tierLbl;
+            return new VariantInfo(key, label, "ipad", StrictIsolation: true);
+        }
+
+        // 9. Discrete GPUs (only when NOT a whole computer search)
+        if (!Filters.IsWholeComputerQuery(qLower) && !IsWholePcTitle(tLower))
+        {
+            Match gm = GpuModelRegex.Match(tLower);
+            if (gm.Success)
+            {
+                string prefix = gm.Groups[1].Value.ToLowerInvariant();
+                string num = gm.Groups[2].Value;
+                string suffix = gm.Groups[3].Success
+                    ? WhitespaceCollapseRegex.Replace(gm.Groups[3].Value.ToLowerInvariant().Trim(), "-")
+                    : "";
+                string key = suffix != "" ? $"gpu-{prefix}-{num}-{suffix}" : $"gpu-{prefix}-{num}";
+                string label = suffix != ""
+                    ? $"{prefix.ToUpperInvariant()} {num} {suffix.Replace('-', ' ').ToUpperInvariant()}"
+                    : $"{prefix.ToUpperInvariant()} {num}";
+                return new VariantInfo(key, label, "gpu", StrictIsolation: true);
+            }
+        }
+
+        // 10. Standalone RAM sticks (DDR4/DDR5 + capacity + SODIMM)
+        if (!Filters.IsWholeComputerQuery(qLower) && !IsWholePcTitle(tLower))
+        {
+            Match rm = RamSpecRegex.Match(tLower);
+            if (rm.Success)
+            {
+                string gen = rm.Groups[1].Value.ToLowerInvariant();
+                int totalGb = ExtractRamCapacityGb(tLower);
+                bool sodimm = tLower.Contains("sodimm", StringComparison.Ordinal) ||
+                              tLower.Contains("so-dimm", StringComparison.Ordinal) ||
+                              tLower.Contains("laptop geheugen", StringComparison.Ordinal);
+                if (totalGb > 0)
+                {
+                    string key = sodimm ? $"ram-{gen}-{totalGb}gb-sodimm" : $"ram-{gen}-{totalGb}gb";
+                    string label = sodimm ? $"{gen.ToUpperInvariant()} {totalGb}GB SODIMM" : $"{gen.ToUpperInvariant()} {totalGb}GB";
+                    return new VariantInfo(key, label, "ram", StrictIsolation: true);
+                }
+            }
+        }
+
+        return null;
+    }
+
+    // Formats a persisted variant key (e.g. "mac-air-m1") into a readable label & strict flag when loading from disk.
+    public static (string Label, bool Strict) DescribeKey(string key)
+    {
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            return ("", false);
+        }
+
+        bool strict = !key.Equals("ps5-base", StringComparison.OrdinalIgnoreCase);
+        if (key.StartsWith("mac-", StringComparison.OrdinalIgnoreCase))
+        {
+            string[] parts = key.Split('-', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length >= 3)
+            {
+                string formLbl = parts[1].ToLowerInvariant() switch
+                {
+                    "air" => "MacBook Air",
+                    "pro" => "MacBook Pro",
+                    "mini" => "Mac Mini",
+                    "imac" => "iMac",
+                    "studio" => "Mac Studio",
+                    _ => "MacBook"
+                };
+                string chip = string.Join(" ", parts.Skip(2).Select(p =>
+                    p.Equals("intel", StringComparison.OrdinalIgnoreCase) ? "Intel"
+                    : p.Equals("unknown", StringComparison.OrdinalIgnoreCase) ? "(chip ?)"
+                    : (p.Length == 2 && (p[0] == 'm' || p[0] == 'M') && char.IsDigit(p[1])
+                        ? p.ToUpperInvariant()
+                        : char.ToUpperInvariant(p[0]) + p.Substring(1))));
+                return ($"{formLbl} {chip}", true);
+            }
+        }
+
+        string fallback = System.Globalization.CultureInfo.InvariantCulture.TextInfo
+            .ToTitleCase(key.Replace('-', ' '));
+        return (fallback, strict);
+    }
+
+    public static bool IsAmbiguousKey(string key) =>
+        string.IsNullOrEmpty(key) ||
+        key.EndsWith("-unknown", StringComparison.OrdinalIgnoreCase) ||
+        key.Equals("ps5-base", StringComparison.OrdinalIgnoreCase);
+
+    private static VariantInfo ClassifyMac(string tLower, string descLower)
+    {
+        string form = tLower.Contains("mac mini", StringComparison.Ordinal) ? "mini"
+            : (tLower.Contains("mac studio", StringComparison.Ordinal) ? "studio"
+            : (tLower.Contains("imac", StringComparison.Ordinal) ? "imac"
+            : (HasWord(tLower, "air") ? "air"
+            : (HasWord(tLower, "pro") ? "pro" : "macbook"))));
+
+        string formLbl = form switch
+        {
+            "air" => "MacBook Air",
+            "pro" => "MacBook Pro",
+            "mini" => "Mac Mini",
+            "imac" => "iMac",
+            "studio" => "Mac Studio",
+            _ => "MacBook"
+        };
+
+        VariantInfo BuildChip(Match m)
+        {
+            string gen = "m" + m.Groups[1].Value;
+            string tier = m.Groups[2].Success ? m.Groups[2].Value.ToLowerInvariant() : "";
+            string chipKey = tier != "" ? $"{gen}-{tier}" : gen;
+            string chipLbl = tier != ""
+                ? $"{gen.ToUpperInvariant()} {char.ToUpperInvariant(tier[0])}{tier.Substring(1)}"
+                : gen.ToUpperInvariant();
+            return new VariantInfo($"mac-{form}-{chipKey}", $"{formLbl} {chipLbl}", "mac", StrictIsolation: true);
+        }
+
+        VariantInfo? TryByANumber(string text)
+        {
+            foreach (Match am in MacModelARegex.Matches(text))
+            {
+                string code = am.Groups[1].Value;
+                if (AppleSiliconANumbers.TryGetValue(code, out var silicon))
+                {
+                    string f = form is "macbook" ? silicon.Form : form;
+                    return new VariantInfo($"mac-{f}-{silicon.Chip}", silicon.Label, "mac", StrictIsolation: true);
+                }
+                if (IntelMacANumbers.TryGetValue(code, out var intel))
+                {
+                    string f = form is "macbook" ? intel.Form : form;
+                    return new VariantInfo($"mac-{f}-intel", intel.Label, "mac", StrictIsolation: true);
+                }
+            }
+            return null;
+        }
+
+        // 1. Title signals ALWAYS beat description (so "MacBook Pro 2015 i5" + "met nieuwe M2 SSD" stays Intel!)
+        Match? mTitle = FindUnnegatedMatch(tLower, AppleSiliconRegex);
+        if (mTitle != null)
+        {
+            return BuildChip(mTitle);
+        }
+
+        VariantInfo? titleA = TryByANumber(tLower);
+        if (titleA != null)
+        {
+            return titleA;
+        }
+
+        if (IntelCpuRegex.IsMatch(tLower) || MacOldYearRegex.IsMatch(tLower))
+        {
+            return new VariantInfo($"mac-{form}-intel", $"{formLbl} Intel", "mac", StrictIsolation: true);
+        }
+
+        // 2. Description fallback only when the title did not identify the chip/generation
+        if (descLower != "")
+        {
+            Match? mDesc = FindUnnegatedMatch(descLower, AppleSiliconRegex);
+            if (mDesc != null)
+            {
+                return BuildChip(mDesc);
+            }
+
+            VariantInfo? descA = TryByANumber(descLower);
+            if (descA != null)
+            {
+                return descA;
+            }
+
+            if (IntelCpuRegex.IsMatch(descLower) || MacOldYearRegex.IsMatch(descLower))
+            {
+                return new VariantInfo($"mac-{form}-intel", $"{formLbl} Intel", "mac", StrictIsolation: true);
+            }
+        }
+
+        // 3. Chip genuinely not stated — isolate in unknown bucket so it NEVER pulls M-series OR Intel pricing falsely
+        return new VariantInfo($"mac-{form}-unknown", $"{formLbl} (chip ?)", "mac", StrictIsolation: true);
+    }
+
+    private static Match? FindUnnegatedMatch(string text, Regex regex)
+    {
+        foreach (Match m in regex.Matches(text))
+        {
+            int start = Math.Max(0, m.Index - 20);
+            string before = text.Substring(start, m.Index - start);
+            if (!NegatedBeforeRegex.IsMatch(before))
+            {
+                return m;
+            }
+        }
+        return null;
+    }
+
+    private static bool HasUnnegatedConsolePro(string text)
+    {
+        int idx = text.IndexOf("pro", StringComparison.Ordinal);
+        while (idx >= 0)
+        {
+            int end = idx + 3;
+            bool startOk = idx == 0 || !char.IsLetterOrDigit(text[idx - 1]);
+            bool endOk = end == text.Length || !char.IsLetterOrDigit(text[end]);
+            if (startOk && endOk)
+            {
+                int beforeStart = Math.Max(0, idx - 20);
+                string before = text.Substring(beforeStart, idx - beforeStart);
+                string after = end < text.Length ? text.Substring(end, Math.Min(20, text.Length - end)) : "";
+                if (!NegatedBeforeRegex.IsMatch(before) && !ProControllerAfterRegex.IsMatch(after))
+                {
+                    return true;
+                }
+            }
+            idx = text.IndexOf("pro", idx + 1, StringComparison.Ordinal);
+        }
+        return false;
+    }
+
+    private static bool HasUnnegatedWord(string text, string word)
+    {
+        int idx = text.IndexOf(word, StringComparison.Ordinal);
+        while (idx >= 0)
+        {
+            int end = idx + word.Length;
+            bool startOk = idx == 0 || !char.IsLetterOrDigit(text[idx - 1]);
+            bool endOk = end == text.Length || !char.IsLetterOrDigit(text[end]);
+            if (startOk && endOk)
+            {
+                int beforeStart = Math.Max(0, idx - 20);
+                string before = text.Substring(beforeStart, idx - beforeStart);
+                if (!NegatedBeforeRegex.IsMatch(before))
+                {
+                    return true;
+                }
+            }
+            idx = text.IndexOf(word, idx + 1, StringComparison.Ordinal);
+        }
+        return false;
+    }
+
+    private static int ExtractRamCapacityGb(string text)
+    {
+        Match kit = KitMultiplierGbRegex.Match(text);
+        if (kit.Success &&
+            int.TryParse(kit.Groups[1].Value, out int sticks) &&
+            int.TryParse(kit.Groups[2].Value, out int perStick))
+        {
+            return sticks * perStick;
+        }
+
+        Match cap = CapacityGbRegex.Match(text);
+        if (cap.Success && int.TryParse(cap.Groups[1].Value, out int gb))
+        {
+            return gb;
+        }
+
+        return 0;
+    }
+
+    private static bool IsWholePcTitle(string tLower)
+    {
+        return HasWord(tLower, "laptop") || HasWord(tLower, "desktop") ||
+               HasWord(tLower, "gamepc") || tLower.Contains("game pc", StringComparison.Ordinal) ||
+               tLower.Contains("gaming pc", StringComparison.Ordinal) || HasWord(tLower, "computer") ||
+               HasWord(tLower, "workstation") || HasWord(tLower, "thinkpad") || HasWord(tLower, "macbook");
+    }
+
+    private static bool HasWord(string text, string word)
+    {
+        int idx = text.IndexOf(word, StringComparison.Ordinal);
+        while (idx >= 0)
+        {
+            int end = idx + word.Length;
+            bool startOk = idx == 0 || !char.IsLetterOrDigit(text[idx - 1]);
+            bool endOk = end == text.Length || !char.IsLetterOrDigit(text[end]);
+            if (startOk && endOk)
+            {
+                return true;
+            }
+            idx = text.IndexOf(word, idx + 1, StringComparison.Ordinal);
+        }
+        return false;
+    }
+}

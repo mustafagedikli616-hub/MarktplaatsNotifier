@@ -12,10 +12,16 @@ public class QuerySeenCache
     private const int PersistPerQuery = 600;
 
     private readonly object cacheLock = new object();
+    private readonly object saveLock = new object();
     private readonly Dictionary<string, (HashSet<string> Set, Queue<string> Order)> perQuery =
         new Dictionary<string, (HashSet<string>, Queue<string>)>(StringComparer.OrdinalIgnoreCase);
+    private bool dirty;
+    private long version;
 
-    public bool Dirty { get; private set; }
+    public bool Dirty
+    {
+        get { lock (cacheLock) { return dirty; } }
+    }
 
     public int QueryCount
     {
@@ -37,13 +43,18 @@ public class QuerySeenCache
             if (!perQuery.TryGetValue(query, out var entry))
             {
                 entry = (new HashSet<string>(), new Queue<string>());
-                perQuery[query] = entry;
                 foreach (Listing ad in parsed)
                 {
                     AddUnlocked(entry, ad.Id);
                 }
 
-                Dirty = true;
+                // Never mark a query seeded on an empty first pass (otherwise the next real response floods old ads).
+                if (entry.Set.Count > 0)
+                {
+                    perQuery[query] = entry;
+                    dirty = true;
+                    version++;
+                }
                 return fresh;
             }
 
@@ -66,7 +77,8 @@ public class QuerySeenCache
 
             if (fresh.Count > 0)
             {
-                Dirty = true;
+                dirty = true;
+                version++;
             }
         }
 
@@ -75,26 +87,43 @@ public class QuerySeenCache
 
     public void Save(string path)
     {
-        Dictionary<string, List<string>> snapshot;
-        lock (cacheLock)
+        lock (saveLock)
         {
-            snapshot = perQuery.ToDictionary(
-                kv => kv.Key,
-                kv => kv.Value.Order.Skip(Math.Max(0, kv.Value.Order.Count - PersistPerQuery)).ToList(),
-                StringComparer.OrdinalIgnoreCase);
-            Dirty = false;
-        }
+            Dictionary<string, List<string>> snapshot;
+            long savedVersion;
+            lock (cacheLock)
+            {
+                snapshot = perQuery.ToDictionary(
+                    kv => kv.Key,
+                    kv => kv.Value.Order.Skip(Math.Max(0, kv.Value.Order.Count - PersistPerQuery)).ToList(),
+                    StringComparer.OrdinalIgnoreCase);
+                savedVersion = version;
+            }
 
-        string tmp = path + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(snapshot));
-        File.Move(tmp, path, overwrite: true);
+            string? dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+            string tmp = path + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(snapshot));
+            File.Move(tmp, path, overwrite: true);
+
+            lock (cacheLock)
+            {
+                if (version == savedVersion)
+                {
+                    dirty = false;
+                }
+            }
+        }
     }
 
     // Returns how many searches were restored. Files older than maxAge are ignored (then the old quiet seeding applies),
     // so a long downtime doesn't flood you with hours of old listings.
     public int Load(string path, TimeSpan maxAge)
     {
-        if (!File.Exists(path) || DateTime.Now - File.GetLastWriteTime(path) > maxAge)
+        if (!File.Exists(path) || DateTime.UtcNow - File.GetLastWriteTimeUtc(path) > maxAge)
         {
             return 0;
         }
@@ -110,6 +139,11 @@ public class QuerySeenCache
         {
             foreach (var kv in data)
             {
+                if (kv.Value == null)
+                {
+                    continue;
+                }
+
                 var entry = (new HashSet<string>(), new Queue<string>());
                 foreach (string id in kv.Value)
                 {

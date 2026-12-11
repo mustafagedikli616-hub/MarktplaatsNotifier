@@ -43,14 +43,14 @@ public class EbaySource : IListingSource
                 return "unconfigured";
             }
 
-            DateTime blocked;
+            DateTime blockedUtc;
             lock (stateLock)
             {
-                blocked = blockedUntil;
+                blockedUtc = blockedUntilUtc;
             }
-            if (DateTime.Now < blocked)
+            if (DateTime.UtcNow < blockedUtc)
             {
-                return $"paused until {blocked:HH:mm}";
+                return $"paused until {blockedUtc.ToLocalTime():HH:mm}";
             }
             if (Throttler?.IsCoolingDown(Name) == true)
             {
@@ -77,8 +77,8 @@ public class EbaySource : IListingSource
 
     private string accessToken = "";
     private DateTime tokenExpiresAt = DateTime.MinValue;
-    private DateTime lastFetch = DateTime.MinValue;
-    private DateTime blockedUntil = DateTime.MinValue;
+    private DateTime lastFetchUtc = DateTime.MinValue;
+    private DateTime blockedUntilUtc = DateTime.MinValue;
     private DateTime lastQuotaSaveUtc = DateTime.MinValue;
     private int callsSinceQuotaSave = 0;
     private DateOnly callsDate = CurrentEbayQuotaDayUtc(DateTime.UtcNow);
@@ -146,12 +146,13 @@ public class EbaySource : IListingSource
         }
     }
 
-    // Pops any tracked auctions whose ending time is within leadMinutes (default 10 min) and drops expired ones.
-    public List<EbayAuctionReminder> PopDueAuctionReminders(DateTime? utcNowOverride = null, int leadMinutes = 10)
+    // Peeks any tracked auctions whose ending time is within leadMinutes (default 10 min) and drops expired ones.
+    // Call RemoveAuctionReminder after Telegram delivery succeeds so transient send errors retry.
+    public List<EbayAuctionReminder> PeekDueAuctionReminders(DateTime? utcNowOverride = null, int leadMinutes = 10)
     {
         DateTime utcNow = utcNowOverride ?? DateTime.UtcNow;
         List<EbayAuctionReminder> due = new List<EbayAuctionReminder>();
-        List<string> toRemove = new List<string>();
+        List<string> expired = new List<string>();
 
         lock (stateLock)
         {
@@ -160,21 +161,40 @@ public class EbaySource : IListingSource
                 TimeSpan remaining = kv.Value.EndsAtUtc - utcNow;
                 if (remaining <= TimeSpan.Zero)
                 {
-                    toRemove.Add(kv.Key);
+                    expired.Add(kv.Key);
                 }
                 else if (remaining <= TimeSpan.FromMinutes(leadMinutes))
                 {
                     due.Add(kv.Value);
-                    toRemove.Add(kv.Key);
                 }
             }
 
-            foreach (string key in toRemove)
+            foreach (string key in expired)
             {
                 auctionReminders.Remove(key);
             }
         }
 
+        return due;
+    }
+
+    public void RemoveAuctionReminder(string userChatId, string listingId)
+    {
+        string key = $"{userChatId}|{listingId}";
+        lock (stateLock)
+        {
+            auctionReminders.Remove(key);
+        }
+    }
+
+    // Pops any tracked auctions whose ending time is within leadMinutes (default 10 min) and drops expired ones.
+    public List<EbayAuctionReminder> PopDueAuctionReminders(DateTime? utcNowOverride = null, int leadMinutes = 10)
+    {
+        List<EbayAuctionReminder> due = PeekDueAuctionReminders(utcNowOverride, leadMinutes);
+        foreach (EbayAuctionReminder rem in due)
+        {
+            RemoveAuctionReminder(rem.UserChatId, rem.ListingId);
+        }
         return due;
     }
 
@@ -303,13 +323,14 @@ public class EbaySource : IListingSource
 
                 DateTime utcNow = DateTime.UtcNow;
                 DateOnly currentDay = CurrentEbayQuotaDayUtc(utcNow);
-                if (DateOnly.TryParse(saved.QuotaDay, CultureInfo.InvariantCulture, DateTimeStyles.None, out DateOnly savedDay) &&
-                    savedDay == currentDay)
+                bool hasSavedDay = DateOnly.TryParse(saved.QuotaDay, CultureInfo.InvariantCulture, DateTimeStyles.None, out DateOnly savedDay);
+                bool activeResetWindow = saved.ApiResetUtc > utcNow;
+                if (activeResetWindow || (hasSavedDay && savedDay == currentDay))
                 {
-                    callsDate = savedDay;
+                    callsDate = hasSavedDay ? savedDay : currentDay;
                     callsToday = Math.Max(0, saved.CallsToday);
                     if (saved.ApiLimit > 0) apiLimit = saved.ApiLimit;
-                    if (saved.ApiResetUtc > utcNow && saved.ApiRemaining >= 0)
+                    if (activeResetWindow && saved.ApiRemaining >= 0)
                     {
                         apiRemaining = saved.ApiRemaining;
                         apiResetUtc = saved.ApiResetUtc;
@@ -434,6 +455,11 @@ public class EbaySource : IListingSource
         }
         catch
         {
+            lock (stateLock)
+            {
+                // Avoid hammering Analytics API every 16s on transient network errors (retry after ~5 min)
+                lastAnalyticsSyncUtc = DateTime.UtcNow.AddMinutes(-25);
+            }
             return false;
         }
     }
@@ -453,9 +479,10 @@ public class EbaySource : IListingSource
                 return false;
             }
 
-            int bestRemaining = int.MaxValue;
-            int bestLimit = 0;
-            DateTime bestReset = DateTime.MinValue;
+            int bestDailyRemaining = int.MaxValue;
+            int bestDailyLimit = 0;
+            DateTime bestDailyReset = DateTime.MinValue;
+            bool bestDailyIsBrowseResource = false;
 
             foreach (JsonElement api in rateLimits.EnumerateArray())
             {
@@ -473,6 +500,11 @@ public class EbaySource : IListingSource
 
                 foreach (JsonElement res in resources.EnumerateArray())
                 {
+                    string resName = ReadStr(res, "name");
+                    bool isPrimaryBrowse = resName == "" ||
+                                           resName.Equals("buy.browse", StringComparison.OrdinalIgnoreCase) ||
+                                           resName.Contains("item_summary", StringComparison.OrdinalIgnoreCase);
+
                     if (!res.TryGetProperty("rates", out JsonElement rates) ||
                         rates.ValueKind != JsonValueKind.Array)
                     {
@@ -481,6 +513,14 @@ public class EbaySource : IListingSource
 
                     foreach (JsonElement rate in rates.EnumerateArray())
                     {
+                        // Ignore short-window burst buckets (e.g. 60s/300s) so they never falsely trigger the 600-call daily floor or reset callsToday
+                        if (rate.TryGetProperty("timeWindow", out JsonElement twEl) &&
+                            twEl.ValueKind == JsonValueKind.Number && twEl.TryGetInt32(out int twSec) &&
+                            twSec > 0 && twSec < 86400)
+                        {
+                            continue;
+                        }
+
                         if (!rate.TryGetProperty("limit", out JsonElement limEl) || !limEl.TryGetInt32(out int lim) || lim <= 0)
                         {
                             continue;
@@ -498,22 +538,26 @@ public class EbaySource : IListingSource
                             parsedReset = dto.UtcDateTime;
                         }
 
-                        // Prefer the strictest daily quota bucket (lowest remaining)
-                        if (rem < bestRemaining)
+                        // Prefer primary buy.browse / item_summary daily bucket; within same priority prefer lowest remaining
+                        bool better = bestDailyLimit == 0 ||
+                                      (isPrimaryBrowse && !bestDailyIsBrowseResource) ||
+                                      (isPrimaryBrowse == bestDailyIsBrowseResource && rem < bestDailyRemaining);
+                        if (better)
                         {
-                            bestRemaining = rem;
-                            bestLimit = lim;
-                            bestReset = parsedReset;
+                            bestDailyRemaining = rem;
+                            bestDailyLimit = lim;
+                            bestDailyReset = parsedReset;
+                            bestDailyIsBrowseResource = isPrimaryBrowse;
                         }
                     }
                 }
             }
 
-            if (bestLimit > 0 && bestRemaining < int.MaxValue)
+            if (bestDailyLimit > 0 && bestDailyRemaining < int.MaxValue)
             {
-                limit = bestLimit;
-                remaining = bestRemaining;
-                resetUtc = bestReset;
+                limit = bestDailyLimit;
+                remaining = bestDailyRemaining;
+                resetUtc = bestDailyReset;
                 return true;
             }
         }
@@ -552,10 +596,12 @@ public class EbaySource : IListingSource
 
     public TimeSpan RecommendedGlobalGap(BotSettings settings, DateTime? utcNowOverride = null)
     {
-        bool night = Filters.IsNight(settings);
-        double baseSec = night ? 60.0 : RecommendedDaytimeGapSeconds(settings);
-
         DateTime utcNow = utcNowOverride ?? DateTime.UtcNow;
+        DateTime localNow = utcNow.ToLocalTime();
+        bool night = Filters.IsNight(settings, localNow);
+        double dayBaseSec = RecommendedDaytimeGapSeconds(settings);
+        double baseSec = night ? 60.0 : dayBaseSec;
+
         int safeLeft;
         DateTime resetUtc;
         lock (stateLock)
@@ -574,8 +620,23 @@ public class EbaySource : IListingSource
         }
 
         double secondsLeft = Math.Max(60.0, (resetUtc - utcNow).TotalSeconds);
-        // Only engage glide pacing if continuing at baseSec would risk finishing the safe budget before reset
-        if (safeLeft < 700 || (secondsLeft / baseSec) > safeLeft * 1.05)
+
+        // Project calls across remaining daytime vs quiet-nighttime hours so quiet nights aren't mistakenly priced at daytime speed
+        double projectedCalls = 0;
+        DateTime cursorUtc = utcNow;
+        DateTime cappedEndUtc = resetUtc > utcNow.AddHours(24) ? utcNow.AddHours(24) : resetUtc;
+        while (cursorUtc < cappedEndUtc)
+        {
+            DateTime stepEnd = cursorUtc.AddMinutes(30);
+            if (stepEnd > cappedEndUtc) stepEnd = cappedEndUtc;
+            double stepSec = (stepEnd - cursorUtc).TotalSeconds;
+            bool stepNight = Filters.IsNight(settings, cursorUtc.ToLocalTime());
+            projectedCalls += stepSec / (stepNight ? 60.0 : dayBaseSec);
+            cursorUtc = stepEnd;
+        }
+
+        // Only engage glide pacing if continuing at day/night schedule would risk finishing the safe budget before reset
+        if (safeLeft < 700 || projectedCalls > safeLeft * 1.05)
         {
             double glideSec = Math.Clamp(secondsLeft / safeLeft, baseSec, 180.0);
             return TimeSpan.FromSeconds(Math.Ceiling(glideSec));
@@ -690,16 +751,17 @@ public class EbaySource : IListingSource
             ? TimeSpan.FromMilliseconds(Math.Max(minGlobalGap.TotalMilliseconds, Throttler.GetDelayMs(Name)))
             : minGlobalGap;
 
-        DateTime blockedSnapshot;
-        DateTime lastFetchSnapshot;
+        DateTime blockedSnapshotUtc;
+        DateTime lastFetchSnapshotUtc;
         lock (stateLock)
         {
-            blockedSnapshot = blockedUntil;
-            lastFetchSnapshot = lastFetch;
+            blockedSnapshotUtc = blockedUntilUtc;
+            lastFetchSnapshotUtc = lastFetchUtc;
         }
 
-        if (!IsConfigured || rules.Count == 0 || DateTime.Now < blockedSnapshot ||
-            Throttler?.IsCoolingDown(Name) == true || DateTime.Now - lastFetchSnapshot < effectiveGap)
+        DateTime nowUtc = DateTime.UtcNow;
+        if (!IsConfigured || rules.Count == 0 || nowUtc < blockedSnapshotUtc ||
+            Throttler?.IsCoolingDown(Name) == true || nowUtc - lastFetchSnapshotUtc < effectiveGap)
         {
             return ("", empty);
         }
@@ -753,8 +815,9 @@ public class EbaySource : IListingSource
 
         lock (stateLock)
         {
-            lastFetch = DateTime.Now;
-            lastCheckPerQuery[picked.Query] = DateTime.Now;
+            DateTime stampUtc = DateTime.UtcNow;
+            lastFetchUtc = stampUtc;
+            lastCheckPerQuery[picked.Query] = stampUtc;
         }
 
         // Periodically sync real remaining quota & reset time from eBay Developer Analytics API (every 30 min, separate quota)
@@ -830,7 +893,7 @@ public class EbaySource : IListingSource
                 Throttler?.RecordFailure(Name, (int)resp.StatusCode);
                 lock (stateLock)
                 {
-                    blockedUntil = DateTime.Now.AddMinutes(30);
+                    blockedUntilUtc = DateTime.UtcNow.AddMinutes(30);
                 }
                 BotLog.Write($"eBay.de returned {(int)resp.StatusCode}: pausing eBay checks for 30 min.");
                 return (picked.Query, empty);
@@ -844,7 +907,7 @@ public class EbaySource : IListingSource
 
             Throttler?.RecordSuccess(Name, elapsedMs);
             string json = await resp.Content.ReadAsStringAsync();
-            List<Listing> parsed = ParseBrowseJson(json)
+            List<Listing> parsed = ParseBrowseJson(json, auctionMode: picked.EbayAuction)
                 .Where(ad => IsEuCountry(ad.CountryCode))
                 .ToList();
             List<Listing> fresh = FilterNewForQuery(picked.Query, parsed);
@@ -864,7 +927,7 @@ public class EbaySource : IListingSource
         {
             int windowHours = picked.EbayAuctionHours > 0 ? picked.EbayAuctionHours : DefaultAuctionWindowHours;
             DateTime cutoffUtc = (utcNowOverride ?? DateTime.UtcNow).AddHours(windowHours);
-            string endRange = $"[..{cutoffUtc:yyyy-MM-ddTHH:mm:ssZ}]";
+            string endRange = $"[..{cutoffUtc.ToString("yyyy-MM-dd'T'HH':'mm':'ss'Z'", CultureInfo.InvariantCulture)}]";
             string filter = $"buyingOptions:{{AUCTION}},deliveryCountry:NL,itemEndDate:{endRange}";
             if (picked.MaxPrice > 0)
             {
@@ -896,7 +959,29 @@ public class EbaySource : IListingSource
         return $"{SearchEndpoint}?q={Uri.EscapeDataString(picked.Query)}&filter={Uri.EscapeDataString(binFilter)}&sort=newlyListed&limit=20";
     }
 
-    public static List<Listing> ParseBrowseJson(string json)
+    // Enforces strict Buy-It-Now vs Auction isolation and per-rule auction=N end-time windows
+    // (when multiple auction rules with different windows share the same eBay category slot).
+    public static bool MatchesRuleModeAndWindow(Listing ad, SearchRule rule, DateTime? utcNowOverride = null)
+    {
+        if (!rule.Ebay || rule.EbayAuction != ad.IsAuction)
+        {
+            return false;
+        }
+
+        if (rule.EbayAuction && ad.AuctionEndsAtUtc != DateTime.MinValue)
+        {
+            DateTime utcNow = utcNowOverride ?? DateTime.UtcNow;
+            int windowHours = rule.EbayAuctionHours > 0 ? rule.EbayAuctionHours : DefaultAuctionWindowHours;
+            if (ad.AuctionEndsAtUtc <= utcNow || ad.AuctionEndsAtUtc > utcNow.AddHours(windowHours))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    public static List<Listing> ParseBrowseJson(string json, bool? auctionMode = null)
     {
         List<Listing> ads = new List<Listing>();
         try
@@ -924,26 +1009,44 @@ public class EbaySource : IListingSource
                 }
 
                 bool hasAuctionOption = false;
+                bool hasFixedPriceOption = false;
                 if (item.TryGetProperty("buyingOptions", out JsonElement buyOpts) && buyOpts.ValueKind == JsonValueKind.Array)
                 {
                     foreach (JsonElement bo in buyOpts.EnumerateArray())
                     {
-                        if (bo.ValueKind == JsonValueKind.String &&
-                            string.Equals(bo.GetString(), "AUCTION", StringComparison.OrdinalIgnoreCase))
+                        if (bo.ValueKind == JsonValueKind.String)
                         {
-                            hasAuctionOption = true;
-                            break;
+                            string opt = bo.GetString() ?? "";
+                            if (opt.Equals("AUCTION", StringComparison.OrdinalIgnoreCase))
+                            {
+                                hasAuctionOption = true;
+                            }
+                            else if (opt.Equals("FIXED_PRICE", StringComparison.OrdinalIgnoreCase))
+                            {
+                                hasFixedPriceOption = true;
+                            }
                         }
                     }
                 }
 
                 bool hasCurrentBid = TryReadMoneyEur(item, "currentBidPrice", out double currentBidPrice) && currentBidPrice > 0;
-                bool isAuction = hasAuctionOption || hasCurrentBid;
+                // When fetching a Buy It Now slot (auctionMode == false), always parse hybrid AUCTION+FIXED_PRICE
+                // listings using their Buy It Now price instead of their low starting bid.
+                bool isAuction = auctionMode.HasValue
+                    ? auctionMode.Value
+                    : ((hasAuctionOption || hasCurrentBid) && !hasFixedPriceOption);
 
                 double itemPrice;
-                if (isAuction && hasCurrentBid)
+                if (isAuction)
                 {
-                    itemPrice = currentBidPrice;
+                    if (hasCurrentBid)
+                    {
+                        itemPrice = currentBidPrice;
+                    }
+                    else if (!TryReadMoneyEur(item, "price", out itemPrice) || itemPrice <= 0)
+                    {
+                        continue;
+                    }
                 }
                 else if (!TryReadMoneyEur(item, "price", out itemPrice) || itemPrice <= 0)
                 {
@@ -951,35 +1054,46 @@ public class EbaySource : IListingSource
                 }
 
                 int bidCount = 0;
-                if (item.TryGetProperty("bidCount", out JsonElement bcEl) &&
+                if (isAuction &&
+                    item.TryGetProperty("bidCount", out JsonElement bcEl) &&
                     bcEl.ValueKind == JsonValueKind.Number && bcEl.TryGetInt32(out int parsedBids) && parsedBids > 0)
                 {
                     bidCount = parsedBids;
                 }
 
                 DateTime auctionEndsAtUtc = DateTime.MinValue;
-                string endStr = ReadStr(item, "itemEndDate");
-                if (endStr != "" &&
-                    DateTimeOffset.TryParse(endStr, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out DateTimeOffset endDto))
+                if (isAuction)
                 {
-                    auctionEndsAtUtc = endDto.UtcDateTime;
+                    string endStr = ReadStr(item, "itemEndDate");
+                    if (endStr != "" &&
+                        DateTimeOffset.TryParse(endStr, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out DateTimeOffset endDto))
+                    {
+                        auctionEndsAtUtc = endDto.UtcDateTime;
+                    }
                 }
 
                 double shippingCost = 0;
                 bool hasShippingInfo = false;
+                bool hasUnsupportedShippingCurrency = false;
                 if (item.TryGetProperty("shippingOptions", out JsonElement shipOpts) &&
                     shipOpts.ValueKind == JsonValueKind.Array && shipOpts.GetArrayLength() > 0)
                 {
                     double cheapestShip = double.MaxValue;
                     foreach (JsonElement opt in shipOpts.EnumerateArray())
                     {
-                        if (opt.TryGetProperty("shippingCost", out JsonElement scEl) &&
-                            TryReadMoneyEurElement(scEl, out double sc))
+                        if (opt.TryGetProperty("shippingCost", out JsonElement scEl))
                         {
-                            hasShippingInfo = true;
-                            if (sc < cheapestShip)
+                            if (TryReadMoneyEurElement(scEl, out double sc))
                             {
-                                cheapestShip = sc;
+                                hasShippingInfo = true;
+                                if (sc < cheapestShip)
+                                {
+                                    cheapestShip = sc;
+                                }
+                            }
+                            else
+                            {
+                                hasUnsupportedShippingCurrency = true;
                             }
                         }
                         else if (ReadStr(opt, "shippingCostType").Equals("FREE", StringComparison.OrdinalIgnoreCase))
@@ -992,6 +1106,11 @@ public class EbaySource : IListingSource
                     if (cheapestShip < double.MaxValue)
                     {
                         shippingCost = cheapestShip;
+                    }
+                    else if (hasUnsupportedShippingCurrency && !hasShippingInfo)
+                    {
+                        // Skip items whose only shipping option is in a non-EUR currency instead of pretending shipping is €0
+                        continue;
                     }
                 }
 
@@ -1035,27 +1154,39 @@ public class EbaySource : IListingSource
                     }
                 }
 
-                string city = "Deutschland (DE)";
-                string country = "DE";
+                string city = "Unknown";
+                string country = "";
                 if (item.TryGetProperty("itemLocation", out JsonElement locEl) && locEl.ValueKind == JsonValueKind.Object)
                 {
                     string c = ReadStr(locEl, "city");
                     string cc = ReadStr(locEl, "country");
                     if (cc != "") country = cc.ToUpperInvariant();
-                    city = c != "" ? $"{c} ({country})" : country;
+                    city = c != "" && country != "" ? $"{c} ({country})" : (c != "" ? c : (country != "" ? country : "Unknown"));
                 }
 
                 DateTime postedAt = DateTime.MinValue;
+                DateTime postedAtUtc = DateTime.MinValue;
                 string createdStr = ReadStr(item, "itemCreationDate");
                 if (createdStr != "" &&
-                    DateTimeOffset.TryParse(createdStr, CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTimeOffset dto))
+                    DateTimeOffset.TryParse(createdStr, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out DateTimeOffset dto))
                 {
                     postedAt = dto.LocalDateTime;
+                    postedAtUtc = dto.UtcDateTime;
                 }
 
                 string condition = ReadStr(item, "condition");
-                // Clean short stable ID (eBay REST IDs look like "v1|123456789012|0")
-                string cleanId = rawId.Contains('|') ? rawId.Split('|')[1] : rawId;
+                // Clean short stable ID (eBay REST IDs look like "v1|123456789012|0" or "v1|123456789012|4412345")
+                string cleanId = rawId;
+                if (rawId.Contains('|'))
+                {
+                    string[] idParts = rawId.Split('|');
+                    if (idParts.Length >= 2 && idParts[1] != "")
+                    {
+                        cleanId = idParts.Length >= 3 && idParts[2] != "" && idParts[2] != "0"
+                            ? $"{idParts[1]}-{idParts[2]}"
+                            : idParts[1];
+                    }
+                }
 
                 string kindLabel = isAuction ? "eBay.de Auction" : "eBay.de Buy It Now";
                 ads.Add(new Listing
@@ -1065,7 +1196,8 @@ public class EbaySource : IListingSource
                     Title = title,
                     Description = condition != "" ? $"{kindLabel} · {condition}" : kindLabel,
                     Price = totalPrice,
-                    EstimatedShipping = shippingCost,
+                    // Shipping is already included in Price for eBay.de; keep EstimatedShipping for display/transparency (profit math skips double-counting eBay shipping)
+                    EstimatedShipping = Math.Round(shippingCost, 2),
                     PriceType = isAuction ? "AUCTION" : "FIXED",
                     PriceText = priceText,
                     IsAuction = isAuction,
@@ -1086,6 +1218,7 @@ public class EbaySource : IListingSource
                     Photo = photo,
                     PhotoCount = photo != "" ? 1 : 0,
                     PostedAt = postedAt,
+                    PostedAtUtc = postedAtUtc,
                     Date = createdStr,
                     Link = webUrl
                 });
@@ -1144,7 +1277,10 @@ public class EbaySource : IListingSource
                 BotLog.Write($"eBay OAuth token request failed ({(int)resp.StatusCode}).");
                 lock (stateLock)
                 {
-                    blockedUntil = DateTime.Now.AddMinutes(15);
+                    if (clientId == idSnapshot && clientSecret == secretSnapshot)
+                    {
+                        blockedUntilUtc = DateTime.UtcNow.AddMinutes(15);
+                    }
                 }
                 return null;
             }
@@ -1164,6 +1300,11 @@ public class EbaySource : IListingSource
 
             lock (stateLock)
             {
+                // Don't overwrite newly rotated credentials with a token minted for old credentials
+                if (clientId != idSnapshot || clientSecret != secretSnapshot)
+                {
+                    return null;
+                }
                 accessToken = tok;
                 tokenExpiresAt = DateTime.UtcNow.AddSeconds(Math.Max(60, expiresIn - 120));
             }
@@ -1184,7 +1325,7 @@ public class EbaySource : IListingSource
             clientSecret = (newClientSecret ?? "").Trim();
             accessToken = "";
             tokenExpiresAt = DateTime.MinValue;
-            blockedUntil = DateTime.MinValue;
+            blockedUntilUtc = DateTime.MinValue;
             apiRemaining = -1;
             apiResetUtc = DateTime.MinValue;
             lastAnalyticsSyncUtc = DateTime.MinValue;
@@ -1235,37 +1376,40 @@ public class EbaySource : IListingSource
     // Writes EBAY_CLIENT_ID / EBAY_CLIENT_SECRET into secrets.txt (line 5 onward), keeping lines 1-4 and any other extras.
     public static void SaveCredentials(string secretsPath, string newClientId, string newClientSecret)
     {
-        List<string> lines = File.Exists(secretsPath) ? File.ReadAllLines(secretsPath).ToList() : new List<string>();
-        while (lines.Count < 4)
+        lock (UserSession.SecretsFileLock)
         {
-            lines.Add("");
-        }
-
-        List<string> result = lines.Take(4).ToList();
-        for (int i = 4; i < lines.Count; i++)
-        {
-            string trimmed = lines[i].Trim();
-            if (trimmed.StartsWith("EBAY_CLIENT_ID=", StringComparison.OrdinalIgnoreCase) ||
-                trimmed.StartsWith("EBAY_CLIENT_SECRET=", StringComparison.OrdinalIgnoreCase))
+            List<string> lines = File.Exists(secretsPath) ? File.ReadAllLines(secretsPath).ToList() : new List<string>();
+            while (lines.Count < 4)
             {
-                continue;
+                lines.Add("");
             }
 
-            result.Add(lines[i]);
+            List<string> result = lines.Take(4).ToList();
+            for (int i = 4; i < lines.Count; i++)
+            {
+                string trimmed = lines[i].Trim();
+                if (trimmed.StartsWith("EBAY_CLIENT_ID=", StringComparison.OrdinalIgnoreCase) ||
+                    trimmed.StartsWith("EBAY_CLIENT_SECRET=", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                result.Add(lines[i]);
+            }
+
+            // Drop old positional key lines (lines without '=') so they can't shadow the new ones.
+            result = result.Take(4).Concat(result.Skip(4).Where(l => l.Trim() == "" || l.TrimStart().StartsWith('#') || l.Contains('='))).ToList();
+
+            if (newClientId.Trim() != "" && newClientSecret.Trim() != "")
+            {
+                result.Add("EBAY_CLIENT_ID=" + newClientId.Trim());
+                result.Add("EBAY_CLIENT_SECRET=" + newClientSecret.Trim());
+            }
+
+            string temp = secretsPath + ".tmp";
+            File.WriteAllLines(temp, result);
+            File.Move(temp, secretsPath, overwrite: true);
         }
-
-        // Drop old positional key lines (lines without '=') so they can't shadow the new ones.
-        result = result.Take(4).Concat(result.Skip(4).Where(l => l.Trim() == "" || l.TrimStart().StartsWith('#') || l.Contains('='))).ToList();
-
-        if (newClientId.Trim() != "" && newClientSecret.Trim() != "")
-        {
-            result.Add("EBAY_CLIENT_ID=" + newClientId.Trim());
-            result.Add("EBAY_CLIENT_SECRET=" + newClientSecret.Trim());
-        }
-
-        string temp = secretsPath + ".tmp";
-        File.WriteAllLines(temp, result);
-        File.Move(temp, secretsPath, overwrite: true);
     }
 
     // EU only: anything from outside (GB, CH, US, CN, ...) means import VAT + handling fees on top.
@@ -1288,6 +1432,9 @@ public class EbaySource : IListingSource
         [333] = "175669",  // SSD -> Solid State Drives (SSD)
         [3019] = "42017",  // Voedingen -> Netzteile
         [328] = "179",     // Desktop-pc's (incl. mini PCs) -> PC Desktops & All-in-Ones
+        [339] = "177",     // Laptops -> Notebooks & Netbooks
+        [325] = "177",     // MacBooks / Apple Laptops -> Notebooks & Netbooks
+        [336] = "80053",   // Monitoren -> Monitore
         [2954] = "139971", // PlayStation 5 -> Konsolen
         [2955] = "139971", // Xbox Series -> Konsolen
         [2894] = "139971", // PlayStation 4 -> Konsolen
@@ -1304,25 +1451,26 @@ public class EbaySource : IListingSource
     };
 
     // Keyword fallback for searches without a mapped Marktplaats subcategory (e.g. "rtx 4070;300;322;;ebay")
-    // so they share existing eBay.de category firehose slots instead of burning individual per-query slots.
+    // Whole systems (laptops, desktops, monitors, controllers, tablets, headphones) are checked BEFORE loose components
+    // so "rtx 4070 laptop" or "ipad" doesn't get misrouted to loose GPUs or smartphones.
     private static readonly (string CategoryId, string[] Keywords)[] KeywordCategoryHints =
     {
+        ("177", new[] { "laptop", "macbook", "thinkpad", "elitebook", "probook", "xps 13", "xps 15", "zenbook" }),
+        ("179", new[] { "lenovo tiny", "elitedesk", "optiplex", "prodesk", "nuc", "mac mini", "mini pc", "game pc", "gaming pc", "desktop pc" }),
+        ("80053", new[] { "monitor", "odyssey", "ultragear", "ultrawide", "oled 27", "oled 32", "oled 34" }),
+        ("117042", new[] { "dualsense", "joycon", "joy-con", "pro controller", "elite controller", "controller" }),
+        ("171485", new[] { "ipad", "galaxy tab" }),
+        ("112529", new[] { "koptelefoon", "airpods", "wh-1000", "wf-1000", "bose qc" }),
         ("27386", new[] { "rtx ", "gtx ", "rx 5", "rx 6", "rx 7", "rx 9", "radeon", "geforce", "videokaart", "gpu", "arc a", "arc b" }),
         ("164", new[] { "ryzen", "core i3", "core i5", "core i7", "core i9", "core ultra", "5600x", "5700x", "5800x", "5900x", "5950x", "7600x", "7700x", "7800x3d", "7950x", "9800x3d", "12400", "12600", "12700", "12900", "13600", "13700", "13900", "14600", "14700", "14900", "processor" }),
         ("170083", new[] { "ddr3", "ddr4", "ddr5", "sodimm", "so-dimm", "werkgeheugen" }),
         ("175669", new[] { "nvme", "m.2", "ssd" }),
         ("1244", new[] { "moederbord", "mainboard", "motherboard", "b450", "b550", "b650", "x570", "x670", "z690", "z790", "am4", "am5", "lga1700" }),
         ("42017", new[] { "voeding", "psu", "rm750", "rm850", "rm1000" }),
-        ("80053", new[] { "monitor", "odyssey", "ultragear", "ultrawide", "oled 27", "oled 32", "oled 34" }),
-        ("177", new[] { "laptop", "macbook", "thinkpad", "elitebook", "probook", "xps 13", "xps 15", "zenbook" }),
-        ("179", new[] { "lenovo tiny", "elitedesk", "optiplex", "prodesk", "nuc", "mac mini", "mini pc", "game pc" }),
         ("9355", new[] { "iphone", "galaxy s2", "galaxy a5", "galaxy a3", "pixel 7", "pixel 8", "pixel 9", "oneplus" }),
-        ("171485", new[] { "ipad", "galaxy tab" }),
-        ("112529", new[] { "koptelefoon", "airpods", "wh-1000", "wf-1000", "bose qc" }),
         ("42014", new[] { "behuizing", "pc case" }),
         ("131486", new[] { "noctua", "aio ", "waterkoeling", "cpu koeler" }),
         ("56083", new[] { "hdd", "harde schijf", "ironwolf", "wd red" }),
-        ("117042", new[] { "dualsense", "joycon", "joy-con", "pro controller", "elite controller" }),
         ("139971", new[] { "ps5", "ps4", "playstation", "xbox", "nintendo switch", "switch lite", "switch oled", "steam deck", "gameboy", "game boy", "nintendo ds", "3ds", "wii u" })
     };
 
@@ -1333,12 +1481,18 @@ public class EbaySource : IListingSource
             return bySub;
         }
 
+        string inferred = InferEbayCategoryFromQuery(rule.Query);
+        if (inferred != "")
+        {
+            return inferred;
+        }
+
         if (rule.SubCategory <= 0 && EbayCategoryByCategory.TryGetValue(rule.Category ?? "", out string? byCat))
         {
             return byCat;
         }
 
-        return InferEbayCategoryFromQuery(rule.Query);
+        return "";
     }
 
     public static string InferEbayCategoryFromQuery(string query)
@@ -1491,10 +1645,11 @@ public class EbaySource : IListingSource
     }
 
     // Urgent searches jump the queue: up to 2 of every 3 eBay calls go to due urgent searches,
-    // so they're checked every few minutes instead of waiting their turn behind ~100 normal ones.
-    // Every 3rd call still goes to the normal searches so those never starve.
+    // and Slow slots get a guaranteed turn every 5 normal calls so they never starve.
     private const int UrgentCallsPerNormalCall = 2;
+    private const int NormalCallsPerSlowCall = 5;
     private int urgentStreak;
+    private int normalStreak;
 
     // Adaptive dead-category backoff: quiet slots with repeated 0-new-item polls back off gently
     // (up to 4 min normal / 2 min urgent) so hot slots (GPUs, CPUs, Consoles) get polled every ~45-60s
@@ -1535,7 +1690,7 @@ public class EbaySource : IListingSource
 
     private SearchRule? PickDueRule(IReadOnlyList<SearchRule> rules, TimeSpan perQueryInterval)
     {
-        DateTime now = DateTime.Now;
+        DateTime nowUtc = DateTime.UtcNow;
         SearchRule? bestUrgent = null;
         SearchRule? bestNormal = null;
         SearchRule? bestSlow = null;
@@ -1549,7 +1704,7 @@ public class EbaySource : IListingSource
             {
                 DateTime last = lastCheckPerQuery.GetValueOrDefault(rule.Query, DateTime.MinValue);
                 TimeSpan slotWait = GetAdaptiveSlotIntervalUnlocked(rule, perQueryInterval);
-                if (now - last < slotWait)
+                if (nowUtc - last < slotWait)
                 {
                     continue;
                 }
@@ -1577,7 +1732,10 @@ public class EbaySource : IListingSource
                 }
             }
 
-            SearchRule? bestNonUrgent = bestNormal ?? bestSlow;
+            SearchRule? bestNonUrgent = bestNormal != null && (bestSlow == null || normalStreak < NormalCallsPerSlowCall)
+                ? bestNormal
+                : (bestSlow ?? bestNormal);
+
             if (bestUrgent != null && (bestNonUrgent == null || urgentStreak < UrgentCallsPerNormalCall))
             {
                 urgentStreak++;
@@ -1587,6 +1745,14 @@ public class EbaySource : IListingSource
             if (bestNonUrgent != null)
             {
                 urgentStreak = 0;
+                if (bestNonUrgent == bestSlow)
+                {
+                    normalStreak = 0;
+                }
+                else
+                {
+                    normalStreak++;
+                }
                 return bestNonUrgent;
             }
 
@@ -1618,7 +1784,7 @@ public class EbaySource : IListingSource
 
         lock (stateLock)
         {
-            lastCheckPerQuery[picked.Query] = DateTime.Now;
+            lastCheckPerQuery[picked.Query] = DateTime.UtcNow;
         }
         return picked.Query;
     }
@@ -1628,17 +1794,27 @@ public class EbaySource : IListingSource
     private void RolloverDayUnlocked(DateTime utcNow)
     {
         DateOnly today = CurrentEbayQuotaDayUtc(utcNow);
-        bool resetByApi = apiResetUtc != DateTime.MinValue && utcNow >= apiResetUtc;
-        if (today != callsDate || resetByApi)
+        if (apiResetUtc != DateTime.MinValue)
+        {
+            // When eBay's Analytics API gave us an exact reset timestamp, only roll over once utcNow >= apiResetUtc
+            // so clock skew never wipes callsToday mid-window.
+            if (utcNow >= apiResetUtc)
+            {
+                callsDate = today;
+                callsToday = 0;
+                quotaCapLogged = false;
+                apiRemaining = -1;
+                apiResetUtc = DateTime.MinValue;
+            }
+            return;
+        }
+
+        if (today != callsDate)
         {
             callsDate = today;
             callsToday = 0;
             quotaCapLogged = false;
-            if (resetByApi)
-            {
-                apiRemaining = -1;
-                apiResetUtc = DateTime.MinValue;
-            }
+            apiRemaining = -1;
         }
     }
 

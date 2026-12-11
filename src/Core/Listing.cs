@@ -51,6 +51,7 @@ public class Listing
     public int Views { get; set; } = -1;
     public int Saves { get; set; } = -1;
     public DateTime PostedAt { get; set; } = DateTime.MinValue;
+    public DateTime PostedAtUtc { get; set; } = DateTime.MinValue;
     public int BidCount { get; set; } = 0;
     public double HighestBid { get; set; } = 0;
     public int SellerYears { get; set; } = -1;
@@ -65,6 +66,15 @@ public class Listing
     public string HintQuestion { get; set; } = "";
     public double TypicalPrice { get; set; } = 0;
     public int TypicalCount { get; set; } = 0;
+    public string TypicalVariantLabel { get; set; } = "";
+    public double EstimatedRepairCost { get; set; } = 0;
+    public string RepairCostSummary { get; set; } = "";
+    public int BatteryHealthPct { get; set; } = -1;
+    public double BatteryPenalty { get; set; } = 0;
+    public double ComputedMaxBuy { get; set; } = 0;
+    public bool IsStockPhoto { get; set; } = false;
+    public string StockPhotoWarning { get; set; } = "";
+    public string RedFlagLine { get; set; } = "";
     public string LiquidityNote { get; set; } = "";
     public string RepostInfo { get; set; } = "";
     public bool CrossSellerRepost { get; set; } = false;
@@ -84,6 +94,8 @@ public class Listing
     public string AiPlate { get; set; } = "";
     public string AiOpener { get; set; } = "";
     public bool PageDetailsLoaded { get; set; } = false;
+    public bool IsReserved { get; set; } = false;
+    public bool IsNotFound { get; set; } = false;
     public bool UsedFallbackParse { get; set; } = false;
     public string FallbackParseNote { get; set; } = "";
 
@@ -101,8 +113,7 @@ public class Listing
 
     private static readonly object LoggedAttrKeysLock = new object();
     private static readonly HashSet<string> LoggedAttrKeyCategories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-    private static readonly Regex MileageDigitsRegex = new Regex(@"(\d{1,3}(?:[.\s]\d{3})+|\d{4,6})", RegexOptions.Compiled);
-    private static readonly Regex YearRegex = new Regex(@"\b(19[6-9]\d|20[0-3]\d)\b", RegexOptions.Compiled);
+    private static readonly Regex YearRegex = new Regex(@"\b(19[5-9]\d|20[0-3]\d)\b", RegexOptions.Compiled);
 
     public static string FormatEuro(double amount)
     {
@@ -162,7 +173,7 @@ public class Listing
         }
 
         string priority = ReadStr(json, "priorityProduct", "NONE");
-        ad.IsBumped = priority != "NONE";
+        ad.IsBumped = !string.IsNullOrWhiteSpace(priority) && !priority.Equals("NONE", StringComparison.OrdinalIgnoreCase);
 
         if (json.TryGetProperty("traits", out JsonElement traits) && traits.ValueKind == JsonValueKind.Array)
         {
@@ -186,6 +197,7 @@ public class Listing
 
             if (priceType == "FAST_BID")
             {
+                ad.Price = 0;
                 ad.PriceText = "Bieden";
             }
             else if (priceType == "MIN_BID" && ad.Price == 0)
@@ -198,11 +210,23 @@ public class Listing
             }
             else if (priceType == "FREE")
             {
+                ad.Price = 0;
                 ad.PriceText = "Gratis";
             }
             else if (priceType == "SEE_DESCRIPTION")
             {
+                ad.Price = 0;
                 ad.PriceText = "Zie omschrijving";
+            }
+            else if (priceType == "NOTK")
+            {
+                ad.Price = 0;
+                ad.PriceText = "N.o.t.k.";
+            }
+            else if (priceType == "RESERVED")
+            {
+                ad.IsReserved = true;
+                ad.PriceText = ad.Price > 0 ? FormatEuro(ad.Price) : "Gereserveerd";
             }
         }
 
@@ -262,7 +286,7 @@ public class Listing
                     ad.Attributes[key] = value;
                 }
 
-                if (key == "delivery")
+                if (key.Equals("delivery", StringComparison.OrdinalIgnoreCase) && value != "")
                 {
                     ad.Delivery = value;
                     if (value.Contains("Verzenden", StringComparison.OrdinalIgnoreCase))
@@ -270,7 +294,7 @@ public class Listing
                         ad.CanShip = true;
                     }
                 }
-                else if (key == "condition")
+                else if (key.Equals("condition", StringComparison.OrdinalIgnoreCase) && value != "")
                 {
                     ad.Condition = value;
                 }
@@ -337,16 +361,12 @@ public class Listing
             }
         }
 
-        if (TryGetAnyAttr(out string kmVal, "mileage", "kilometerstand", "odometer", "kilometers"))
+        if (TryGetAnyAttr(out string kmVal, "mileage", "kilometerstand", "kmStand", "odometer", "kilometers"))
         {
-            Match km = MileageDigitsRegex.Match(kmVal);
-            if (km.Success)
+            string digitsOnly = new string(kmVal.Where(char.IsDigit).ToArray());
+            if (digitsOnly.Length > 0 && int.TryParse(digitsOnly, NumberStyles.Integer, CultureInfo.InvariantCulture, out int miles) && miles >= 0)
             {
-                string digits = km.Groups[1].Value.Replace(".", "").Replace(" ", "");
-                if (int.TryParse(digits, NumberStyles.Integer, CultureInfo.InvariantCulture, out int miles) && miles >= 0)
-                {
-                    CarMileageKm = miles;
-                }
+                CarMileageKm = miles;
             }
         }
 
@@ -360,7 +380,7 @@ public class Listing
             CarGearbox = gearVal.Trim();
         }
 
-        if (TryGetAnyAttr(out string plateVal, "kenteken", "licensePlate", "license_plate"))
+        if (TryGetAnyAttr(out string plateVal, "kenteken", "licensePlate", "license_plate", "plate"))
         {
             string norm = RdwLookup.NormalizePlate(plateVal);
             if (RdwLookup.IsValidDutchPlate(norm))
@@ -430,27 +450,25 @@ public class Listing
     }
 
     // Cached tokenized Title+Description so matching 150 searches against 1 listing doesn't re-split 150 times
-    private string? cachedTokensTitle;
-    private string? cachedTokensDesc;
-    private string[]? cachedTextWords;
-    private string? cachedSquashedText;
+    private sealed record SearchTokenCache(string Title, string Desc, char[] Separators, string[] Words, string Squashed);
+    private SearchTokenCache? tokenCache;
 
     public (string[] Words, string Squashed) GetSearchTokens(char[] separators)
     {
-        if (cachedTextWords != null && cachedSquashedText != null &&
-            ReferenceEquals(cachedTokensTitle, Title) && ReferenceEquals(cachedTokensDesc, Description))
+        string t = Title ?? "";
+        string d = Description ?? "";
+        SearchTokenCache? cached = Volatile.Read(ref tokenCache);
+        if (cached != null && ReferenceEquals(cached.Title, t) && ReferenceEquals(cached.Desc, d) &&
+            ReferenceEquals(cached.Separators, separators))
         {
-            return (cachedTextWords, cachedSquashedText);
+            return (cached.Words, cached.Squashed);
         }
 
-        string[] words = (Title + " " + Description)
+        string[] words = (t + " " + d)
             .ToLowerInvariant()
             .Split(separators, StringSplitOptions.RemoveEmptyEntries);
         string squashed = string.Concat(words);
-        cachedTokensTitle = Title;
-        cachedTokensDesc = Description;
-        cachedTextWords = words;
-        cachedSquashedText = squashed;
+        Volatile.Write(ref tokenCache, new SearchTokenCache(t, d, separators, words, squashed));
         return (words, squashed);
     }
 
@@ -458,8 +476,28 @@ public class Listing
     public Listing Clone()
     {
         Listing copy = (Listing)MemberwiseClone();
-        copy.PhotoUrls = new List<string>(PhotoUrls);
-        copy.Attributes = new Dictionary<string, string>(Attributes, StringComparer.OrdinalIgnoreCase);
+        copy.PhotoUrls = PhotoUrls != null ? new List<string>(PhotoUrls) : new List<string>();
+        copy.Attributes = Attributes != null
+            ? new Dictionary<string, string>(Attributes, StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (RdwInfo != null)
+        {
+            copy.RdwInfo = new RdwVehicleInfo
+            {
+                Plate = RdwInfo.Plate,
+                Brand = RdwInfo.Brand,
+                Model = RdwInfo.Model,
+                FirstRegistration = RdwInfo.FirstRegistration,
+                ApkExpiry = RdwInfo.ApkExpiry,
+                ApkExpired = RdwInfo.ApkExpired,
+                Insured = RdwInfo.Insured,
+                OdometerJudgment = RdwInfo.OdometerJudgment,
+                Fuel = RdwInfo.Fuel,
+                WaitingForInspection = RdwInfo.WaitingForInspection,
+                Exported = RdwInfo.Exported,
+                TitleMismatchWarning = RdwInfo.TitleMismatchWarning
+            };
+        }
         return copy;
     }
 }

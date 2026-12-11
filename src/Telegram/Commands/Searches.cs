@@ -168,7 +168,7 @@ public partial class CommandHandler
             $"🔗 Parsed from link:\n• Search: <b>{Encode(pendingRule.Query)}</b>\n• Category: <b>{Encode(catLabel)}</b>\n\n💶 What's your max price in whole euros? (or /cancel)",
             parseMode: "HTML");
     }
-    private async Task HandleStepInput(string text)
+    private async Task HandleStepInput(string text, long messageId = 0)
     {
         if (await TryHandleCarStepInput(text))
         {
@@ -192,6 +192,13 @@ public partial class CommandHandler
         }
         else if (step == "add_price")
         {
+            if (string.IsNullOrWhiteSpace(pendingRule.Query))
+            {
+                step = "";
+                await session.Telegram.SendText("⚠️ That prompt expired. Send /add to add a search.");
+                return;
+            }
+
             string priceInput = text.Replace("€", "").Trim();
             if (!int.TryParse(priceInput, out int price) || price < 0)
             {
@@ -211,6 +218,13 @@ public partial class CommandHandler
         }
         else if (step == "add_category")
         {
+            if (string.IsNullOrWhiteSpace(pendingRule.Query))
+            {
+                step = "";
+                await session.Telegram.SendText("⚠️ That prompt expired. Send /add to add a search.");
+                return;
+            }
+
             if (!SearchList.TryParseCategory(text, out string cat, out int sub, out string catError))
             {
                 await session.Telegram.SendText("❌ " + catError + " (or tap a button above, or /cancel)");
@@ -223,8 +237,39 @@ public partial class CommandHandler
         }
         else if (step == "add_skip")
         {
+            if (string.IsNullOrWhiteSpace(pendingRule.Query))
+            {
+                step = "";
+                await session.Telegram.SendText("⚠️ That prompt expired. Send /add to add a search.");
+                return;
+            }
+
             pendingRule.SkipWords = ParseSkipWords(text);
             await AskUrgentForAdd();
+        }
+        else if (step == "add_urgent")
+        {
+            if (string.IsNullOrWhiteSpace(pendingRule.Query))
+            {
+                step = "";
+                await session.Telegram.SendText("⚠️ That prompt expired. Send /add to add a search.");
+                return;
+            }
+
+            string tierChoice = text.Trim().ToLowerInvariant();
+            if (tierChoice is not ("urgent" or "yes" or "ja" or "normal" or "normaal" or "no" or "nee" or "slow" or "langzaam"))
+            {
+                await session.Telegram.SendText("❌ Tap a button above or type <code>urgent</code>, <code>normal</code>, or <code>slow</code>. (or /cancel)", parseMode: "HTML");
+                return;
+            }
+
+            step = "";
+            pendingRule.Urgent = tierChoice is "urgent" or "yes" or "ja";
+            pendingRule.Slow = tierChoice is "slow" or "langzaam";
+            SearchRule toSave = pendingRule;
+            pendingRule = new SearchRule();
+            string result = AppendAddBudgetWarning(toSave, session.SearchList.AddRule(toSave));
+            await session.Telegram.SendText(result, HomeButtonMarkup(), parseMode: "HTML");
         }
         else if (step == "list_find")
         {
@@ -256,6 +301,7 @@ public partial class CommandHandler
 
             rule.MaxPrice = price;
             session.SearchList.UpdateRule(rule);
+            session.AutoPrices.RemoveOverride(rule.Key);
             await SendSearchDetail(rule, editReturnPage);
         }
         else if (step == "edit_skip")
@@ -324,34 +370,39 @@ public partial class CommandHandler
             }
 
             step = "";
-            FlipItem? item = session.FlipTracker.MarkSold($"#{editFlipId}", sellPrice);
+            FlipItem? item = session.FlipTracker.MarkSold($"#{editFlipId}", sellPrice, out double? prevSellPrice);
             if (item == null)
             {
                 await session.Telegram.SendText("⚠️ That flip no longer exists.");
                 return;
             }
 
-            session.AdjustBudget(sellPrice);
+            session.AdjustBudget(sellPrice - (prevSellPrice ?? 0));
             await SendSaleCelebration(item);
         }
         else if (step == "watch_target")
         {
             WatchItem? item = session.Watchlist.Get(targetWatchId);
-            step = "";
             if (item == null)
             {
+                step = "";
                 await session.Telegram.SendText("⚠️ That listing is no longer in your watchlist.");
                 return;
             }
 
             if (!TryParseEuro(text, out double target) || target < 0)
             {
-                await session.Telegram.SendText("❌ Send a number like 80 (or 0 to alert on any drop).");
+                await session.Telegram.SendText("❌ Send a number like 80 (or 0 to alert on any drop). (or /cancel)");
                 return;
             }
 
-            item.TargetPrice = target;
-            session.Watchlist.Save();
+            step = "";
+            if (!session.Watchlist.TryUpdateTargetPrice(targetWatchId, target))
+            {
+                await session.Telegram.SendText("⚠️ That listing is no longer in your watchlist.");
+                return;
+            }
+
             string note = target > 0 ? $"≤ {Listing.FormatEuro(target)}" : "any price drop";
             await session.Telegram.SendText($"🎯 Target price for <b>{Encode(item.Title)}</b> set to {note}.", parseMode: "HTML");
         }
@@ -372,10 +423,12 @@ public partial class CommandHandler
         else if (step == "ai_key")
         {
             step = "";
+            bool deleted = messageId > 0 && await session.Telegram.DeleteMessage(messageId);
             session.AiGrader.SaveApiKey(text);
             session.Settings.AiEnabled = true;
             session.Settings.Save();
-            await session.Telegram.SendText("✅ API key saved and AI grader turned ON!");
+            string delNote = deleted ? "" : "\n⚠️ Couldn't auto-delete your key message — please delete it manually.";
+            await session.Telegram.SendText("✅ API key saved and AI grader turned ON!" + delNote);
             await SendAiMenu();
         }
         else if (step == "ai_model")
@@ -419,8 +472,7 @@ public partial class CommandHandler
         else if (step == "set_postcode")
         {
             string clean = text.Trim().ToUpperInvariant().Replace(" ", "");
-            if (clean.Length == 6 && int.TryParse(clean.Substring(0, 4), out _) &&
-                char.IsLetter(clean[4]) && char.IsLetter(clean[5]))
+            if (DutchPostcodeRegex.IsMatch(clean))
             {
                 session.Postcode = clean;
                 session.SaveProfile();
@@ -436,7 +488,7 @@ public partial class CommandHandler
         else if (step == "set_km")
         {
             string clean = text.ToLowerInvariant().Replace("km", "").Trim();
-            if (int.TryParse(clean, out int km) && km >= 0)
+            if (int.TryParse(clean, out int km) && km >= 0 && km <= 500)
             {
                 session.PickupKm = km;
                 session.SaveProfile();
@@ -446,7 +498,7 @@ public partial class CommandHandler
             }
             else
             {
-                await session.Telegram.SendText("❌ Send a whole number (0 = shipping only), like 10. (or /cancel)");
+                await session.Telegram.SendText("❌ Send a whole number between 0 and 500 (0 = shipping only), like 25. (or /cancel)");
             }
         }
         else if (step == "set_night_hours")
@@ -470,6 +522,10 @@ public partial class CommandHandler
             {
                 await session.Telegram.SendText("❌ Send two hours separated by a dash, like 23-7 or 22-8. (or /cancel)");
             }
+        }
+        else
+        {
+            step = "";
         }
     }
     private async Task AskCategoryForAdd(long? editMessageId = null)
@@ -563,7 +619,7 @@ public partial class CommandHandler
 
         StringBuilder sb = new StringBuilder(encodedResult);
 
-        if (session.Settings.BudgetEuros > 0 && rule.MaxPrice > session.Settings.BudgetEuros)
+        if (session.Settings.IsBudgetActive && rule.MaxPrice > session.Settings.BudgetEuros)
         {
             sb.Append($"\n💸 <i>Over /budget:</i> max €{rule.MaxPrice} exceeds your {Listing.FormatEuro(session.Settings.BudgetEuros)} budget.");
         }
