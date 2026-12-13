@@ -32,6 +32,7 @@ public class BotSettings
     public bool WeeklyAiAliases { get; set; } = true;
     public bool BudgetEnabled { get; set; } = false;
     public double BudgetEuros { get; set; } = 0;
+    public int MinSavingEuros { get; set; } = 40;
 
     // Marktplaats single-lane pacing ceiling (~600 req/hr = ~6s between requests)
     public int MarktplaatsMaxRequestsPerHour { get; set; } = 600;

@@ -78,6 +78,14 @@ public class Listing
     public double TypicalPrice { get; set; } = 0;
     public int TypicalCount { get; set; } = 0;
     public string TypicalVariantLabel { get; set; } = "";
+    public double CatalogNormalPrice { get; set; } = 0;
+    public string CatalogProductName { get; set; } = "";
+    public int CatalogSampleCount { get; set; } = 0;
+    public bool CatalogIsFallback { get; set; } = false;
+    public DealGrade DealGrade { get; set; } = DealGrade.None;
+    public double DealPctUnder { get; set; } = 0;
+    public double DealSavingEuros { get; set; } = 0;
+    public string DealGradeReason { get; set; } = "";
     public double EstimatedRepairCost { get; set; } = 0;
     public string RepairCostSummary { get; set; } = "";
     public int BatteryHealthPct { get; set; } = -1;
@@ -106,6 +114,7 @@ public class Listing
     public string AiOpener { get; set; } = "";
     public string AiLimitNote { get; set; } = "";
     public string FoundVia { get; set; } = "";
+    public bool IsPushedUp { get; set; } = false;
     public bool PageDetailsLoaded { get; set; } = false;
     public bool IsReserved { get; set; } = false;
     public bool IsNotFound { get; set; } = false;
@@ -274,6 +283,7 @@ public class Listing
         ad.Date = ReadStr(json, "date");
         if (ad.Date != "" && DateTimeOffset.TryParse(ad.Date, CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTimeOffset parsedListingDate))
         {
+            ad.PostedAtUtc = parsedListingDate.UtcDateTime;
             ad.PostedAt = parsedListingDate.LocalDateTime;
         }
         ad.Link = ReadStr(json, "vipUrl");

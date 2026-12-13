@@ -22,6 +22,7 @@ public class SearchRule
     public bool Bieden { get; set; }
     public bool Locked { get; set; }
     public int MinPrice { get; set; }
+    public int MinSave { get; set; } = -1; // -1 = default price-scaled setting; 0 = disabled; >0 = exact € minimum saving
     public int MaxKm { get; set; }
     public int MaxMileage { get; set; }
     public int MinYear { get; set; }
@@ -56,6 +57,7 @@ public class SearchRule
             Bieden = Bieden,
             Locked = Locked,
             MinPrice = MinPrice,
+            MinSave = MinSave,
             MaxKm = MaxKm,
             MaxMileage = MaxMileage,
             MinYear = MinYear,
@@ -649,6 +651,7 @@ public class SearchList
         }
         rule.SubCategory = Math.Max(0, rule.SubCategory);
         rule.MinPrice = Math.Max(0, rule.MinPrice);
+        rule.MinSave = rule.MinSave < 0 ? -1 : Math.Clamp(rule.MinSave, 0, 500);
         rule.MaxKm = Math.Max(0, rule.MaxKm);
         rule.MaxMileage = Math.Max(0, rule.MaxMileage);
         rule.Fuel = (rule.Fuel ?? "").Replace("\r", "").Replace("\n", "").Replace(";", "").Replace(",", "").Trim().ToLowerInvariant();
@@ -810,6 +813,7 @@ public class SearchList
         bool bieden = false;
         bool locked = false;
         int minPrice = 0;
+        int minSave = -1;
         int maxKm = 0;
         int maxMileage = 0;
         int minYear = 0;
@@ -849,6 +853,14 @@ public class SearchList
                 if (!int.TryParse(f.Substring(4).Trim(), out minPrice) || minPrice < 0)
                 {
                     error = $"{prefix}\"{rawFlag}\" is not a valid min price. Use e.g. min=25.";
+                    return false;
+                }
+            }
+            else if (f.StartsWith("minsave=", StringComparison.Ordinal))
+            {
+                if (!int.TryParse(f.Substring(8).Trim(), out minSave) || minSave < 0 || minSave > 500)
+                {
+                    error = $"{prefix}\"{rawFlag}\" is not a valid minsave. Use e.g. minsave=20 or minsave=0.";
                     return false;
                 }
             }
@@ -897,7 +909,7 @@ public class SearchList
             }
             else
             {
-                error = $"{prefix}\"{rawFlag}\" is not valid. Use urgent, normal, slow, defect, vinted, 2dehands, ebay, auction, auction=N, bieden, lock, apk, nap, min=N, maxkm=N, maxmileage=N, minyear=N, fuel=..., gearbox=..., intent=..., or leave it out.";
+                error = $"{prefix}\"{rawFlag}\" is not valid. Use urgent, normal, slow, defect, vinted, 2dehands, ebay, auction, auction=N, bieden, lock, apk, nap, min=N, minsave=N, maxkm=N, maxmileage=N, minyear=N, fuel=..., gearbox=..., intent=..., or leave it out.";
                 return false;
             }
         }
@@ -920,6 +932,7 @@ public class SearchList
             Bieden = bieden,
             Locked = locked,
             MinPrice = minPrice,
+            MinSave = minSave,
             MaxKm = maxKm,
             MaxMileage = maxMileage,
             MinYear = minYear,
@@ -954,6 +967,7 @@ public class SearchList
         if (rule.RequireApk) flagList.Add("apk");
         if (rule.RequireNap) flagList.Add("nap");
         if (rule.MinPrice > 0) flagList.Add($"min={rule.MinPrice}");
+        if (rule.MinSave >= 0) flagList.Add($"minsave={rule.MinSave}");
         if (rule.MaxKm > 0) flagList.Add($"maxkm={rule.MaxKm}");
         if (rule.MaxMileage > 0) flagList.Add($"maxmileage={rule.MaxMileage}");
         if (rule.MinYear > 0) flagList.Add($"minyear={rule.MinYear}");

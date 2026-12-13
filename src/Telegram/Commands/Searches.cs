@@ -19,7 +19,7 @@ public partial class CommandHandler
                 Telegram.CallbackButton(L("🏠 Menu", "🏠 Menu"), "menu:home")
             }
         });
-        await session.Telegram.SendText(
+        await ui.SendText(
             L("🔎 What do you want to search for?\nType words (e.g. <code>rtx 3070 under 140</code>), paste a Marktplaats URL, or tap Starter Packs below. (or /cancel)",
               "🔎 Waar wil je naar zoeken?\nTyp zoekwoorden (bijv. <code>rtx 3070 onder 140</code>), plak een Marktplaats link, of kies een Startpakket. (of /cancel)"),
             markup,
@@ -61,7 +61,7 @@ public partial class CommandHandler
     {
         if (session.SearchList.ContainsQuery(query))
         {
-            await session.Telegram.SendText($"⚠️ \"{query}\" is already in your list.");
+            await ui.SendText($"⚠️ \"{query}\" is already in your list.");
             return;
         }
 
@@ -82,7 +82,7 @@ public partial class CommandHandler
             }
         });
 
-        await session.Telegram.SendText(
+        await ui.SendText(
             $"✨ <b>{L("Add this search?", "Deze zoekopdracht toevoegen?")}</b>\n" +
             $"• {L("Search", "Zoekterm")}: <b>{Encode(query)}</b>\n" +
             $"• {L("Max price", "Max prijs")}: <b>€{maxPrice}</b>\n" +
@@ -95,34 +95,34 @@ public partial class CommandHandler
         if (searchText.Contains(';'))
         {
             step = "";
-            await session.Telegram.SendText("❌ Search text can't contain ';'. Try again with /add.");
+            await ui.SendText("❌ Search text can't contain ';'. Try again with /add.");
             return;
         }
 
         if (session.SearchList.ContainsQuery(searchText))
         {
             step = "";
-            await session.Telegram.SendText($"⚠️ \"{searchText}\" is already in your list.");
+            await ui.SendText($"⚠️ \"{searchText}\" is already in your list.");
             return;
         }
 
         pendingRule = new SearchRule { Query = searchText };
         step = "add_price";
-        await session.Telegram.SendText($"💶 What's the max price for \"{searchText}\"?\nJust the number, like 140. (or /cancel)");
+        await ui.SendText($"💶 What's the max price for \"{searchText}\"?\nJust the number, like 140. (or /cancel)");
     }
     private async Task StartAddFromUrl(string url)
     {
         if (!MarktplaatsUrlParser.TryParse(url, out ParsedMarktplaatsUrl? parsed, out string error))
         {
             step = "";
-            await session.Telegram.SendText("❌ " + error);
+            await ui.SendText("❌ " + error);
             return;
         }
 
         if (session.SearchList.ContainsKey(SearchList.MakeKey(parsed!.Query, parsed.Category, parsed.SubCategory)))
         {
             step = "";
-            await session.Telegram.SendText($"⚠️ \"{parsed.Query}\" is already in your list for that category.");
+            await ui.SendText($"⚠️ \"{parsed.Query}\" is already in your list for that category.");
             return;
         }
 
@@ -159,12 +159,12 @@ public partial class CommandHandler
                 }
             });
 
-            await session.Telegram.SendText(summary, buttons, parseMode: "HTML");
+            await ui.SendText(summary, buttons, parseMode: "HTML");
             return;
         }
 
         step = "add_price";
-        await session.Telegram.SendText(
+        await ui.SendText(
             $"🔗 Parsed from link:\n• Search: <b>{Encode(pendingRule.Query)}</b>\n• Category: <b>{Encode(catLabel)}</b>\n\n💶 What's your max price in whole euros? (or /cancel)",
             parseMode: "HTML");
     }
@@ -195,14 +195,14 @@ public partial class CommandHandler
             if (string.IsNullOrWhiteSpace(pendingRule.Query))
             {
                 step = "";
-                await session.Telegram.SendText("⚠️ That prompt expired. Send /add to add a search.");
+                await ui.SendText("⚠️ That prompt expired. Send /add to add a search.");
                 return;
             }
 
             string priceInput = text.Replace("€", "").Trim();
             if (!int.TryParse(priceInput, out int price) || price < 0)
             {
-                await session.Telegram.SendText("❌ Send just a whole number (0 or higher), like 140. (or /cancel)");
+                await ui.SendText("❌ Send just a whole number (0 or higher), like 140. (or /cancel)");
                 return;
             }
 
@@ -221,13 +221,13 @@ public partial class CommandHandler
             if (string.IsNullOrWhiteSpace(pendingRule.Query))
             {
                 step = "";
-                await session.Telegram.SendText("⚠️ That prompt expired. Send /add to add a search.");
+                await ui.SendText("⚠️ That prompt expired. Send /add to add a search.");
                 return;
             }
 
             if (!SearchList.TryParseCategory(text, out string cat, out int sub, out string catError))
             {
-                await session.Telegram.SendText("❌ " + catError + " (or tap a button above, or /cancel)");
+                await ui.SendText("❌ " + catError + " (or tap a button above, or /cancel)");
                 return;
             }
 
@@ -240,7 +240,7 @@ public partial class CommandHandler
             if (string.IsNullOrWhiteSpace(pendingRule.Query))
             {
                 step = "";
-                await session.Telegram.SendText("⚠️ That prompt expired. Send /add to add a search.");
+                await ui.SendText("⚠️ That prompt expired. Send /add to add a search.");
                 return;
             }
 
@@ -252,14 +252,14 @@ public partial class CommandHandler
             if (string.IsNullOrWhiteSpace(pendingRule.Query))
             {
                 step = "";
-                await session.Telegram.SendText("⚠️ That prompt expired. Send /add to add a search.");
+                await ui.SendText("⚠️ That prompt expired. Send /add to add a search.");
                 return;
             }
 
             string tierChoice = text.Trim().ToLowerInvariant();
             if (tierChoice is not ("urgent" or "yes" or "ja" or "normal" or "normaal" or "no" or "nee" or "slow" or "langzaam"))
             {
-                await session.Telegram.SendText("❌ Tap a button above or type <code>urgent</code>, <code>normal</code>, or <code>slow</code>. (or /cancel)", parseMode: "HTML");
+                await ui.SendText("❌ Tap a button above or type <code>urgent</code>, <code>normal</code>, or <code>slow</code>. (or /cancel)", parseMode: "HTML");
                 return;
             }
 
@@ -269,7 +269,7 @@ public partial class CommandHandler
             SearchRule toSave = pendingRule;
             pendingRule = new SearchRule();
             string result = AppendAddBudgetWarning(toSave, session.SearchList.AddRule(toSave));
-            await session.Telegram.SendText(result, HomeButtonMarkup(), parseMode: "HTML");
+            await ui.SendText(result, HomeButtonMarkup(), parseMode: "HTML");
         }
         else if (step == "list_find")
         {
@@ -280,14 +280,14 @@ public partial class CommandHandler
         {
             step = "";
             PriceCheckResult result = await lookupMarketPrice(session, text.Trim());
-            await session.Telegram.SendText(PriceLookup.FormatHtml(result), HomeButtonMarkup(), parseMode: "HTML");
+            await ui.SendText(PriceLookup.FormatHtml(result), HomeButtonMarkup(), parseMode: "HTML");
         }
         else if (step == "edit_price")
         {
             string priceInput = text.Replace("€", "").Trim();
             if (!int.TryParse(priceInput, out int price) || price < 0)
             {
-                await session.Telegram.SendText("❌ Send a whole number (0 or higher), like 120. (or /cancel)");
+                await ui.SendText("❌ Send a whole number (0 or higher), like 120. (or /cancel)");
                 return;
             }
 
@@ -295,7 +295,7 @@ public partial class CommandHandler
             step = "";
             if (rule == null)
             {
-                await session.Telegram.SendText("⚠️ That search no longer exists.");
+                await ui.SendText("⚠️ That search no longer exists.");
                 return;
             }
 
@@ -310,7 +310,7 @@ public partial class CommandHandler
             step = "";
             if (rule == null)
             {
-                await session.Telegram.SendText("⚠️ That search no longer exists.");
+                await ui.SendText("⚠️ That search no longer exists.");
                 return;
             }
 
@@ -322,7 +322,7 @@ public partial class CommandHandler
         {
             pendingFlipName = text.Trim();
             step = "flip_price";
-            await session.Telegram.SendText(
+            await ui.SendText(
                 $"💶 {L("How much did you pay for", "Hoeveel heb je betaald voor")} <b>{Encode(pendingFlipName)}</b>? (e.g. 50)",
                 parseMode: "HTML");
         }
@@ -330,14 +330,14 @@ public partial class CommandHandler
         {
             if (!TryParseEuro(text, out double buyPrice) || buyPrice < 0)
             {
-                await session.Telegram.SendText("❌ Send a price like 50 or 45.50. (or /cancel)");
+                await ui.SendText("❌ Send a price like 50 or 45.50. (or /cancel)");
                 return;
             }
 
             step = "";
             FlipItem item = session.FlipTracker.AddPurchase(pendingFlipName, buyPrice);
             session.AdjustBudget(-buyPrice);
-            await session.Telegram.SendText(
+            await ui.SendText(
                 $"🛒 Logged #{item.Id}: <b>{Encode(item.Name)}</b> ({Listing.FormatEuro(item.BuyPrice)}).",
                 parseMode: "HTML");
             await SendFlipsMenu();
@@ -346,7 +346,7 @@ public partial class CommandHandler
         {
             if (!TryParseEuro(text, out double cost) || cost < 0)
             {
-                await session.Telegram.SendText("❌ Send a cost like 12.50. (or /cancel)");
+                await ui.SendText("❌ Send a cost like 12.50. (or /cancel)");
                 return;
             }
 
@@ -354,7 +354,7 @@ public partial class CommandHandler
             FlipItem? item = session.FlipTracker.AddParts($"#{editFlipId}", cost);
             if (item == null)
             {
-                await session.Telegram.SendText("⚠️ That flip no longer exists.");
+                await ui.SendText("⚠️ That flip no longer exists.");
                 return;
             }
 
@@ -365,7 +365,7 @@ public partial class CommandHandler
         {
             if (!TryParseEuro(text, out double sellPrice) || sellPrice < 0)
             {
-                await session.Telegram.SendText("❌ Send the sale price like 135. (or /cancel)");
+                await ui.SendText("❌ Send the sale price like 135. (or /cancel)");
                 return;
             }
 
@@ -373,7 +373,7 @@ public partial class CommandHandler
             FlipItem? item = session.FlipTracker.MarkSold($"#{editFlipId}", sellPrice, out double? prevSellPrice);
             if (item == null)
             {
-                await session.Telegram.SendText("⚠️ That flip no longer exists.");
+                await ui.SendText("⚠️ That flip no longer exists.");
                 return;
             }
 
@@ -386,49 +386,49 @@ public partial class CommandHandler
             if (item == null)
             {
                 step = "";
-                await session.Telegram.SendText("⚠️ That listing is no longer in your watchlist.");
+                await ui.SendText("⚠️ That listing is no longer in your watchlist.");
                 return;
             }
 
             if (!TryParseEuro(text, out double target) || target < 0)
             {
-                await session.Telegram.SendText("❌ Send a number like 80 (or 0 to alert on any drop). (or /cancel)");
+                await ui.SendText("❌ Send a number like 80 (or 0 to alert on any drop). (or /cancel)");
                 return;
             }
 
             step = "";
             if (!session.Watchlist.TryUpdateTargetPrice(targetWatchId, target))
             {
-                await session.Telegram.SendText("⚠️ That listing is no longer in your watchlist.");
+                await ui.SendText("⚠️ That listing is no longer in your watchlist.");
                 return;
             }
 
             string note = target > 0 ? $"≤ {Listing.FormatEuro(target)}" : "any price drop";
-            await session.Telegram.SendText($"🎯 Target price for <b>{Encode(item.Title)}</b> set to {note}.", parseMode: "HTML");
+            await ui.SendText($"🎯 Target price for <b>{Encode(item.Title)}</b> set to {note}.", parseMode: "HTML");
         }
         else if (step == "block_seller")
         {
             step = "";
             bool added = session.Blocklist.AddSeller(text);
-            await session.Telegram.SendText(added ? $"🚫 Blocked seller \"{text}\"." : $"ℹ️ \"{text}\" is already blocked.");
+            await ui.SendText(added ? $"🚫 Blocked seller \"{text}\"." : $"ℹ️ \"{text}\" is already blocked.");
             await SendBlocklistMenu();
         }
         else if (step == "block_word")
         {
             step = "";
             int added = session.Blocklist.AddGlobalSkipWords(ParseSkipWords(text));
-            await session.Telegram.SendText(added > 0 ? $"🚫 Added {added} global skip word(s)." : "ℹ️ Already in your global skip list.");
+            await ui.SendText(added > 0 ? $"🚫 Added {added} global skip word(s)." : "ℹ️ Already in your global skip list.");
             await SendBlocklistMenu();
         }
         else if (step == "ai_key")
         {
             step = "";
-            bool deleted = messageId > 0 && await session.Telegram.DeleteMessage(messageId);
+            bool deleted = messageId > 0 && await ui.DeleteMessage(messageId);
             session.AiGrader.SaveApiKey(text);
             session.Settings.AiEnabled = true;
             session.Settings.Save();
             string delNote = deleted ? "" : "\n⚠️ Couldn't auto-delete your key message — please delete it manually.";
-            await session.Telegram.SendText("✅ API key saved and AI grader turned ON!" + delNote);
+            await ui.SendText("✅ API key saved and AI grader turned ON!" + delNote);
             await SendAiMenu();
         }
         else if (step == "ai_model")
@@ -436,21 +436,21 @@ public partial class CommandHandler
             step = "";
             session.Settings.AiModel = text.Trim();
             session.Settings.Save();
-            await session.Telegram.SendText($"✅ AI model set to <code>{Encode(session.Settings.AiModel)}</code>.", parseMode: "HTML");
+            await ui.SendText($"✅ AI model set to <code>{Encode(session.Settings.AiModel)}</code>.", parseMode: "HTML");
             await SendAiMenu();
         }
         else if (step == "ai_limit")
         {
             if (!int.TryParse(text.Trim(), out int limit) || limit < 1 || limit > 2000)
             {
-                await session.Telegram.SendText("❌ Send a whole number between 1 and 2000 (recommended ~300). (or /cancel)");
+                await ui.SendText("❌ Send a whole number between 1 and 2000 (recommended ~300). (or /cancel)");
                 return;
             }
 
             step = "";
             session.Settings.AiDailyLimit = limit;
             session.Settings.Save();
-            await session.Telegram.SendText($"✅ AI daily limit set to {limit} calls/day.");
+            await ui.SendText($"✅ AI daily limit set to {limit} calls/day.");
             await SendAiMenu();
         }
         else if (step == "ai_url")
@@ -459,14 +459,14 @@ public partial class CommandHandler
             if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? parsedUri) ||
                 (parsedUri.Scheme != Uri.UriSchemeHttp && parsedUri.Scheme != Uri.UriSchemeHttps))
             {
-                await session.Telegram.SendText("❌ Send a valid http:// or https:// URL, like <code>http://localhost:11434</code>. (or /cancel)", parseMode: "HTML");
+                await ui.SendText("❌ Send a valid http:// or https:// URL, like <code>http://localhost:11434</code>. (or /cancel)", parseMode: "HTML");
                 return;
             }
 
             step = "";
             session.Settings.AiBaseUrl = url;
             session.Settings.Save();
-            await session.Telegram.SendText($"✅ Ollama URL set to <code>{Encode(session.Settings.AiBaseUrl)}</code>.", parseMode: "HTML");
+            await ui.SendText($"✅ Ollama URL set to <code>{Encode(session.Settings.AiBaseUrl)}</code>.", parseMode: "HTML");
             await SendAiMenu();
         }
         else if (step == "set_postcode")
@@ -477,12 +477,12 @@ public partial class CommandHandler
                 session.Postcode = clean;
                 session.SaveProfile();
                 step = "";
-                await session.Telegram.SendText($"✅ Postcode updated to {clean}.");
+                await ui.SendText($"✅ Postcode updated to {clean}.");
                 await SendSettingsMenu();
             }
             else
             {
-                await session.Telegram.SendText("❌ Use a Dutch postcode like 1234AB. (or /cancel)");
+                await ui.SendText("❌ Use a Dutch postcode like 1234AB. (or /cancel)");
             }
         }
         else if (step == "set_km")
@@ -493,12 +493,12 @@ public partial class CommandHandler
                 session.PickupKm = km;
                 session.SaveProfile();
                 step = "";
-                await session.Telegram.SendText($"✅ Pickup distance updated to {km} km.");
+                await ui.SendText($"✅ Pickup distance updated to {km} km.");
                 await SendSettingsMenu();
             }
             else
             {
-                await session.Telegram.SendText("❌ Send a whole number between 0 and 500 (0 = shipping only), like 25. (or /cancel)");
+                await ui.SendText("❌ Send a whole number between 0 and 500 (0 = shipping only), like 25. (or /cancel)");
             }
         }
         else if (step == "set_night_hours")
@@ -515,12 +515,30 @@ public partial class CommandHandler
                 session.Settings.MorningDigestHour = endHour;
                 session.Settings.Save();
                 step = "";
-                await session.Telegram.SendText($"✅ Quiet nights set to {startHour:00}:00–{endHour:00}:00.");
+                await ui.SendText($"✅ Quiet nights set to {startHour:00}:00–{endHour:00}:00.");
                 await SendSettingsMenu();
             }
             else
             {
-                await session.Telegram.SendText("❌ Send two hours separated by a dash, like 23-7 or 22-8. (or /cancel)");
+                await ui.SendText("❌ Send two hours separated by a dash, like 23-7 or 22-8. (or /cancel)");
+            }
+        }
+        else if (step == "set_min_saving")
+        {
+            string clean = text.Replace("€", "").Trim();
+            if (int.TryParse(clean, out int eur) && eur >= 0 && eur <= 500)
+            {
+                session.Settings.MinSavingEuros = eur;
+                session.Settings.Save();
+                step = "";
+                await ui.SendText(eur > 0
+                    ? $"✅ Minimum saving set to €{eur} (defect searches remain exempt)."
+                    : "✅ Minimum saving filter turned OFF.");
+                await SendSettingsMenu();
+            }
+            else
+            {
+                await ui.SendText("❌ Send a whole number between 0 and 500 (e.g. 40, or 0 to disable). (or /cancel)");
             }
         }
         else
@@ -552,11 +570,11 @@ public partial class CommandHandler
         string markup = Telegram.InlineKeyboard(rows);
         if (editMessageId.HasValue)
         {
-            await session.Telegram.EditMessage(editMessageId.Value, text, markup);
+            await ui.EditMessage(editMessageId.Value, text, markup);
         }
         else
         {
-            await session.Telegram.SendText(text, markup);
+            await ui.SendText(text, markup);
         }
     }
     private async Task AskSkipWordsForAdd(long? editMessageId = null)
@@ -574,11 +592,11 @@ public partial class CommandHandler
 
         if (editMessageId.HasValue)
         {
-            await session.Telegram.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
+            await ui.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
         }
         else
         {
-            await session.Telegram.SendText(text, markup, parseMode: "HTML");
+            await ui.SendText(text, markup, parseMode: "HTML");
         }
     }
     private async Task AskUrgentForAdd(long? editMessageId = null)
@@ -601,11 +619,11 @@ public partial class CommandHandler
 
         if (editMessageId.HasValue)
         {
-            await session.Telegram.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
+            await ui.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
         }
         else
         {
-            await session.Telegram.SendText(text, markup, parseMode: "HTML");
+            await ui.SendText(text, markup, parseMode: "HTML");
         }
     }
 
@@ -656,11 +674,11 @@ public partial class CommandHandler
             string emptyMarkup = Telegram.InlineKeyboard(emptyRows);
             if (editMessageId.HasValue)
             {
-                await session.Telegram.EditMessage(editMessageId.Value, cleanText, emptyMarkup, parseMode: "HTML");
+                await ui.EditMessage(editMessageId.Value, cleanText, emptyMarkup, parseMode: "HTML");
             }
             else
             {
-                await session.Telegram.SendText(cleanText, emptyMarkup, parseMode: "HTML");
+                await ui.SendText(cleanText, emptyMarkup, parseMode: "HTML");
             }
             return;
         }
@@ -708,11 +726,11 @@ public partial class CommandHandler
         string markup = Telegram.InlineKeyboard(rows);
         if (editMessageId.HasValue)
         {
-            await session.Telegram.EditMessage(editMessageId.Value, sb.ToString().TrimEnd(), markup, parseMode: "HTML");
+            await ui.EditMessage(editMessageId.Value, sb.ToString().TrimEnd(), markup, parseMode: "HTML");
         }
         else
         {
-            await session.Telegram.SendText(sb.ToString().TrimEnd(), markup, parseMode: "HTML");
+            await ui.SendText(sb.ToString().TrimEnd(), markup, parseMode: "HTML");
         }
     }
     private async Task SendFilteredList(string keyword)
@@ -724,7 +742,7 @@ public partial class CommandHandler
 
         if (matches.Count == 0)
         {
-            await session.Telegram.SendText(
+            await ui.SendText(
                 $"🔍 No searches matching \"{keyword}\".",
                 Telegram.InlineKeyboard(new[]
                 {
@@ -751,7 +769,7 @@ public partial class CommandHandler
             Telegram.CallbackButton("🏠 Menu", "menu:home")
         });
 
-        await session.Telegram.SendText(
+        await ui.SendText(
             $"🔍 <b>Matches for \"{Encode(keyword)}\" ({matches.Count}):</b>",
             Telegram.InlineKeyboard(rows),
             parseMode: "HTML");
@@ -773,11 +791,11 @@ public partial class CommandHandler
             });
             if (editMessageId.HasValue)
             {
-                await session.Telegram.EditMessage(editMessageId.Value, emptyText, emptyMarkup);
+                await ui.EditMessage(editMessageId.Value, emptyText, emptyMarkup);
             }
             else
             {
-                await session.Telegram.SendText(emptyText, emptyMarkup);
+                await ui.SendText(emptyText, emptyMarkup);
             }
 
             return;
@@ -830,11 +848,11 @@ public partial class CommandHandler
 
         if (editMessageId.HasValue)
         {
-            await session.Telegram.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
+            await ui.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
         }
         else
         {
-            await session.Telegram.SendText(text, markup, parseMode: "HTML");
+            await ui.SendText(text, markup, parseMode: "HTML");
         }
     }
     private async Task SendSearchDetail(SearchRule rule, int returnPage, long? editMessageId = null)
@@ -862,6 +880,7 @@ public partial class CommandHandler
         if (rule.Tweedehands) extraFlags.Add("2dehands");
         if (rule.Ebay && !rule.EbayAuction) extraFlags.Add("ebay");
         if (rule.EbayAuction) extraFlags.Add(rule.EbayAuctionHours > 0 ? $"auction={rule.EbayAuctionHours}h" : "auction");
+        if (rule.MinSave >= 0) extraFlags.Add($"minsave={rule.MinSave}");
         if (rule.MaxKm > 0) extraFlags.Add($"maxkm={rule.MaxKm}");
         if (rule.MaxMileage > 0) extraFlags.Add($"maxmileage={rule.MaxMileage}");
         if (rule.MinYear > 0) extraFlags.Add($"minyear={rule.MinYear}");
@@ -911,11 +930,11 @@ public partial class CommandHandler
 
         if (editMessageId.HasValue)
         {
-            await session.Telegram.EditMessage(editMessageId.Value, sb.ToString(), markup, parseMode: "HTML");
+            await ui.EditMessage(editMessageId.Value, sb.ToString(), markup, parseMode: "HTML");
         }
         else
         {
-            await session.Telegram.SendText(sb.ToString(), markup, parseMode: "HTML");
+            await ui.SendText(sb.ToString(), markup, parseMode: "HTML");
         }
     }
 
@@ -942,11 +961,11 @@ public partial class CommandHandler
 
         if (editMessageId.HasValue)
         {
-            await session.Telegram.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
+            await ui.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
         }
         else
         {
-            await session.Telegram.SendText(text, markup, parseMode: "HTML");
+            await ui.SendText(text, markup, parseMode: "HTML");
         }
     }
     private string FormatCategory(string category, int subCategory)

@@ -34,14 +34,17 @@ public class UserManager
         string token,
         HttpClient telegramClient,
         HttpClient marktplaatsClient,
-        Action<UserSession, UserManager> wireSession)
+        Action<UserSession, UserManager> wireSession,
+        string? usersRootDirOverride = null)
     {
         Owner = owner;
         this.token = token;
         this.telegramClient = telegramClient;
         this.marktplaatsClient = marktplaatsClient;
         this.wireSession = wireSession;
-        usersRootDir = Path.Combine(AppFiles.DataDirectory, "users");
+        usersRootDir = string.IsNullOrWhiteSpace(usersRootDirOverride)
+            ? Path.Combine(AppFiles.DataDirectory, "users")
+            : usersRootDirOverride;
 
         sessions[owner.ChatId] = owner;
         wireSession(owner, this);
@@ -189,6 +192,113 @@ public class UserManager
             created = session;
             message = "";
             BotLog.Write($"New user joined: {session.Name} ({chatId}).");
+            return true;
+        }
+    }
+
+    public bool ConfigureUserChannels(
+        string userId,
+        bool? telegramEnabled,
+        string? discordWebhookUrl,
+        bool? discordEnabled,
+        string? discordPingMention,
+        out string error)
+    {
+        UserSession? session = GetByChatId(userId);
+        if (session == null)
+        {
+            error = "User not found.";
+            return false;
+        }
+
+        return session.ConfigureChannels(out error, telegramEnabled, discordWebhookUrl, discordEnabled, discordPingMention);
+    }
+
+    // Creates a Discord-only user (no Telegram account required) stored under users/<id>/ with profile.json + channels.json.
+    public bool AddDiscordUser(
+        string displayName,
+        string webhookUrl,
+        string postcode,
+        int pickupKm,
+        string pingMention,
+        out UserSession? created,
+        out string message)
+    {
+        created = null;
+        string cleanName = (displayName ?? "").Trim();
+        if (cleanName == "")
+        {
+            message = "❌ Name is required.";
+            return false;
+        }
+
+        if (!DiscordWebhookNotifier.IsValidWebhookUrl(webhookUrl))
+        {
+            message = "❌ Invalid Discord webhook URL. Use a https://discord.com/api/webhooks/... URL.";
+            return false;
+        }
+
+        string cleanPostcode = (postcode ?? "").Trim().ToUpperInvariant().Replace(" ", "");
+        if (cleanPostcode.Length != 6 || !int.TryParse(cleanPostcode.Substring(0, 4), out _) ||
+            !char.IsLetter(cleanPostcode[4]) || !char.IsLetter(cleanPostcode[5]))
+        {
+            message = "❌ Invalid Dutch postcode (use e.g. 1011AB).";
+            return false;
+        }
+
+        string slug = new string(cleanName.ToLowerInvariant().Where(c => char.IsAsciiLetterOrDigit(c) || c == '_' || c == '-').ToArray());
+        if (slug == "")
+        {
+            slug = "user";
+        }
+        if (slug.Length > 24)
+        {
+            slug = slug.Substring(0, 24);
+        }
+
+        lock (syncLock)
+        {
+            string userId = $"discord_{slug}";
+            int suffix = 2;
+            while (sessions.ContainsKey(userId))
+            {
+                userId = $"discord_{slug}_{suffix++}";
+            }
+
+            string userDir = Path.Combine(usersRootDir, userId);
+            Directory.CreateDirectory(userDir);
+
+            UserSession session = new UserSession(
+                userId,
+                isOwner: false,
+                name: cleanName,
+                dataDir: userDir,
+                token: token,
+                postcode: cleanPostcode,
+                pickupKm: Math.Clamp(pickupKm, 0, 500),
+                onboardingComplete: true,
+                telegramClient: telegramClient,
+                marktplaatsClient: marktplaatsClient);
+
+            if (!session.ConfigureChannels(
+                    out string chErr,
+                    telegramEnabled: false,
+                    discordWebhookUrl: webhookUrl,
+                    discordEnabled: true,
+                    discordPingMention: pingMention))
+            {
+                message = $"❌ {chErr}";
+                return false;
+            }
+
+            session.LoadData();
+            session.SaveProfile();
+            wireSession(session, this);
+            sessions[userId] = session;
+
+            created = session;
+            message = $"✅ Added Discord user '{cleanName}' ({userId}) → {DiscordWebhookNotifier.MaskWebhookUrl(webhookUrl)}";
+            BotLog.Write($"New Discord-only user added: {cleanName} ({userId}).");
             return true;
         }
     }

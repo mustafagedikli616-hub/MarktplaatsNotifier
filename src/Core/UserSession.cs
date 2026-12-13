@@ -7,11 +7,34 @@ namespace MarktplaatsNotifier;
 public class UserProfileData
 {
     public string ChatId { get; set; } = "";
+    public string TelegramChatId { get; set; } = "";
     public string Name { get; set; } = "";
     public string Postcode { get; set; } = "";
     public int PickupKm { get; set; } = 0;
     public bool OnboardingComplete { get; set; } = false;
     public DateTime JoinedAt { get; set; } = DateTime.Now;
+}
+
+// Per-user alert destination settings stored in channels.json (gitignored, never included in /backup zips).
+// A user can enable Telegram only, Discord webhook only, or both at the same time.
+public class UserChannelsConfig
+{
+    public string TelegramChatId { get; set; } = "";
+    public bool TelegramEnabled { get; set; } = true;
+    public string DiscordWebhookUrl { get; set; } = "";
+    public bool DiscordEnabled { get; set; } = true;
+    public string DiscordPingMention { get; set; } = "@here";
+
+    public bool HasTelegram => TelegramEnabled && !string.IsNullOrWhiteSpace(TelegramChatId);
+    public bool HasDiscord => DiscordEnabled && DiscordWebhookNotifier.IsValidWebhookUrl(DiscordWebhookUrl);
+
+    public string FormatSummary()
+    {
+        if (HasTelegram && HasDiscord) return "Telegram + Discord";
+        if (HasTelegram) return "Telegram";
+        if (HasDiscord) return "Discord";
+        return "None";
+    }
 }
 
 public class SentListingRef
@@ -47,15 +70,22 @@ public class UserSession
     };
 
     private readonly string token;
+    private readonly HttpClient discordHttpClient;
     private readonly string seenPath;
     private readonly string profilePath;
+    private readonly string channelsPath;
     private readonly string recentSentPath;
     private readonly object seenLock = new object();
     private readonly object watermarkLock = new object();
     private readonly object recentLock = new object();
     private readonly object profileLock = new object();
+    private readonly object channelsLock = new object();
     private readonly object pauseLock = new object();
     private readonly object budgetLock = new object();
+    private IAlertNotifier notifier = null!;
+    private DiscordWebhookNotifier? discordNotifier;
+    private DiscordBotNotifier? discordBotNotifier;
+    private string discordBotChannelLabel = "";
     private readonly Queue<string> recentIdOrder = new Queue<string>();
     private readonly Queue<long> recentMessageOrder = new Queue<long>();
     private bool paused;
@@ -114,6 +144,11 @@ public class UserSession
     }
 
     public Telegram Telegram { get; }
+    public UserChannelsConfig Channels { get; private set; } = new UserChannelsConfig();
+    public DiscordWebhookNotifier? DiscordNotifier { get { lock (channelsLock) { return discordNotifier; } } }
+    public DiscordBotNotifier? DiscordBotNotifier { get { lock (channelsLock) { return discordBotNotifier; } } }
+    public IAlertNotifier Notifier { get { lock (channelsLock) { return notifier; } } }
+    public CommandHandler? DiscordCommands { get; set; }
     public SearchList SearchList { get; }
     public SearchScheduler Scheduler { get; } = new SearchScheduler();
     public BotSettings Settings { get; }
@@ -158,7 +193,8 @@ public class UserSession
         int pickupKm,
         bool onboardingComplete,
         HttpClient telegramClient,
-        HttpClient marktplaatsClient)
+        HttpClient marktplaatsClient,
+        HttpClient? discordClient = null)
     {
         Directory.CreateDirectory(dataDir);
 
@@ -167,15 +203,18 @@ public class UserSession
         Name = name;
         DataDir = dataDir;
         this.token = token;
+        discordHttpClient = discordClient ?? telegramClient;
         Postcode = postcode;
         PickupKm = pickupKm;
         OnboardingComplete = onboardingComplete;
 
         seenPath = Path.Combine(dataDir, "seen.txt");
         profilePath = Path.Combine(dataDir, "profile.json");
+        channelsPath = Path.Combine(dataDir, "channels.json");
         recentSentPath = Path.Combine(dataDir, "recent_sent.json");
 
         Telegram = new Telegram(telegramClient, token, chatId);
+        LoadChannelsConfig();
         SearchList = new SearchList(dataDir)
         {
             MaxRules = isOwner ? 0 : BotSettings.DefaultMaxSearchesPerNonOwner
@@ -294,6 +333,7 @@ public class UserSession
             UserProfileData profile = new UserProfileData
             {
                 ChatId = ChatId,
+                TelegramChatId = Channels.TelegramChatId,
                 Name = Name,
                 Postcode = Postcode,
                 PickupKm = PickupKm,
@@ -303,6 +343,245 @@ public class UserSession
             string tempPath = profilePath + ".tmp";
             File.WriteAllText(tempPath, JsonSerializer.Serialize(profile, JsonOptions));
             File.Move(tempPath, profilePath, overwrite: true);
+        }
+    }
+
+    private static bool LooksLikeTelegramChatId(string? id)
+    {
+        return !string.IsNullOrWhiteSpace(id) && id.All(c => char.IsAsciiDigit(c) || c == '-');
+    }
+
+    public void LoadChannelsConfig()
+    {
+        lock (channelsLock)
+        {
+            UserChannelsConfig loaded = new UserChannelsConfig
+            {
+                TelegramChatId = LooksLikeTelegramChatId(ChatId) ? ChatId : "",
+                TelegramEnabled = LooksLikeTelegramChatId(ChatId),
+                DiscordWebhookUrl = "",
+                DiscordEnabled = true,
+                DiscordPingMention = "@here"
+            };
+
+            if (File.Exists(channelsPath))
+            {
+                try
+                {
+                    UserChannelsConfig? fromDisk = JsonSerializer.Deserialize<UserChannelsConfig>(File.ReadAllText(channelsPath));
+                    if (fromDisk != null)
+                    {
+                        loaded = fromDisk;
+                        if (string.IsNullOrWhiteSpace(loaded.TelegramChatId) && LooksLikeTelegramChatId(ChatId))
+                        {
+                            loaded.TelegramChatId = ChatId;
+                        }
+                        if (!LooksLikeTelegramChatId(loaded.TelegramChatId))
+                        {
+                            loaded.TelegramEnabled = false;
+                        }
+                        loaded.DiscordPingMention = DiscordWebhookNotifier.NormalizePingMention(loaded.DiscordPingMention);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    BotLog.Write($"Couldn't read channels.json for {Name} ({ex.Message}), using defaults.");
+                }
+            }
+
+            // Environment fallback for owner so webhook secrets can be provided via env vars without committing to repo
+            if (IsOwner && string.IsNullOrWhiteSpace(loaded.DiscordWebhookUrl))
+            {
+                string envHook = (Environment.GetEnvironmentVariable("DISCORD_WEBHOOK_URL") ?? "").Trim();
+                if (DiscordWebhookNotifier.IsValidWebhookUrl(envHook))
+                {
+                    loaded.DiscordWebhookUrl = envHook;
+                    string? envPing = Environment.GetEnvironmentVariable("DISCORD_PING_MENTION");
+                    if (envPing != null)
+                    {
+                        loaded.DiscordPingMention = DiscordWebhookNotifier.NormalizePingMention(envPing);
+                    }
+                }
+            }
+
+            Channels = loaded;
+            RebuildNotifierUnlocked();
+        }
+    }
+
+    public void SaveChannelsConfig()
+    {
+        lock (channelsLock)
+        {
+            string tmp = channelsPath + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(Channels, JsonOptions));
+            File.Move(tmp, channelsPath, overwrite: true);
+        }
+    }
+
+    public bool ConfigureChannels(
+        out string error,
+        bool? telegramEnabled = null,
+        string? discordWebhookUrl = null,
+        bool? discordEnabled = null,
+        string? discordPingMention = null)
+    {
+        error = "";
+        lock (channelsLock)
+        {
+            string nextWebhook = discordWebhookUrl != null ? discordWebhookUrl.Trim() : Channels.DiscordWebhookUrl;
+            if (nextWebhook != "" && !DiscordWebhookNotifier.IsValidWebhookUrl(nextWebhook))
+            {
+                error = "Invalid Discord webhook URL. Use a https://discord.com/api/webhooks/... URL.";
+                return false;
+            }
+
+            bool nextDiscordEnabled = discordEnabled ?? Channels.DiscordEnabled;
+            bool nextTelegramEnabled = telegramEnabled ?? Channels.TelegramEnabled;
+            if (nextTelegramEnabled && !LooksLikeTelegramChatId(Channels.TelegramChatId))
+            {
+                error = "This user has no Telegram chat ID configured.";
+                return false;
+            }
+
+            bool hasNextTelegram = nextTelegramEnabled && LooksLikeTelegramChatId(Channels.TelegramChatId);
+            bool hasNextDiscord = (nextDiscordEnabled && DiscordWebhookNotifier.IsValidWebhookUrl(nextWebhook)) ||
+                                  (discordBotNotifier != null && !string.IsNullOrWhiteSpace(discordBotNotifier.ChannelId));
+            if (!hasNextTelegram && !hasNextDiscord)
+            {
+                error = "At least one alert channel (Telegram or a valid Discord webhook) must remain enabled.";
+                return false;
+            }
+
+            Channels.TelegramEnabled = nextTelegramEnabled;
+            Channels.DiscordWebhookUrl = nextWebhook;
+            Channels.DiscordEnabled = nextDiscordEnabled;
+            if (discordPingMention != null)
+            {
+                Channels.DiscordPingMention = DiscordWebhookNotifier.NormalizePingMention(discordPingMention);
+            }
+
+            RebuildNotifierUnlocked();
+            string tmp = channelsPath + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(Channels, JsonOptions));
+            File.Move(tmp, channelsPath, overwrite: true);
+            return true;
+        }
+    }
+
+    public void AttachDiscordBot(DiscordBotNotifier botNotifier, string channelLabel = "")
+    {
+        lock (channelsLock)
+        {
+            discordBotNotifier = botNotifier;
+            if (!string.IsNullOrWhiteSpace(channelLabel))
+            {
+                discordBotChannelLabel = channelLabel.Trim().TrimStart('#');
+            }
+            RebuildNotifierUnlocked();
+        }
+    }
+
+    public string FormatActiveChannels()
+    {
+        lock (channelsLock)
+        {
+            List<string> active = new List<string>();
+            if (Channels.HasTelegram) active.Add("Telegram");
+            if (discordBotNotifier != null && !string.IsNullOrWhiteSpace(discordBotNotifier.ChannelId))
+            {
+                active.Add(discordBotChannelLabel != ""
+                    ? $"Discord Bot (#{discordBotChannelLabel})"
+                    : "Discord Bot");
+            }
+            if (Channels.HasDiscord) active.Add("Discord Webhook");
+            return active.Count > 0 ? string.Join(" + ", active) : "None";
+        }
+    }
+
+    private void RebuildNotifierUnlocked()
+    {
+        List<IAlertNotifier> active = new List<IAlertNotifier>();
+        if (Channels.HasTelegram)
+        {
+            active.Add(Telegram);
+        }
+
+        if (discordBotNotifier != null && !string.IsNullOrWhiteSpace(discordBotNotifier.ChannelId))
+        {
+            active.Add(discordBotNotifier);
+        }
+
+        if (Channels.HasDiscord)
+        {
+            discordNotifier = new DiscordWebhookNotifier(
+                discordHttpClient,
+                Channels.DiscordWebhookUrl,
+                Channels.DiscordPingMention);
+            active.Add(discordNotifier);
+        }
+        else
+        {
+            discordNotifier = null;
+        }
+
+        notifier = new CompositeAlertNotifier(active);
+    }
+
+    // Sends a formatted HTML notification to Telegram (with optional buttons), Discord Bot (with converted buttons),
+    // and/or Discord webhook (converted to Markdown).
+    public async Task SendNotificationHtmlAsync(string htmlText, string telegramReplyMarkup = "", bool silent = false)
+    {
+        bool sentAny = false;
+        Exception? lastErr = null;
+
+        if (Channels.HasTelegram)
+        {
+            try
+            {
+                await Telegram.SendText(htmlText, telegramReplyMarkup, parseMode: "HTML", silent: silent);
+                sentAny = true;
+            }
+            catch (Exception ex)
+            {
+                lastErr = ex;
+                BotLog.Write($"Telegram notification failed ({Name}): {ex.Message}");
+            }
+        }
+
+        DiscordBotNotifier? bot = DiscordBotNotifier;
+        if (bot != null && !string.IsNullOrWhiteSpace(bot.ChannelId))
+        {
+            try
+            {
+                await bot.SendHtmlWithButtonsAsync(htmlText, telegramReplyMarkup, silent: silent);
+                sentAny = true;
+            }
+            catch (Exception ex)
+            {
+                lastErr = ex;
+                BotLog.Write($"Discord bot notification failed ({Name}): {ex.Message}");
+            }
+        }
+
+        DiscordWebhookNotifier? discord = DiscordNotifier;
+        if (discord != null)
+        {
+            try
+            {
+                await discord.SendPlainTextAsync(htmlText, silent: silent);
+                sentAny = true;
+            }
+            catch (Exception ex)
+            {
+                lastErr = ex;
+                BotLog.Write($"Discord notification failed ({Name}): {ex.Message}");
+            }
+        }
+
+        if (!sentAny && lastErr != null)
+        {
+            throw lastErr;
         }
     }
 
@@ -478,6 +757,33 @@ public class UserSession
         }
     }
 
+    // Registers an additional channel's message ID (e.g. Discord snowflake) pointing to the same sent listing
+    // so replying to an alert in either Telegram or Discord resolves the exact same listing.
+    public void RememberMessageAlias(Listing ad, long extraMessageId)
+    {
+        if (extraMessageId <= 0 || string.IsNullOrWhiteSpace(ad.Id))
+        {
+            return;
+        }
+
+        lock (recentLock)
+        {
+            if (RecentById.TryGetValue(ad.Id, out SentListingRef? existing))
+            {
+                if (!RecentByMessageId.ContainsKey(extraMessageId))
+                {
+                    recentMessageOrder.Enqueue(extraMessageId);
+                }
+                RecentByMessageId[extraMessageId] = existing;
+                while (recentMessageOrder.Count > 500)
+                {
+                    long oldestMsg = recentMessageOrder.Dequeue();
+                    RecentByMessageId.Remove(oldestMsg);
+                }
+            }
+        }
+    }
+
     private void LoadRecentSent()
     {
         lock (recentLock)
@@ -598,7 +904,8 @@ public class UserSession
 
                 // Never allow secrets or arbitrary paths
                 if (fileName.Equals("secrets.txt", StringComparison.OrdinalIgnoreCase) ||
-                    fileName.Equals("ai_key.txt", StringComparison.OrdinalIgnoreCase))
+                    fileName.Equals("ai_key.txt", StringComparison.OrdinalIgnoreCase) ||
+                    fileName.Equals("channels.json", StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }

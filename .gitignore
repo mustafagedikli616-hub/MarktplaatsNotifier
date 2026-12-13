@@ -26,6 +26,9 @@ watchlist.json
 flips.json
 stats.json
 watermarks.json
+processed_ids.json
+channels.json
+profile.json
 ai_key.txt
 parser_fingerprints.json
 parser_alerts/

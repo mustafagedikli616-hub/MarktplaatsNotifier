@@ -2623,6 +2623,1048 @@ try
         AiGrader.DefaultModelFor("gemini") == "gemini-3.5-flash-lite" &&
         AiGrader.DefaultModelFor("openrouter") == "google/gemini-3.5-flash-lite");
 
+    Console.WriteLine("\n=== 24. Fork Port: Product Catalog, Deal Grades, €40 Min Saving & Offline /price ===");
+
+    // 24.1 Strict product matching (3070 vs 3070 Ti, 6800 vs 6800 XT, PS5 CFI-12xx, console vs controller, Sonos, Makita)
+    VariantInfo? pm3070 = ProductCatalog.MatchStrict("ASUS RTX 3070 Dual 8GB", "rtx 3070");
+    VariantInfo? pm3070Ti = ProductCatalog.MatchStrict("MSI RTX 3070 Ti Gaming X Trio", "rtx 3070");
+    VariantInfo? pm6800 = ProductCatalog.MatchStrict("AMD Radeon RX 6800 16GB", "rx 6800");
+    VariantInfo? pm6800Xt = ProductCatalog.MatchStrict("Sapphire Nitro+ RX 6800 XT", "rx 6800");
+    VariantInfo? pmPs5Cfi12 = ProductCatalog.MatchStrict("Sony PS5 Disc Edition CFI-1216A", "ps5");
+    VariantInfo? pmPs5Controller = ProductCatalog.MatchStrict("PS5 DualSense controller wit", "ps5");
+    VariantInfo? pmSwitchController = ProductCatalog.MatchStrict("Nintendo Switch Pro Controller", "switch");
+    VariantInfo? pmPs5Game = ProductCatalog.MatchStrict("PS5 spel Spider-Man 2", "ps5");
+    VariantInfo? pmPs5Bundle = ProductCatalog.MatchStrict("PS5 Disc Edition met 2 controllers", "ps5");
+    VariantInfo? pmGpuWaterblock = ProductCatalog.MatchStrict("EKWB RTX 3070 waterblock", "rtx 3070");
+    VariantInfo? pmSonosBeam2 = ProductCatalog.MatchStrict("Sonos Beam Gen 2 zwart", "sonos beam");
+    VariantInfo? pmSonosOne = ProductCatalog.MatchStrict("Sonos One wit", "sonos");
+    VariantInfo? pmSonosOneSl = ProductCatalog.MatchStrict("Sonos One SL zwart", "sonos");
+    VariantInfo? pmMakita484 = ProductCatalog.MatchStrict("Makita DDF484 18V accuboormachine", "makita");
+    VariantInfo? pmMakita482 = ProductCatalog.MatchStrict("Makita DDF482 body", "makita");
+    VariantInfo? pmUnknown = ProductCatalog.MatchStrict("Vintage Houtdraaibank 1978", "houtdraaibank");
+    VariantInfo? pmAmbigPs5 = ProductCatalog.MatchStrict("PlayStation 5 gebruikt", "ps5");
+    Check("B1/C: Strict product matching isolates 3070 vs 3070 Ti, 6800 vs 6800 XT, PS5 CFI-12xx, Sonos/Makita, rejects controllers/games/waterblocks, and returns null on unknown/ambiguous",
+        pm3070?.Key == "gpu-rtx-3070" && pm3070Ti?.Key == "gpu-rtx-3070-ti" && pm3070.Key != pm3070Ti.Key &&
+        pm6800?.Key == "gpu-rx-6800" && pm6800Xt?.Key == "gpu-rx-6800-xt" && pm6800.Key != pm6800Xt.Key &&
+        pmPs5Cfi12?.Key == "ps5-disc-cfi12" &&
+        pmPs5Controller == null && pmSwitchController == null && pmPs5Game == null && pmGpuWaterblock == null &&
+        pmPs5Bundle?.Key == "ps5-disc" &&
+        pmSonosBeam2?.Key == "sonos-beam-gen2" &&
+        pmSonosOne?.Key == "sonos-one" && pmSonosOneSl?.Key == "sonos-one-sl" &&
+        pmMakita484?.Key == "makita-ddf484" && pmMakita482?.Key == "makita-ddf482" &&
+        pmUnknown == null && pmAmbigPs5 == null);
+
+    // 24.2 ProductCatalog prefers live SoldTracker + History data per (variant, condition) and uses fixed fallback ONLY with <5 samples
+    ProductCatalog testCatalog = new ProductCatalog();
+    ListingHistory catHist = new ListingHistory(Path.Combine(simDir, "cat_hist"));
+    SoldTracker catSold = new SoldTracker(Path.Combine(simDir, "cat_sold"));
+    // With 0 live samples -> RTX 3070 Ti uses fixed fallback (used vs new separate)
+    CatalogPriceResolution? fbUsed3070Ti = testCatalog.ResolveNormalPrice("gpu-rtx-3070-ti", "used", catHist, catSold);
+    CatalogPriceResolution? fbNew3070Ti = testCatalog.ResolveNormalPrice("gpu-rtx-3070-ti", "new", catHist, catSold);
+    // Feed 6 uncapped used RTX 3070 listings at €260 (different from fixed fallback €235) + 6 new/sealed RTX 3070 at €390
+    for (int i = 0; i < 6; i++)
+    {
+        catHist.Remember(new Listing { Id = $"cat-3070-u-{i}", Title = $"RTX 3070 8GB #{i}", Condition = "Gebruikt", Price = 260, CategoryId = 353 }, "rtx 3070|322/353", uncapped: true);
+        catHist.Remember(new Listing { Id = $"cat-3070-n-{i}", Title = $"RTX 3070 8GB nieuw in doos geseald #{i}", Condition = "Nieuw", Price = 390, CategoryId = 353 }, "rtx 3070|322/353", uncapped: true);
+    }
+    CatalogPriceResolution? liveUsed3070 = testCatalog.ResolveNormalPrice("gpu-rtx-3070", "used", catHist, catSold);
+    CatalogPriceResolution? liveNew3070 = testCatalog.ResolveNormalPrice("gpu-rtx-3070", "new", catHist, catSold);
+    CatalogPriceResolution? unknownRes = testCatalog.ResolveForListing(
+        new Listing { Title = "Antieke Houtdraaibank 1978", Price = 50 },
+        new SearchRule { Query = "houtdraaibank", MaxPrice = 80 },
+        catHist, catSold);
+    Check("B1/C: ProductCatalog fills normal prices from live data per (variant, condition), falls back ONLY with <5 samples, and returns null for unknown products",
+        fbUsed3070Ti != null && fbUsed3070Ti.IsFallback && fbUsed3070Ti.NormalPrice > 0 &&
+        fbNew3070Ti != null && fbNew3070Ti.IsFallback && fbNew3070Ti.NormalPrice > fbUsed3070Ti.NormalPrice &&
+        liveUsed3070 != null && !liveUsed3070.IsFallback && Math.Abs(liveUsed3070.NormalPrice - 260) < 0.01 && liveUsed3070.SampleCount == 6 &&
+        liveNew3070 != null && !liveNew3070.IsFallback && Math.Abs(liveNew3070.NormalPrice - 390) < 0.01 && liveNew3070.SampleCount == 6 &&
+        unknownRes == null);
+
+    // 24.3 Deal grade boundaries EXACTLY at 20% / 35% / 50%, Check for warning signs, Bidding for no-price bids, silent Good, downgrade-only AI
+    SearchRule sonosRule = new SearchRule { Query = "sonos beam", MaxPrice = 250, Category = "31" };
+    Listing BaseSonos(double price) => new Listing
+    {
+        Title = "Sonos Beam Gen 2",
+        Price = price,
+        PriceText = Listing.FormatEuro(price),
+        SellerName = "EstablishedSeller",
+        SellerYears = 5,
+        SellerReviewCount = 20,
+        SellerVerified = true
+    };
+    // Normal = €200 -> 19.5% (€161)=None, 20.0% (€160)=Good, 34.5% (€131)=Good, 35.0% (€130)=Bargain, 49.5% (€101)=Bargain, 50.0% (€100)=Steal
+    DealGradeEvaluation g195 = DealGrader.Evaluate(BaseSonos(161), sonosRule, 200);
+    DealGradeEvaluation g200 = DealGrader.Evaluate(BaseSonos(160), sonosRule, 200);
+    DealGradeEvaluation g345 = DealGrader.Evaluate(BaseSonos(131), sonosRule, 200);
+    DealGradeEvaluation g350 = DealGrader.Evaluate(BaseSonos(130), sonosRule, 200);
+    DealGradeEvaluation g495 = DealGrader.Evaluate(BaseSonos(101), sonosRule, 200);
+    DealGradeEvaluation g500 = DealGrader.Evaluate(BaseSonos(100), sonosRule, 200);
+
+    // Warning signs -> Check (new unverified account, WhatsApp scam phrase, too cheap in scam-heavy category)
+    Listing newAcctSonos = BaseSonos(100);
+    newAcctSonos.SellerYears = 0;
+    newAcctSonos.SellerReviewCount = 0;
+    newAcctSonos.SellerVerified = false;
+    DealGradeEvaluation gCheckNewAcct = DealGrader.Evaluate(newAcctSonos, sonosRule, 200);
+
+    Listing whatsappSonos = BaseSonos(120);
+    whatsappSonos.Description = "Stuur een whatsapp voor snelle deal";
+    DealGradeEvaluation gCheckWhatsapp = DealGrader.Evaluate(whatsappSonos, sonosRule, 200);
+
+    SearchRule gpuRule = new SearchRule { Query = "rtx 3070", MaxPrice = 200, Category = "322", SubCategory = 353 };
+    Listing gpuExact50 = new Listing { Title = "RTX 3070 8GB", Price = 120, CategoryId = 353, SellerYears = 4, SellerReviewCount = 15, SellerVerified = true };
+    Listing gpuTooCheap = new Listing { Title = "RTX 3070 8GB", Price = 90, CategoryId = 353, SellerYears = 4, SellerReviewCount = 15, SellerVerified = true };
+    DealGradeEvaluation gGpu50 = DealGrader.Evaluate(gpuExact50, gpuRule, 240);      // exactly 50% -> Steal
+    DealGradeEvaluation gGpuTooCheap = DealGrader.Evaluate(gpuTooCheap, gpuRule, 240); // <50% in high-scam GPU cat -> Check
+
+    // Bidding ad without fixed price -> Bidding (silent!)
+    Listing bidAd = new Listing { Title = "Sonos Beam Gen 2", Price = 0, PriceType = "FAST_BID", PriceText = "Bieden", SellerYears = 3, SellerReviewCount = 10, SellerVerified = true };
+    DealGradeEvaluation gBidding = DealGrader.Evaluate(bidAd, sonosRule, 200);
+
+    // Ping policy: ONLY Steal & Bargain ping during daytime; Good, Check, Bidding arrive silently 24/7
+    Listing stealAlert = BaseSonos(100); stealAlert.DealGrade = DealGrade.Steal;
+    Listing bargainAlert = BaseSonos(130); bargainAlert.DealGrade = DealGrade.Bargain;
+    Listing goodAlert = BaseSonos(160); goodAlert.DealGrade = DealGrade.Good; goodAlert.AiVerdict = "BUY";
+    Listing checkAlert = BaseSonos(100); checkAlert.DealGrade = DealGrade.Check;
+    Listing biddingAlert = bidAd.Clone(); biddingAlert.DealGrade = DealGrade.Bidding;
+
+    // Downgrade-only AI: AI BUY never upgrades Good->Bargain or Check->Steal; AI red flag / SKIP downgrades Steal->Check; AI MAYBE downgrades Steal->Good
+    DealGrader.ApplyAiDowngrade(goodAlert); // Good + AI BUY MUST stay Good!
+    Listing checkWithBuy = BaseSonos(100); checkWithBuy.DealGrade = DealGrade.Check; checkWithBuy.AiVerdict = "BUY";
+    DealGrader.ApplyAiDowngrade(checkWithBuy); // Check + AI BUY MUST stay Check!
+    Listing stealWithRedFlag = BaseSonos(100); stealWithRedFlag.DealGrade = DealGrade.Steal; stealWithRedFlag.AiVerdict = "BUY"; stealWithRedFlag.AiReason = "Lijkt op namaak / fake box";
+    DealGrader.ApplyAiDowngrade(stealWithRedFlag); // red flag -> Check!
+    Listing stealWithMaybe = BaseSonos(100); stealWithMaybe.DealGrade = DealGrade.Steal; stealWithMaybe.AiVerdict = "MAYBE"; stealWithMaybe.AiReason = "Onduidelijke foto";
+    DealGrader.ApplyAiDowngrade(stealWithMaybe); // MAYBE -> Good (silent)!
+
+    Check("B2/C: Exact 20/35/50% grade boundaries, Check/Bidding grades, silent Good/Check/Bidding vs loud Steal/Bargain, and downgrade-only AI",
+        g195.Grade == DealGrade.None &&
+        g200.Grade == DealGrade.Good &&
+        g345.Grade == DealGrade.Good &&
+        g350.Grade == DealGrade.Bargain &&
+        g495.Grade == DealGrade.Bargain &&
+        g500.Grade == DealGrade.Steal &&
+        gCheckNewAcct.Grade == DealGrade.Check &&
+        gCheckWhatsapp.Grade == DealGrade.Check &&
+        gGpu50.Grade == DealGrade.Steal &&
+        gGpuTooCheap.Grade == DealGrade.Check &&
+        gBidding.Grade == DealGrade.Bidding &&
+        !Telegram.ShouldSendSilently(stealAlert, night: false, alert: "STEAL") &&
+        !Telegram.ShouldSendSilently(bargainAlert, night: false, alert: "BARGAIN") &&
+        Telegram.ShouldSendSilently(goodAlert, night: false, alert: "") &&
+        Telegram.ShouldSendSilently(checkAlert, night: false, alert: "⚠️ CHECK SELLER") &&
+        Telegram.ShouldSendSilently(biddingAlert, night: false, alert: "") &&
+        goodAlert.DealGrade == DealGrade.Good &&
+        checkWithBuy.DealGrade == DealGrade.Check &&
+        stealWithRedFlag.DealGrade == DealGrade.Check &&
+        stealWithMaybe.DealGrade == DealGrade.Good);
+
+    // 24.4 Price-scaled minimum saving + per-search minsave=N override (with defect exception + unknown product fallback)
+    BotSettings defaultSaveSettings = new BotSettings(); // MinSavingEuros == 40
+    SearchRule normalCheapRule = new SearchRule { Query = "ddr4 16gb", MaxPrice = 60, Category = "322" };
+    SearchRule nvmeRule = new SearchRule { Query = "nvme 1tb", MaxPrice = 70, Category = "322" };
+    SearchRule customMinSaveRule = new SearchRule { Query = "sonos beam", MaxPrice = 200, Category = "31", MinSave = 20 };
+    SearchRule disabledMinSaveRule = new SearchRule { Query = "sonos beam", MaxPrice = 200, Category = "31", MinSave = 0 };
+    SearchRule defectCheapRule = new SearchRule { Query = "ddr4 16gb", MaxPrice = 20, Category = "322", Defect = true };
+    SearchRule faultWordRule = new SearchRule { Query = "ps5 defect", MaxPrice = 150, Category = "356" };
+    Listing cheapItem40PctOff = new Listing { Title = "Cheap gadget", Price = 15 };              // normal €25 -> min €15, saving €10 -> BLOCKED!
+    Listing nv3SmallFlip = new Listing { Title = "Kingston NV3 1TB NVMe", Price = 50 };          // normal €80 -> scaled min €20, saving €30 -> ALLOWED!
+    Listing ramSmallFlip = new Listing { Title = "DDR4 16GB Corsair", Price = 45 };              // normal €80 -> scaled min €20, saving €35 -> ALLOWED!
+    Listing ramTooSmall = new Listing { Title = "DDR4 16GB Corsair", Price = 65 };               // normal €80 -> scaled min €20, saving €15 -> BLOCKED!
+    Listing boundary39Save = new Listing { Title = "Sonos Beam Gen 2", Price = 161 };            // normal €200 -> min €40, saving €39 -> BLOCKED!
+    Listing boundary40Save = new Listing { Title = "Sonos Beam Gen 2", Price = 160 };            // normal €200 -> min €40, saving €40 -> ALLOWED!
+    Listing customSave25 = new Listing { Title = "Sonos Beam Gen 2", Price = 175 };              // normal €200, minsave=20 -> saving €25 -> ALLOWED!
+    Listing customSave19 = new Listing { Title = "Sonos Beam Gen 2", Price = 181 };              // normal €200, minsave=20 -> saving €19 -> BLOCKED!
+    Listing unknownCheapItem = new Listing { Title = "Vintage Houtdraaibank 1978", Price = 15 }; // normal == 0 (unknown)
+    bool blockCheap = !DealGrader.PassesMinimumSaving(cheapItem40PctOff, normalCheapRule, normalPrice: 25, defaultSaveSettings.MinSavingEuros, out string cheapSkipRsn);
+    bool allowNv3 = DealGrader.PassesMinimumSaving(nv3SmallFlip, nvmeRule, normalPrice: 80, defaultSaveSettings.MinSavingEuros, out _);
+    bool allowRam = DealGrader.PassesMinimumSaving(ramSmallFlip, normalCheapRule, normalPrice: 80, defaultSaveSettings.MinSavingEuros, out _);
+    bool blockRamSmall = !DealGrader.PassesMinimumSaving(ramTooSmall, normalCheapRule, normalPrice: 80, defaultSaveSettings.MinSavingEuros, out _);
+    bool block39 = !DealGrader.PassesMinimumSaving(boundary39Save, sonosRule, normalPrice: 200, defaultSaveSettings.MinSavingEuros, out string skip39Rsn);
+    bool allow40 = DealGrader.PassesMinimumSaving(boundary40Save, sonosRule, normalPrice: 200, defaultSaveSettings.MinSavingEuros, out _);
+    bool allowCustom25 = DealGrader.PassesMinimumSaving(customSave25, customMinSaveRule, normalPrice: 200, defaultSaveSettings.MinSavingEuros, out _);
+    bool blockCustom19 = !DealGrader.PassesMinimumSaving(customSave19, customMinSaveRule, normalPrice: 200, defaultSaveSettings.MinSavingEuros, out _);
+    bool allowMinSaveZero = DealGrader.PassesMinimumSaving(customSave19, disabledMinSaveRule, normalPrice: 200, defaultSaveSettings.MinSavingEuros, out _);
+    bool allowDefectFlag = DealGrader.PassesMinimumSaving(cheapItem40PctOff, defectCheapRule, normalPrice: 25, defaultSaveSettings.MinSavingEuros, out _);
+    bool allowDefectQuery = DealGrader.PassesMinimumSaving(new Listing { Title = "PS5 defect", Price = 100 }, faultWordRule, normalPrice: 120, defaultSaveSettings.MinSavingEuros, out _);
+    bool allowUnknownFallback = DealGrader.PassesMinimumSaving(unknownCheapItem, new SearchRule { Query = "houtdraaibank", MaxPrice = 20 }, normalPrice: 0, defaultSaveSettings.MinSavingEuros, out _);
+    // Verify minsave=N flag round-trips cleanly through SearchList
+    string minSaveDir = Path.Combine(simDir, "minsave_flag_test");
+    Directory.CreateDirectory(minSaveDir);
+    SearchList minSaveList = new SearchList(minSaveDir);
+    string minSaveAdd = minSaveList.AddRule(customMinSaveRule);
+    SearchList minSaveReloaded = new SearchList(minSaveDir);
+    minSaveReloaded.Load();
+    SearchRule? minSaveLoadedRule = minSaveReloaded.GetRulesSnapshot().FirstOrDefault(r => r.Key.Equals(customMinSaveRule.Key, StringComparison.OrdinalIgnoreCase));
+    Check("B3/C: Price-scaled min saving (min(€40, max(€15, 25%))) allows NV3/RAM small flips, blocks €15/40%-off & €39-on-€200, supports minsave=N override, exempts defect, and lets unknown products fall back",
+        defaultSaveSettings.MinSavingEuros == 40 &&
+        blockCheap && cheapSkipRsn.Contains("€15") &&
+        allowNv3 && allowRam && blockRamSmall &&
+        block39 && skip39Rsn.Contains("€40") && allow40 &&
+        allowCustom25 && blockCustom19 && allowMinSaveZero &&
+        allowDefectFlag && allowDefectQuery &&
+        allowUnknownFallback &&
+        minSaveAdd.StartsWith("✅") && minSaveLoadedRule != null && minSaveLoadedRule.MinSave == 20 &&
+        !Telegram.ShouldSendSilently(unknownCheapItem, night: false, alert: ""));
+
+    // 24.5 /price <product> makes ZERO network requests (answers strictly from catalog + stored data)
+    int unexpectedMarketRequests = 0;
+    using HttpClient failingMarketHttp = new HttpClient(new MockHandler(_ =>
+    {
+        unexpectedMarketRequests++;
+        throw new InvalidOperationException("/price must never make a live Marktplaats request!");
+    }));
+    string offlinePriceDir = Path.Combine(simDir, "offline_price_cmd");
+    Directory.CreateDirectory(offlinePriceDir);
+    List<string> priceReplies = new List<string>();
+    using HttpClient tgPriceCapture = new HttpClient(new MockHandler(async req =>
+    {
+        string url = req.RequestUri?.ToString() ?? "";
+        string reqBody = req.Content != null ? await req.Content.ReadAsStringAsync() : "";
+        if (url.Contains("/sendMessage", StringComparison.OrdinalIgnoreCase))
+        {
+            priceReplies.Add(System.Net.WebUtility.UrlDecode(reqBody));
+        }
+        return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StringContent("""{"ok":true,"result":{"message_id":1}}""")
+        };
+    }));
+    UserSession offlineSession = new UserSession(
+        "999001", true, "Owner", offlinePriceDir, "FAKE_TOKEN", "1011AB", 25, true, tgPriceCapture, failingMarketHttp);
+    for (int i = 0; i < 6; i++)
+    {
+        offlineSession.History.Remember(
+            new Listing { Id = $"off-3070-{i}", Title = $"RTX 3070 8GB #{i}", Condition = "Gebruikt", Price = 250, CategoryId = 353 },
+            "rtx 3070|322/353",
+            uncapped: true);
+    }
+    UserManager offlineMgr = new UserManager(offlineSession, "FAKE_TOKEN", tgPriceCapture, failingMarketHttp, (_, _) => { });
+    CommandHandler offlineCmd = new CommandHandler(
+        offlineSession,
+        offlineMgr,
+        new Dictionary<int, string>(),
+        _ => "ok",
+        (_, _) => Task.FromResult<Listing?>(null),
+        (_, _) => Task.FromResult("ok"),
+        (u, q) => Task.FromResult(PriceLookup.LookupOffline(q, u.History, u.SoldTracker, testCatalog)),
+        () => { });
+    await offlineCmd.HandleMessage("/price rtx 3070", null);
+    await offlineCmd.HandleMessage("/price rtx 3070 ti", null);
+    await offlineCmd.HandleMessage("/price unknown_gadget_xyz", null);
+    PriceCheckResult offlineRtx3070 = PriceLookup.LookupOffline("rtx 3070", offlineSession.History, offlineSession.SoldTracker, testCatalog);
+    PriceCheckResult offlineRtx3070Ti = PriceLookup.LookupOffline("rtx 3070 ti", offlineSession.History, offlineSession.SoldTracker, testCatalog);
+    PriceCheckResult offlineUnknown = PriceLookup.LookupOffline("unknown_gadget_xyz", offlineSession.History, offlineSession.SoldTracker, testCatalog);
+    Check("B4/C: /price <product> makes ZERO network requests and reports catalog/stored price, sample count, and last update",
+        unexpectedMarketRequests == 0 &&
+        priceReplies.Count == 3 &&
+        Math.Abs(offlineRtx3070.CatalogPrice - 250) < 0.01 && !offlineRtx3070.UsedFallbackPrice && offlineRtx3070.SampleCount == 6 && offlineRtx3070.LastUpdated != DateTime.MinValue &&
+        offlineRtx3070Ti.CatalogPrice > 250 && offlineRtx3070Ti.UsedFallbackPrice &&
+        offlineUnknown.CatalogPrice == 0 && offlineUnknown.SampleCount == 0 &&
+        priceReplies[0].Contains("€250") && priceReplies[0].Contains("6 stored samples") && priceReplies[0].Contains("Last update") &&
+        priceReplies[1].Contains("catalog fallback") &&
+        priceReplies[2].Contains("no live request sent"));
+
+    Console.WriteLine("\n=== 25. ID Order Fix (Bottom Caught-Up + 48h ProcessedIdStore), Review Fixes & Working-First Priority ===");
+
+    // 25.1 ID Order Fix: 1 pushed-up old ad on top + 29 brand-new ads below MUST still trigger catch-up page 2!
+    List<int> pushedOffsets = new List<int>();
+    List<(string Id, int Page)> pushedAlerts = new List<(string, int)>();
+    FirehoseCatchUpSummary pushedSummary = await SearchScheduler.RunFirehoseWithCatchUpAsync(
+        fetchPageAsync: offset =>
+        {
+            pushedOffsets.Add(offset);
+            if (offset == 0)
+            {
+                List<Listing> page1 = new List<Listing>
+                {
+                    // Pushed-up old ad sitting at index 0 (ID <= watermark 2000!)
+                    new Listing { Id = "m1500", Title = "Pushed-up old laptop", Price = 120 }
+                };
+                // 29 brand-new ads below it (m2050..m2022, all > 2000) -> bottom normal ad is NEW!
+                for (int i = 0; i < 29; i++)
+                {
+                    page1.Add(new Listing { Id = $"m{2050 - i}", Title = $"New Laptop #{i}", Price = 120 });
+                }
+                return Task.FromResult((page1, false));
+            }
+            if (offset == 30)
+            {
+                List<Listing> page2 = new List<Listing>
+                {
+                    new Listing { Id = "m2021", Title = "Page 2 EliteBook Steal", Price = 95 },
+                    new Listing { Id = "m2000", Title = "Watermark ad", Price = 140 },
+                    new Listing { Id = "m1990", Title = "Old bottom ad", Price = 150 }
+                };
+                return Task.FromResult((page2, false));
+            }
+            return Task.FromResult((new List<Listing>(), false));
+        },
+        currentWatermark: 2000,
+        onNormalAdAsync: (ad, page, isOld) =>
+        {
+            if (!isOld && ad.Title.Contains("EliteBook"))
+            {
+                pushedAlerts.Add((ad.Id, page));
+            }
+            return Task.CompletedTask;
+        },
+        pageSize: 30,
+        maxExtraPages: 2);
+    double pushedSpeedWait = SearchScheduler.ComputeFirehoseWaitSeconds(
+        new FirehoseBucket("322/339", "322", 339, true),
+        hasUrgentRule: true,
+        isNight: false,
+        quietFirstRun: false,
+        normalNewCount: pushedSummary.Page1NormalNew,
+        normalTotalCount: pushedSummary.Page1NormalTotal,
+        previousWaitSeconds: 60,
+        out bool pushedWaitOverflow,
+        overflowOverride: pushedSummary.Page1Overflowed);
+    Check("25.1 ID Order: 1 pushed-up old ad on top + 29 new ads below still overflows (bottom is new), fetches page 2, alerts page-2 match, stops cleanly on old bottom, and speeds up cadence",
+        pushedSummary.Page1Overflowed &&
+        !pushedSummary.Pages[0].BottomIsOld &&
+        pushedSummary.Pages[1].BottomIsOld &&
+        !pushedSummary.CatchUpIncomplete &&
+        pushedOffsets.SequenceEqual(new[] { 0, 30 }) &&
+        pushedSummary.Page1NormalNew == 29 && pushedSummary.Page1NormalTotal == 30 &&
+        pushedAlerts.Count == 1 && pushedAlerts[0] == ("m2021", 2) &&
+        pushedSummary.NewWatermark == 2050 &&
+        pushedWaitOverflow && Math.Abs(pushedSpeedWait - 30) < 0.01);
+
+    // 25.2 ID Order Fix: 48h ProcessedIdStore catches late-published ads with IDs BELOW watermark (firehose + keyword slots),
+    // ignores page-2 slide-up tail after deletions, persists across restart, and expires after 48h.
+    string procIdDir = Path.Combine(simDir, "processed_ids_test");
+    Directory.CreateDirectory(procIdDir);
+    ProcessedIdStore procStore = new ProcessedIdStore(procIdDir);
+    DateTime idT0 = new DateTime(2026, 12, 13, 12, 0, 0, DateTimeKind.Utc);
+
+    // Firehose Poll 1 (quiet first run): seeds m2000..m1971 into processedIds, watermark = 2000
+    List<string> fhPoll1New = new List<string>();
+    FirehoseCatchUpSummary fhSeed = await SearchScheduler.RunFirehoseWithCatchUpAsync(
+        fetchPageAsync: _ => Task.FromResult((
+            Enumerable.Range(0, 30).Select(i => new Listing { Id = $"m{2000 - i}", Title = $"Seed {i}", Price = 100 }).ToList(),
+            false)),
+        currentWatermark: 0,
+        onNormalAdAsync: (ad, _, isOld) => { if (!isOld) fhPoll1New.Add(ad.Id); return Task.CompletedTask; },
+        processedIds: procStore,
+        scopeKey: "cat:322/353",
+        utcNowOverride: idT0);
+
+    // Firehose Poll 2: late-published ad m1950 (ID < 2000!) appears at top of page 1 -> MUST be detected as NEW!
+    List<string> fhPoll2New = new List<string>();
+    FirehoseCatchUpSummary fhLate = await SearchScheduler.RunFirehoseWithCatchUpAsync(
+        fetchPageAsync: _ =>
+        {
+            List<Listing> p = new List<Listing>
+            {
+                new Listing { Id = "m1950", Title = "RTX 3070 Late Published", Price = 150, PostedAtUtc = idT0.AddMinutes(4) }
+            };
+            p.AddRange(Enumerable.Range(0, 29).Select(i => new Listing { Id = $"m{2000 - i}", Title = $"Seed {i}", Price = 100 }));
+            return Task.FromResult((p, false));
+        },
+        currentWatermark: fhSeed.NewWatermark,
+        onNormalAdAsync: (ad, _, isOld) => { if (!isOld) fhPoll2New.Add(ad.Id); return Task.CompletedTask; },
+        processedIds: procStore,
+        scopeKey: "cat:322/353",
+        utcNowOverride: idT0.AddMinutes(5));
+
+    // Firehose Poll 3: m1950 still on page 1 -> MUST be skipped (already processed); plus 3 old ads m1970..m1968 slide up at bottom after deletions -> MUST be skipped (slide-up tail)!
+    List<string> fhPoll3New = new List<string>();
+    FirehoseCatchUpSummary fhRepeatAndSlide = await SearchScheduler.RunFirehoseWithCatchUpAsync(
+        fetchPageAsync: _ =>
+        {
+            List<Listing> p = new List<Listing>
+            {
+                new Listing { Id = "m1950", Title = "RTX 3070 Late Published", Price = 150, PostedAtUtc = idT0.AddMinutes(4) }
+            };
+            p.AddRange(Enumerable.Range(0, 26).Select(i => new Listing { Id = $"m{2000 - i}", Title = $"Seed {i}", Price = 100 }));
+            // 3 old page-2 ads sliding up to bottom tail after deletions:
+            p.Add(new Listing { Id = "m1970", Title = "Old page-2 ad 1", Price = 100 });
+            p.Add(new Listing { Id = "m1969", Title = "Old page-2 ad 2", Price = 100 });
+            p.Add(new Listing { Id = "m1968", Title = "Old page-2 ad 3", Price = 100 });
+            return Task.FromResult((p, false));
+        },
+        currentWatermark: fhLate.NewWatermark,
+        onNormalAdAsync: (ad, _, isOld) => { if (!isOld) fhPoll3New.Add(ad.Id); return Task.CompletedTask; },
+        processedIds: procStore,
+        scopeKey: "cat:322/353",
+        utcNowOverride: idT0.AddMinutes(10));
+
+    // Keyword slot: same 48h ProcessedIdStore behavior via SearchScheduler.EvaluateKeywordBatch
+    List<Listing> kwSeedAds = Enumerable.Range(0, 10)
+        .Select(i => new Listing { Id = $"m{3000 - i}", Title = $"MacBook #{i}", Price = 300 }).ToList();
+    KeywordBatchEvaluation kw1 = SearchScheduler.EvaluateKeywordBatch(kwSeedAds, 0, procStore, "slot:macbook|322/325", idT0);
+
+    List<Listing> kwPoll2Ads = new List<Listing>
+    {
+        new Listing { Id = "m2950", Title = "MacBook M1 Late Published", Price = 290, PostedAtUtc = idT0.AddMinutes(4) }
+    };
+    kwPoll2Ads.AddRange(kwSeedAds.Take(9));
+    KeywordBatchEvaluation kw2 = SearchScheduler.EvaluateKeywordBatch(kwPoll2Ads, kw1.HighestNumericId, procStore, "slot:macbook|322/325", idT0.AddMinutes(5));
+
+    List<Listing> kwPoll3Ads = new List<Listing>(kwPoll2Ads.Take(8));
+    kwPoll3Ads.Add(new Listing { Id = "m2990", Title = "Old slide-up ad 1", Price = 300 });
+    kwPoll3Ads.Add(new Listing { Id = "m2989", Title = "Old slide-up ad 2", Price = 300 });
+    KeywordBatchEvaluation kw3 = SearchScheduler.EvaluateKeywordBatch(kwPoll3Ads, kw2.HighestNumericId, procStore, "slot:macbook|322/325", idT0.AddMinutes(10));
+
+    // Verify 48h TTL expiry + persistence
+    bool presentAt47h = procStore.Contains("cat:322/353", "m1950", idT0.AddHours(47));
+    bool expiredAt49h = !procStore.Contains("cat:322/353", "m1950", idT0.AddHours(49));
+    ProcessedIdStore persistStore = new ProcessedIdStore(procIdDir);
+    persistStore.MarkProcessed("cat:322/353", "m777777");
+    persistStore.Save();
+    ProcessedIdStore reloadedStore = new ProcessedIdStore(procIdDir);
+    reloadedStore.Load();
+    bool survivedReload = reloadedStore.Contains("cat:322/353", "m777777");
+
+    Check("25.2 ID Order: 48h ProcessedIdStore catches late-published lower-ID ads in BOTH firehose & keyword slots, skips repeats & page-2 slide-up tails, persists across restart, and expires at 48h",
+        fhPoll1New.Count == 0 && fhSeed.NewWatermark == 2000 &&
+        fhPoll2New.SequenceEqual(new[] { "m1950" }) && !fhLate.Page1Overflowed &&
+        fhPoll3New.Count == 0 && !fhRepeatAndSlide.Page1Overflowed &&
+        kw1.QuietFirstRun && kw1.Items.All(x => x.IsOld) && kw1.HighestNumericId == 3000 &&
+        kw2.Items.Where(x => !x.IsOld).Select(x => x.Ad.Id).SequenceEqual(new[] { "m2950" }) &&
+        kw3.Items.All(x => x.IsOld) &&
+        presentAt47h && expiredAt49h && survivedReload);
+
+    // 25.3 Standalone Review Fix 1: Faster safety re-check flag (CatchUpIncomplete) fires ONLY when catch-up did not reach old ads or was paused
+    FirehoseCatchUpSummary rf1CaughtUp = await SearchScheduler.RunFirehoseWithCatchUpAsync(
+        fetchPageAsync: offset => Task.FromResult((
+            offset == 0
+                ? Enumerable.Range(0, 6).Select(i => new Listing { Id = $"m{6010 - i}", Title = $"A{i}", Price = 50 }).ToList()
+                : new List<Listing>
+                {
+                    new Listing { Id = "m6004", Title = "New on p2", Price = 50 },
+                    new Listing { Id = "m5995", Title = "Old on p2", Price = 50 }
+                },
+            false)),
+        currentWatermark: 6000,
+        onNormalAdAsync: (_, _, _) => Task.CompletedTask,
+        pageSize: 30,
+        maxExtraPages: 2);
+    FirehoseCatchUpSummary rf1Exhausted = await SearchScheduler.RunFirehoseWithCatchUpAsync(
+        fetchPageAsync: offset => Task.FromResult((
+            Enumerable.Range(0, 6).Select(i => new Listing { Id = $"m{6200 - offset - i}", Title = $"B{i}", Price = 50 }).ToList(),
+            false)),
+        currentWatermark: 6000,
+        onNormalAdAsync: (_, _, _) => Task.CompletedTask,
+        pageSize: 30,
+        maxExtraPages: 2);
+    FirehoseCatchUpSummary rf1Paused = await SearchScheduler.RunFirehoseWithCatchUpAsync(
+        fetchPageAsync: offset => Task.FromResult(offset == 0
+            ? (Enumerable.Range(0, 6).Select(i => new Listing { Id = $"m{6010 - i}", Title = $"C{i}", Price = 50 }).ToList(), false)
+            : (new List<Listing>(), true)),
+        currentWatermark: 6000,
+        onNormalAdAsync: (_, _, _) => Task.CompletedTask,
+        pageSize: 30,
+        maxExtraPages: 2);
+    Check("25.3 Review Fix 1: CatchUpIncomplete is false when page 2 catches up, and true ONLY when pages exhaust or abort on pause",
+        rf1CaughtUp.Page1Overflowed && !rf1CaughtUp.CatchUpIncomplete &&
+        rf1Exhausted.Page1Overflowed && rf1Exhausted.CatchUpIncomplete &&
+        rf1Paused.Page1Overflowed && rf1Paused.AbortedDueToPause && rf1Paused.CatchUpIncomplete);
+
+    // 25.4 Standalone Review Fix 2: Cross-page shifted duplicate processed strictly once
+    Dictionary<string, int> rf2Counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+    await SearchScheduler.RunFirehoseWithCatchUpAsync(
+        fetchPageAsync: offset => Task.FromResult((
+            offset == 0
+                ? new List<Listing>
+                {
+                    new Listing { Id = "m7010", Title = "Ad 1", Price = 50 },
+                    new Listing { Id = "m7009", Title = "Ad 2", Price = 50 },
+                    new Listing { Id = "m7008", Title = "Ad 3", Price = 50 },
+                    new Listing { Id = "m7007", Title = "Ad 4", Price = 50 },
+                    new Listing { Id = "m7006", Title = "Shifted Ad", Price = 50 }
+                }
+                : new List<Listing>
+                {
+                    new Listing { Id = "m7006", Title = "Shifted Ad", Price = 50 }, // shifted onto page 2!
+                    new Listing { Id = "m7005", Title = "New page 2 ad", Price = 50 },
+                    new Listing { Id = "m6990", Title = "Old page 2 ad", Price = 50 }
+                },
+            false)),
+        currentWatermark: 7000,
+        onNormalAdAsync: (ad, _, _) =>
+        {
+            rf2Counts[ad.Id] = rf2Counts.GetValueOrDefault(ad.Id, 0) + 1;
+            return Task.CompletedTask;
+        },
+        pageSize: 30,
+        maxExtraPages: 2);
+    Check("25.4 Review Fix 2: Ad shifted from page 1 onto page 2 during request gap is processed strictly once",
+        rf2Counts.GetValueOrDefault("m7006", 0) == 1 &&
+        rf2Counts.GetValueOrDefault("m7005", 0) == 1);
+
+    // 25.5 Standalone Review Fix 3: AI repost cache is scoped to the SAME seller (different seller with same title = cache MISS)
+    AiGrader rf3Grader = new AiGrader(new HttpClient(), Path.Combine(simDir, "rf3_repost"));
+    SearchRule rf3Rule = new SearchRule { Query = "ps5", MaxPrice = 300, Category = "356" };
+    rf3Grader.StoreCachedGrade(
+        new Listing { Id = "m8100", Title = "PlayStation 5 Disc Edition", SellerName = "Alice", Price = 260 },
+        rf3Rule,
+        new AiGradeResult { Match = true, Verdict = "BUY", Reason = "Clean console" });
+    bool rf3SameSellerHit = rf3Grader.TryGetCachedGrade(
+        new Listing { Id = "m8199", Title = "PlayStation 5 Disc Edition!", SellerName = "Alice", Price = 255 },
+        rf3Rule, out AiGradeResult? rf3Res);
+    bool rf3DiffSellerMiss = !rf3Grader.TryGetCachedGrade(
+        new Listing { Id = "m8188", Title = "PlayStation 5 Disc Edition", SellerName = "Bob", Price = 255 },
+        rf3Rule, out _);
+    Check("25.5 Review Fix 3: AI repost cache hits for same seller's repost and misses for a different seller with identical title",
+        rf3SameSellerHit && rf3Res?.Verdict == "BUY" && rf3DiffSellerMiss);
+
+    // 25.6 Standalone Review Fix 4: AI cache reuses verdict on <=15% drop, triggers fresh re-grade on >15% drop, and falls back when out of quota
+    AiGrader rf4Grader = new AiGrader(new HttpClient(), Path.Combine(simDir, "rf4_drop"));
+    rf4Grader.StoreCachedGrade(
+        new Listing { Id = "m8200", Title = "RTX 3070 8GB", SellerName = "SellerA", Price = 200 },
+        rf3Rule,
+        new AiGradeResult { Match = true, Verdict = "MAYBE", Reason = "Borderline at 200" });
+    bool rf4Reuse10Pct = rf4Grader.TryGetCachedGrade(
+        new Listing { Id = "m8200", Title = "RTX 3070 8GB", SellerName = "SellerA", Price = 180 },
+        rf3Rule, out AiGradeResult? rf4Small);
+    bool rf4Miss35Pct = !rf4Grader.TryGetCachedGrade(
+        new Listing { Id = "m8200", Title = "RTX 3070 8GB", SellerName = "SellerA", Price = 130 },
+        rf3Rule, out _);
+    bool rf4LookupFlag = rf4Grader.TryLookupCachedGrade(
+        new Listing { Id = "m8200", Title = "RTX 3070 8GB", SellerName = "SellerA", Price = 130 },
+        rf3Rule, out AiGradeResult? rf4Fallback, out bool rf4NeedsRegrade);
+    var (rf4NoQuotaRes, rf4NoQuotaNote) = await rf4Grader.GradeWithStatusAsync(
+        new Listing { Id = "m8200", Title = "RTX 3070 8GB", SellerName = "SellerA", Price = 130 },
+        rf3Rule,
+        new BotSettings { AiEnabled = true, AiProvider = "ollama", AiDailyLimit = 0 });
+    Check("25.6 Review Fix 4: AI cache reuses <=15% price drop, forces re-grade on >15% drop, and gracefully falls back to cache when out of quota",
+        rf4Reuse10Pct && rf4Small?.Verdict == "MAYBE" &&
+        rf4Miss35Pct && rf4LookupFlag && rf4NeedsRegrade && rf4Fallback?.Verdict == "MAYBE" &&
+        rf4NoQuotaRes?.Verdict == "MAYBE" && rf4NoQuotaNote == "");
+
+    // 25.7 Standalone Review Fix 5: Merged-to-split watermark handoff carries forward the merged watermark
+    long rf5Forward = SearchScheduler.ResolveSplitSafeWatermark(userWatermark: 1200, mergedWatermark: 2800);
+    long rf5KeepHigherUser = SearchScheduler.ResolveSplitSafeWatermark(userWatermark: 3100, mergedWatermark: 2800);
+    Check("25.7 Review Fix 5: Merged-to-split watermark handoff starts split user from max(user, merged) watermark",
+        rf5Forward == 2800 && rf5KeepHigherUser == 3100);
+
+    // 25.8 Category & slot priority: working hardware runs first, repairs/defect & slow run on leftover budget and defer at >=85% usage
+    SearchRule workUrgent = new SearchRule { Query = "rtx 3070", MaxPrice = 200, Category = "322", SubCategory = 353, Urgent = true };
+    SearchRule workNormal = new SearchRule { Query = "sonos beam", MaxPrice = 180, Category = "31", SubCategory = 182 };
+    SearchRule repairRule = new SearchRule { Query = "ps5 defect", MaxPrice = 150, Category = "356", SubCategory = 2954, Defect = true };
+    SearchRule slowWorkRule = new SearchRule { Query = "makita 18v", MaxPrice = 80, Category = "1098", Slow = true };
+    int tierWorkUrg = SearchScheduler.GetBucketPriorityTier(new[] { workUrgent, repairRule });
+    int tierWorkNorm = SearchScheduler.GetBucketPriorityTier(new[] { workNormal, repairRule });
+    int tierRepairOnly = SearchScheduler.GetBucketPriorityTier(new[] { repairRule });
+    int tierSlowOnly = SearchScheduler.GetBucketPriorityTier(new[] { slowWorkRule });
+
+    List<SharedKeywordSlot> workingFirstSlots = SearchScheduler.PlanSharedKeywordSlots(
+        new[]
+        {
+            new UserSlotInput("owner-1", IsOwner: true, Postcode: "1011AB", FastCategoryMode: false, Rules: new[]
+            {
+                repairRule, slowWorkRule, workNormal, workUrgent
+            })
+        },
+        hotSubCategoryThreshold: 2);
+    SharedKeywordSlot? repairSlot = workingFirstSlots.FirstOrDefault(s => s.FetchQuery == "ps5 defect");
+    SharedKeywordSlot? workUrgSlot = workingFirstSlots.FirstOrDefault(s => s.FetchQuery == "rtx 3070");
+    SharedKeywordSlot? workNormSlot = workingFirstSlots.FirstOrDefault(s => s.FetchQuery == "sonos beam");
+    SharedKeywordSlot? slowSlot = workingFirstSlots.FirstOrDefault(s => s.FetchQuery == "makita 18v");
+
+    OwnerPrioritySlotPicker prioPicker = new OwnerPrioritySlotPicker();
+    DateTime prioNow = new DateTime(2026, 12, 13, 15, 0, 0, DateTimeKind.Utc);
+    // Make repair & slow MORE overdue than working slots — working hardware MUST still run first!
+    DateTime GetPrioDue(SharedKeywordSlot s) => s.FetchQuery switch
+    {
+        "ps5 defect" => prioNow.AddMinutes(-30),
+        "makita 18v" => prioNow.AddMinutes(-25),
+        "sonos beam" => prioNow.AddMinutes(-5),
+        "rtx 3070" => prioNow.AddMinutes(-1),
+        _ => prioNow
+    };
+    SharedKeywordSlot? pick1 = prioPicker.PickNextDue(workingFirstSlots, GetPrioDue, utcNowOverride: prioNow, budgetUtilization: 0.40);
+    SharedKeywordSlot? pick2 = prioPicker.PickNextDue(workingFirstSlots.Where(s => s != workUrgSlot).ToList(), GetPrioDue, utcNowOverride: prioNow, budgetUtilization: 0.40);
+    SharedKeywordSlot? pick3 = prioPicker.PickNextDue(workingFirstSlots.Where(s => s != workUrgSlot && s != workNormSlot).ToList(), GetPrioDue, utcNowOverride: prioNow, budgetUtilization: 0.40);
+    // At >=85% hourly budget usage, repair & slow are deferred (null if only those are due), while working still runs!
+    SharedKeywordSlot? tightWorking = prioPicker.PickNextDue(workingFirstSlots, GetPrioDue, utcNowOverride: prioNow, budgetUtilization: 0.90);
+    SharedKeywordSlot? tightRepairOnly = prioPicker.PickNextDue(new[] { repairSlot!, slowSlot! }, GetPrioDue, utcNowOverride: prioNow, budgetUtilization: 0.90);
+    Check("25.8 Working-first priority: working hardware buckets & slots outrank repairs/slow, and repairs/slow defer at >=85% hourly budget usage",
+        tierWorkUrg == 0 && tierWorkNorm == 1 && tierRepairOnly == 2 && tierSlowOnly == 2 &&
+        repairSlot != null && repairSlot.IsRepairOnly &&
+        workUrgSlot != null && !workUrgSlot.IsRepairOnly &&
+        pick1?.FetchQuery == "rtx 3070" &&
+        pick2?.FetchQuery == "sonos beam" &&
+        pick3?.FetchQuery == "ps5 defect" &&
+        tightWorking?.FetchQuery == "rtx 3070" &&
+        tightRepairOnly == null);
+
+    // 25.9 Pushed-up label when unseen ad's ID is far below watermark (>=1.5M / ~2 days gap) + raised ProcessedIdStore per-scope cap
+    ProcessedIdStore pushLabelStore = new ProcessedIdStore();
+    DateTime plT0 = new DateTime(2026, 12, 13, 16, 0, 0, DateTimeKind.Utc);
+    long realWatermark = 2_300_000_000L;
+    // Seed firehose & keyword scopes
+    await SearchScheduler.RunFirehoseWithCatchUpAsync(
+        fetchPageAsync: _ => Task.FromResult((
+            Enumerable.Range(0, 6).Select(i => new Listing { Id = $"m{realWatermark - i}", Title = $"Seed {i}", Price = 100 }).ToList(),
+            false)),
+        currentWatermark: 0,
+        onNormalAdAsync: (_, _, _) => Task.CompletedTask,
+        processedIds: pushLabelStore,
+        scopeKey: "cat:322/339",
+        utcNowOverride: plT0);
+    List<Listing> pushedLabelAds = new List<Listing>();
+    await SearchScheduler.RunFirehoseWithCatchUpAsync(
+        fetchPageAsync: _ => Task.FromResult((
+            new List<Listing>
+            {
+                new Listing { Id = $"m{realWatermark - 2_000_000L}", Title = "Old Pushed-Up ThinkPad", Price = 150, PriceText = "€150" }, // >=1.5M below watermark -> pushed up!
+                new Listing { Id = $"m{realWatermark - 840_000L}", Title = "Recent Late-Published ThinkPad", Price = 150, PriceText = "€150" }, // ~1 day below watermark -> genuine new!
+                new Listing { Id = $"m{realWatermark}", Title = "Seed 0", Price = 100 }
+            },
+            false)),
+        currentWatermark: realWatermark,
+        onNormalAdAsync: (ad, _, isOld) => { if (!isOld) pushedLabelAds.Add(ad); return Task.CompletedTask; },
+        processedIds: pushLabelStore,
+        scopeKey: "cat:322/339",
+        utcNowOverride: plT0.AddMinutes(5));
+
+    // Keyword slot check too
+    SearchScheduler.EvaluateKeywordBatch(
+        Enumerable.Range(0, 5).Select(i => new Listing { Id = $"m{realWatermark - i}", Title = $"KW {i}", Price = 100 }).ToList(),
+        0, pushLabelStore, "slot:thinkpad|322/339", plT0);
+    KeywordBatchEvaluation kwPushEval = SearchScheduler.EvaluateKeywordBatch(
+        new List<Listing>
+        {
+            new Listing { Id = $"m{realWatermark - 1_600_000L}", Title = "KW Pushed-Up Laptop", Price = 140, PriceText = "€140" },
+            new Listing { Id = $"m{realWatermark - 840_000L}", Title = "KW Late-Published Laptop", Price = 140, PriceText = "€140" },
+            new Listing { Id = $"m{realWatermark}", Title = "KW 0", Price = 100 }
+        },
+        realWatermark, pushLabelStore, "slot:thinkpad|322/339", plT0.AddMinutes(5));
+    Listing? fhPushedAd = pushedLabelAds.FirstOrDefault(a => a.Title.Contains("Old Pushed-Up"));
+    Listing? fhRecentAd = pushedLabelAds.FirstOrDefault(a => a.Title.Contains("Recent Late-Published"));
+    EvaluatedKeywordAd? kwPushedItem = kwPushEval.Items.FirstOrDefault(x => x.Ad.Title.Contains("KW Pushed-Up"));
+    EvaluatedKeywordAd? kwRecentItem = kwPushEval.Items.FirstOrDefault(x => x.Ad.Title.Contains("KW Late-Published"));
+    string pushedMsgBody = fhPushedAd != null ? Telegram.BuildListingMessageBody(fhPushedAd, "", dutch: false) : "";
+    string recentMsgBody = fhRecentAd != null ? Telegram.BuildListingMessageBody(fhRecentAd, "", dutch: false) : "";
+    Check("25.9 Pushed-up label & 6k ID cap: unseen ads far below watermark (>=1.5M) get '🔁 pushed up' in firehose & keyword slots, yesterday (~840k) stays normal, and per-scope cap is 6000",
+        ProcessedIdStore.MaxIdsPerScope == 6000 &&
+        SearchScheduler.PushedUpIdGapThreshold == 1_500_000 &&
+        fhPushedAd != null && fhPushedAd.IsPushedUp &&
+        fhRecentAd != null && !fhRecentAd.IsPushedUp &&
+        kwPushedItem != null && !kwPushedItem.IsOld && kwPushedItem.Ad.IsPushedUp &&
+        kwRecentItem != null && !kwRecentItem.IsOld && !kwRecentItem.Ad.IsPushedUp &&
+        pushedMsgBody.Contains("🔁 <b>pushed up</b>") &&
+        !recentMsgBody.Contains("pushed up"));
+
+    Console.WriteLine("\n=== 26. Multi-Output Notifier Interface & Discord Webhook (Steps 1-4) ===");
+
+    // 26.1 Webhook URL validation, masking, ?wait=true POST URL, PATCH edit URL, and thread_id preservation
+    string sampleHook = "https://discord.com/api/webhooks/123456789012345678/AbCdEfGhIjKlMnOpQrStUvWxYz1234567890";
+    string threadHook = sampleHook + "?thread_id=987654321098765432";
+    DiscordWebhookNotifier hookChecker = new DiscordWebhookNotifier(new HttpClient(), sampleHook);
+    DiscordWebhookNotifier threadHookChecker = new DiscordWebhookNotifier(new HttpClient(), threadHook);
+    string maskedHook = DiscordWebhookNotifier.MaskWebhookUrl(sampleHook);
+    Check("26.1 Discord webhook validation, secret masking, ?wait=true POST URL, and PATCH edit URL (with thread_id)",
+        DiscordWebhookNotifier.IsValidWebhookUrl(sampleHook) &&
+        DiscordWebhookNotifier.IsValidWebhookUrl(threadHook) &&
+        !DiscordWebhookNotifier.IsValidWebhookUrl("http://discord.com/api/webhooks/12345/abcdef123456") &&
+        !DiscordWebhookNotifier.IsValidWebhookUrl("https://evil.example/api/webhooks/12345/abcdef123456") &&
+        maskedHook.EndsWith("/...7890") && !maskedHook.Contains("AbCdEf") &&
+        hookChecker.BuildPostUrl() == sampleHook + "?wait=true" &&
+        hookChecker.BuildEditUrl("555666777") == sampleHook + "/messages/555666777" &&
+        threadHookChecker.BuildPostUrl() == sampleHook + "?wait=true&thread_id=987654321098765432" &&
+        threadHookChecker.BuildEditUrl("555666777") == sampleHook + "/messages/555666777?thread_id=987654321098765432");
+
+    // 26.2 Discord embed payload: DealGrade colors, Steal/Bargain-only pings (reusing ShouldPingLoudly), role mentions, allowed_mentions safety, 4096-char cap
+    Listing MakeDiscordAd(DealGrade grade, string aiVerdict = "") => new Listing
+    {
+        Id = "m900001",
+        Source = "Marktplaats",
+        Title = "ASUS RTX 3070 Dual 8GB",
+        Price = 140,
+        PriceText = "€140",
+        Link = "/v/computers-en-software/videokaarten/m900001-rtx-3070",
+        Photo = "https://images.marktplaats.com/api/v1/listing-mp-p/images/test.jpg",
+        City = "Utrecht",
+        DistanceKm = 10,
+        MatchedSearch = "rtx 3070",
+        CatalogNormalPrice = 250,
+        CatalogProductName = "RTX 3070",
+        CatalogSampleCount = 12,
+        DealGrade = grade,
+        DealPctUnder = 44,
+        DealSavingEuros = 110,
+        AiVerdict = aiVerdict,
+        PostedAtUtc = new DateTime(2026, 12, 13, 17, 0, 0, DateTimeKind.Utc)
+    };
+    DiscordWebhookNotifier hereNotifier = new DiscordWebhookNotifier(new HttpClient(), sampleHook, "@here");
+    DiscordWebhookNotifier roleNotifier = new DiscordWebhookNotifier(new HttpClient(), sampleHook, "112233445566778899");
+    string stealJson = hereNotifier.BuildListingPayloadJson(MakeDiscordAd(DealGrade.Steal), night: false, alert: "STEAL", dutch: false);
+    string bargainRoleJson = roleNotifier.BuildListingPayloadJson(MakeDiscordAd(DealGrade.Bargain), night: false, alert: "BARGAIN", dutch: false);
+    string goodJson = hereNotifier.BuildListingPayloadJson(MakeDiscordAd(DealGrade.Good), night: false, alert: "", dutch: false);
+    string checkJson = hereNotifier.BuildListingPayloadJson(MakeDiscordAd(DealGrade.Check), night: false, alert: "⚠️ CHECK SELLER", dutch: false);
+    string bidJson = hereNotifier.BuildListingPayloadJson(MakeDiscordAd(DealGrade.Bidding), night: false, alert: "", dutch: false);
+    string maybeStealJson = hereNotifier.BuildListingPayloadJson(MakeDiscordAd(DealGrade.Steal, "MAYBE"), night: false, alert: "STEAL", dutch: false);
+    Listing hugeDescAd = MakeDiscordAd(DealGrade.Good);
+    hugeDescAd.Hint = new string('X', 5000);
+    hugeDescAd.RedFlagLine = new string('Y', 5000);
+    string hugeEmbedDesc = DiscordWebhookNotifier.BuildListingEmbedDescription(hugeDescAd, "", dutch: false);
+    using JsonDocument stealDoc = JsonDocument.Parse(stealJson);
+    using JsonDocument roleDoc = JsonDocument.Parse(bargainRoleJson);
+    using JsonDocument goodDoc = JsonDocument.Parse(goodJson);
+    using JsonDocument checkDoc = JsonDocument.Parse(checkJson);
+    using JsonDocument bidDoc = JsonDocument.Parse(bidJson);
+    using JsonDocument maybeDoc = JsonDocument.Parse(maybeStealJson);
+    Check("26.2 Discord embed colors, Steal/Bargain-only pings (@here & role mention), allowed_mentions safety, photo/link fields, and 4096-char description cap",
+        stealDoc.RootElement.GetProperty("content").GetString() == "@here" &&
+        stealDoc.RootElement.GetProperty("embeds")[0].GetProperty("color").GetInt32() == DiscordWebhookNotifier.ColorSteal &&
+        stealDoc.RootElement.GetProperty("embeds")[0].GetProperty("image").GetProperty("url").GetString()!.Contains("images.marktplaats.com") &&
+        stealDoc.RootElement.GetProperty("embeds")[0].GetProperty("url").GetString()!.StartsWith("https://www.marktplaats.nl/v/") &&
+        roleDoc.RootElement.GetProperty("content").GetString() == "<@&112233445566778899>" &&
+        roleDoc.RootElement.GetProperty("allowed_mentions").GetProperty("roles")[0].GetString() == "112233445566778899" &&
+        roleDoc.RootElement.GetProperty("embeds")[0].GetProperty("color").GetInt32() == DiscordWebhookNotifier.ColorBargain &&
+        goodDoc.RootElement.GetProperty("content").GetString() == "" &&
+        goodDoc.RootElement.GetProperty("allowed_mentions").GetProperty("parse").GetArrayLength() == 0 &&
+        goodDoc.RootElement.GetProperty("embeds")[0].GetProperty("color").GetInt32() == DiscordWebhookNotifier.ColorGood &&
+        checkDoc.RootElement.GetProperty("content").GetString() == "" &&
+        checkDoc.RootElement.GetProperty("embeds")[0].GetProperty("color").GetInt32() == DiscordWebhookNotifier.ColorCheck &&
+        bidDoc.RootElement.GetProperty("content").GetString() == "" &&
+        bidDoc.RootElement.GetProperty("embeds")[0].GetProperty("color").GetInt32() == DiscordWebhookNotifier.ColorBidding &&
+        maybeDoc.RootElement.GetProperty("content").GetString() == "" &&
+        hugeEmbedDesc.Length <= DiscordWebhookNotifier.MaxEmbedDescriptionLength);
+
+    // 26.3 Discord POST ?wait=true -> messageId -> PATCH edit on AI verdict, 5/5s rate limiter, and HTTP 429 retry_after handling
+    List<(HttpMethod Method, string Url, string Body)> discordCalls = new List<(HttpMethod, string, string)>();
+    int discordCallNum = 0;
+    using HttpClient mockDiscordHttp = new HttpClient(new MockHandler(async req =>
+    {
+        string body = req.Content != null ? await req.Content.ReadAsStringAsync() : "";
+        discordCalls.Add((req.Method, req.RequestUri?.ToString() ?? "", body));
+        discordCallNum++;
+        if (discordCallNum == 2)
+        {
+            // Simulate a 429 Too Many Requests on the PATCH edit to verify retry_after retry!
+            return new HttpResponseMessage((System.Net.HttpStatusCode)429)
+            {
+                Content = new StringContent("""{"message":"You are being rate limited.","retry_after":0.5}""")
+            };
+        }
+        return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StringContent("""{"id":"1317200000000000123"}""")
+        };
+    }));
+    DateTime fakeClock = new DateTime(2026, 12, 13, 18, 0, 0, DateTimeKind.Utc);
+    List<TimeSpan> recordedDelays = new List<TimeSpan>();
+    DiscordWebhookNotifier liveDiscord = new DiscordWebhookNotifier(
+        mockDiscordHttp,
+        sampleHook,
+        "@here",
+        utcNowProvider: () => fakeClock,
+        delayProvider: ts => { recordedDelays.Add(ts); fakeClock = fakeClock.Add(ts); return Task.CompletedTask; });
+    Listing aiEditAd = MakeDiscordAd(DealGrade.Steal);
+    AlertSendResult discReceipt = await liveDiscord.SendListingAlertAsync(aiEditAd, night: false, alert: "STEAL", aiPending: true);
+    aiEditAd.AiVerdict = "BUY";
+    aiEditAd.AiReason = "Clean card, great margin";
+    await liveDiscord.EditListingAlertAsync(discReceipt, aiEditAd, "STEAL");
+    // Fire 4 more rapid calls to exceed the 5-per-5s rolling window -> must trigger a rate-limit wait!
+    for (int i = 0; i < 4; i++)
+    {
+        await liveDiscord.SendPlainTextAsync($"Ping {i}");
+    }
+    Check("26.3 Discord POST ?wait=true returns message ID, PATCH edits embed after AI verdict, retries 429 retry_after, and throttles >5 requests per 5s",
+        discReceipt.AnySucceeded && discReceipt.DiscordMessageId == "1317200000000000123" &&
+        discordCalls[0].Method == HttpMethod.Post && discordCalls[0].Url.EndsWith("?wait=true") &&
+        discordCalls[0].Body.Contains("AI grading...") &&
+        discordCalls[1].Method == HttpMethod.Patch && discordCalls[1].Url.EndsWith("/messages/1317200000000000123") &&
+        discordCalls[2].Method == HttpMethod.Patch && discordCalls[2].Body.Contains("AI: BUY") &&
+        recordedDelays.Any(d => Math.Abs(d.TotalSeconds - 0.5) < 0.05) &&
+        recordedDelays.Any(d => d >= TimeSpan.FromSeconds(4.0)));
+
+    // 26.4 CompositeAlertNotifier fans out send & AI edit across BOTH Telegram and Discord, and isolates single-channel failure
+    int tgSends = 0, tgEdits = 0, discSends = 0, discEdits = 0;
+    using HttpClient compTgHttp = new HttpClient(new MockHandler(req =>
+    {
+        string u = req.RequestUri?.ToString() ?? "";
+        if (u.Contains("/sendMessage") || u.Contains("/sendPhoto")) tgSends++;
+        if (u.Contains("/editMessage")) tgEdits++;
+        return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StringContent("""{"ok":true,"result":{"message_id":4242}}""")
+        });
+    }));
+    using HttpClient compDiscHttp = new HttpClient(new MockHandler(req =>
+    {
+        if (req.Method == HttpMethod.Post) discSends++;
+        if (req.Method == HttpMethod.Patch) discEdits++;
+        return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StringContent("""{"id":"999888777666"}""")
+        });
+    }));
+    using HttpClient failingTgHttp = new HttpClient(new MockHandler(_ =>
+        Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.InternalServerError) { Content = new StringContent("tg down") })));
+    Telegram tgChannel = new Telegram(compTgHttp, "FAKE_TOK", "12345");
+    DiscordWebhookNotifier discChannel = new DiscordWebhookNotifier(compDiscHttp, sampleHook, "@here");
+    CompositeAlertNotifier bothChannels = new CompositeAlertNotifier(new IAlertNotifier[] { tgChannel, discChannel });
+    AlertSendResult bothRes = await bothChannels.SendListingAlertAsync(MakeDiscordAd(DealGrade.Steal), night: false, alert: "STEAL", aiPending: true);
+    await bothChannels.EditListingAlertAsync(bothRes, MakeDiscordAd(DealGrade.Steal, "BUY"), "STEAL");
+    CompositeAlertNotifier resilientChannels = new CompositeAlertNotifier(new IAlertNotifier[]
+    {
+        new Telegram(failingTgHttp, "FAKE_TOK", "12345"),
+        discChannel
+    });
+    AlertSendResult resilientRes = await resilientChannels.SendListingAlertAsync(MakeDiscordAd(DealGrade.Bargain), night: false, alert: "BARGAIN");
+    Check("26.4 CompositeAlertNotifier sends & AI-edits on BOTH Telegram and Discord and still delivers to Discord if Telegram fails",
+        bothRes.TelegramMessageId == 4242 && bothRes.DiscordMessageId == "999888777666" &&
+        tgSends == 1 && discSends == 2 && tgEdits == 1 && discEdits == 1 &&
+        resilientRes.AnySucceeded && resilientRes.TelegramMessageId == 0 && resilientRes.DiscordMessageId == "999888777666");
+
+    // 26.5 Per-user channel routing in UserSession & UserManager (Telegram only, both, Discord-only via AddDiscordUser, reload persistence, backup secret exclusion, /discord command)
+    string chUserRoot = Path.Combine(simDir, "channels_user_test");
+    Directory.CreateDirectory(chUserRoot);
+    List<string> discCmdReplies = new List<string>();
+    int discCmdDeletes = 0;
+    using HttpClient chTgHttp = new HttpClient(new MockHandler(async req =>
+    {
+        string u = req.RequestUri?.ToString() ?? "";
+        string b = req.Content != null ? await req.Content.ReadAsStringAsync() : "";
+        if (u.Contains("/sendMessage")) discCmdReplies.Add(System.Net.WebUtility.UrlDecode(b));
+        if (u.Contains("/deleteMessage")) discCmdDeletes++;
+        return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StringContent("""{"ok":true,"result":{"message_id":77}}""")
+        };
+    }));
+    string chUsersDir = Path.Combine(chUserRoot, "users");
+    UserSession chOwner = new UserSession("111222", true, "Owner", chUserRoot, "FAKE_TOK", "1011AB", 25, true, chTgHttp, new HttpClient());
+    bool initTgOnly = chOwner.Channels.HasTelegram && !chOwner.Channels.HasDiscord && chOwner.Notifier.ChannelName == "telegram";
+    UserManager chMgr = new UserManager(chOwner, "FAKE_TOK", chTgHttp, new HttpClient(), (_, _) => { }, usersRootDirOverride: chUsersDir);
+    CommandHandler chCmd = new CommandHandler(
+        chOwner, chMgr, new Dictionary<int, string>(),
+        _ => "ok", (_, _) => Task.FromResult<Listing?>(null), (_, _) => Task.FromResult("ok"),
+        (_, _) => Task.FromResult(new PriceCheckResult()), () => { });
+    // Connect Discord via /discord <webhook> -> deletes secret message, enables Telegram + Discord
+    await chCmd.HandleMessage($"/discord {sampleHook}", null, messageId: 901);
+    bool bothActive = chOwner.Channels.HasTelegram && chOwner.Channels.HasDiscord && chOwner.Notifier.ChannelName == "telegram+discord";
+    // Verify channels.json is NEVER leaked inside CreateBackupZip()!
+    byte[] backupBytes = chOwner.CreateBackupZip();
+    bool backupContainsChannels = false;
+    using (var zipCheck = new System.IO.Compression.ZipArchive(new MemoryStream(backupBytes), System.IO.Compression.ZipArchiveMode.Read))
+    {
+        backupContainsChannels = zipCheck.Entries.Any(e => e.Name.Equals("channels.json", StringComparison.OrdinalIgnoreCase));
+    }
+    // Toggle Telegram OFF (Discord-only for owner) -> allowed since Discord is active; disabling BOTH is blocked!
+    bool tgOffOk = chMgr.ConfigureUserChannels(chOwner.ChatId, telegramEnabled: false, null, null, null, out _);
+    bool discordOnlyActive = !chOwner.Channels.HasTelegram && chOwner.Channels.HasDiscord && chOwner.Notifier.ChannelName == "discord";
+    bool disableAllBlocked = !chMgr.ConfigureUserChannels(chOwner.ChatId, telegramEnabled: false, null, discordEnabled: false, null, out _);
+    // Add a Discord-only friend via UserManager.AddDiscordUser and verify reload persistence via LoadInvitedUsers()
+    bool addedFriend = chMgr.AddDiscordUser("Alex", sampleHook, "3011AA", 20, "@here", out UserSession? discFriend, out _);
+    UserManager chMgrReloaded = new UserManager(chOwner, "FAKE_TOK", chTgHttp, new HttpClient(), (_, _) => { }, usersRootDirOverride: chUsersDir);
+    chMgrReloaded.LoadInvitedUsers();
+    UserSession? reloadedFriend = discFriend != null ? chMgrReloaded.GetByChatId(discFriend.ChatId) : null;
+    Check("26.5 Per-user channels support Telegram-only, Telegram+Discord, Discord-only, /discord secret-message deletion, backup exclusion of channels.json, and Discord-only friends across restart",
+        initTgOnly &&
+        discCmdDeletes == 1 &&
+        bothActive &&
+        !backupContainsChannels &&
+        tgOffOk && discordOnlyActive && disableAllBlocked &&
+        addedFriend && discFriend != null && !discFriend.Channels.HasTelegram && discFriend.Channels.HasDiscord && discFriend.Notifier.ChannelName == "discord" &&
+        reloadedFriend != null && !reloadedFriend.Channels.HasTelegram && reloadedFriend.Channels.HasDiscord && reloadedFriend.Notifier.ChannelName == "discord");
+
+    Console.WriteLine("\n=== 27. Full Interactive Discord Bot (Nexora Bots / #marktplaats-mustafa + Dual Telegram) ===");
+
+    // 27.1 DiscordBotConfig defaults ("nexora bots" / "marktplaats-mustafa") and secrets.txt loading
+    string discCfgSecrets = Path.Combine(simDir, "discord_bot_secrets.txt");
+    File.WriteAllLines(discCfgSecrets, new[]
+    {
+        "FAKE_TG_TOKEN",
+        "123456789",
+        "1011AB",
+        "25",
+        "DISCORD_BOT_TOKEN=MTIzNDU2Nzg5MDEyMzQ1Njc4.fake.token_value",
+        "DISCORD_PING_MENTION=@here",
+        "DISCORD_ALLOWED_USER_IDS=9001,9002"
+    });
+    DiscordBotConfig loadedDiscCfg = DiscordBotConfig.Load(discCfgSecrets);
+    Check("27.1 DiscordBotConfig loads token & allowed users from secrets.txt with default guild 'nexora bots' and channel 'marktplaats-mustafa'",
+        loadedDiscCfg.IsConfigured &&
+        loadedDiscCfg.GuildName == "nexora bots" &&
+        loadedDiscCfg.ChannelName == "marktplaats-mustafa" &&
+        loadedDiscCfg.PingMention == "@here" &&
+        loadedDiscCfg.AllowedUserIds.Contains("9001") &&
+        loadedDiscCfg.AllowedUserIds.Contains("9002"));
+
+    // 27.2 DiscordComponentConverter converts listing buttons & auto-packs tall >5-row menus into <=5x5 grid with unique custom_ids
+    string alertButtonsJson = Telegram.ListingButtons("https://www.marktplaats.nl/v/test/m12345", "m12345", watching: false, dutch: false);
+    var alertRows = DiscordComponentConverter.ConvertTelegramMarkup(alertButtonsJson);
+    List<object[]> tallRows = new List<object[]>();
+    for (int rowIdx = 0; rowIdx < 11; rowIdx++)
+    {
+        tallRows.Add(new[]
+        {
+            Telegram.CallbackButton($"Option {rowIdx}A", $"set:opt{rowIdx}a"),
+            Telegram.CallbackButton($"Option {rowIdx}B", $"set:opt{rowIdx}b")
+        });
+    }
+    var packedRows = DiscordComponentConverter.ConvertTelegramMarkup(Telegram.InlineKeyboard(tallRows));
+    int packedTotalBtns = packedRows.Sum(row => ((List<Dictionary<string, object>>)row["components"]).Count);
+    HashSet<string> packedUniqueIds = new HashSet<string>(
+        packedRows.SelectMany(row => ((List<Dictionary<string, object>>)row["components"]).Select(b => (string)b["custom_id"])));
+    var alertRow0Btns = (List<Dictionary<string, object>>)alertRows[0]["components"];
+    var alertRow1Btns = (List<Dictionary<string, object>>)alertRows[1]["components"];
+    Check("27.2 DiscordComponentConverter maps link/watch/copy/good/junk buttons with proper styles and auto-packs 11-row (22-button) menus into 5 rows without dropping buttons",
+        alertRows.Count == 2 &&
+        (int)alertRow0Btns[0]["style"] == 5 && ((string)alertRow0Btns[0]["url"]).Contains("m12345") &&
+        (string)alertRow0Btns[1]["custom_id"] == "w:m12345" &&
+        (int)alertRow1Btns[1]["style"] == 3 && (string)alertRow1Btns[1]["custom_id"] == "fb:good:m12345" &&
+        (int)alertRow1Btns[2]["style"] == 4 && (string)alertRow1Btns[2]["custom_id"] == "fb:bad:m12345" &&
+        packedRows.Count == 5 && packedTotalBtns == 22 && packedUniqueIds.Count == 22);
+
+    // 27.3-27.5 End-to-end DiscordBotService: READY + GUILD_CREATE ("Nexora Bots" -> #marktplaats-mustafa), slash command registration,
+    // slash command /price & /menu, button click (fb:good & w:), plain message /add, and dual Telegram + Discord Bot alerts & AI edits!
+    string dualDir = Path.Combine(simDir, "dual_tg_discord_test");
+    Directory.CreateDirectory(dualDir);
+    List<(HttpMethod Method, string Url, string Body)> botRestCalls = new List<(HttpMethod, string, string)>();
+    int dualTgSendCount = 0, dualTgEditCount = 0;
+    using HttpClient dualMockHttp = new HttpClient(new MockHandler(async req =>
+    {
+        string url = req.RequestUri?.ToString() ?? "";
+        string body = req.Content != null ? await req.Content.ReadAsStringAsync() : "";
+        if (url.Contains("api.telegram.org"))
+        {
+            if (url.Contains("/sendMessage") || url.Contains("/sendPhoto")) dualTgSendCount++;
+            if (url.Contains("/editMessage")) dualTgEditCount++;
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"ok":true,"result":{"message_id":7001}}""")
+            };
+        }
+
+        botRestCalls.Add((req.Method, url, body));
+        return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StringContent("""{"id":"1317200000000008888"}""")
+        };
+    }));
+    UserSession dualOwner = new UserSession("111999", true, "Owner", dualDir, "FAKE_TG", "1011AB", 25, true, dualMockHttp, new HttpClient());
+    UserManager dualMgr = new UserManager(dualOwner, "FAKE_TG", dualMockHttp, new HttpClient(), (_, _) => { }, usersRootDirOverride: Path.Combine(dualDir, "users"));
+    DiscordBotConfig dualBotCfg = new DiscordBotConfig
+    {
+        BotToken = "FAKE_BOT_TOKEN",
+        GuildName = "nexora bots",
+        ChannelName = "marktplaats-mustafa",
+        PingMention = "@here",
+        AllowedUserIds = new HashSet<string>(StringComparer.Ordinal) { "777111" }
+    };
+    DateTime dualClock = new DateTime(2026, 12, 13, 18, 30, 0, DateTimeKind.Utc);
+    DiscordBotNotifier dualBotNotifier = new DiscordBotNotifier(
+        dualMockHttp,
+        dualBotCfg.BotToken,
+        "",
+        pingMention: dualBotCfg.PingMention,
+        utcNowProvider: () => dualClock,
+        delayProvider: ts => { dualClock = dualClock.Add(ts); return Task.CompletedTask; });
+    CommandHandler dualDiscordCmd = new CommandHandler(
+        dualOwner,
+        dualMgr,
+        new Dictionary<int, string>(),
+        _ => "Status OK",
+        (_, _) => Task.FromResult<Listing?>(null),
+        (_, _) => Task.FromResult("ok"),
+        (u, q) => Task.FromResult(PriceLookup.LookupOffline(q, u.History, u.SoldTracker, testCatalog)),
+        () => { },
+        transport: dualBotNotifier);
+    bool channelReadyFired = false;
+    DiscordBotService dualBotSvc = new DiscordBotService(
+        dualBotCfg,
+        dualBotNotifier,
+        dualDiscordCmd,
+        onChannelReady: (_, _) =>
+        {
+            channelReadyFired = true;
+            dualOwner.AttachDiscordBot(dualBotNotifier, dualBotCfg.ChannelName);
+        });
+
+    // Simulate Gateway READY + unrelated guild + "Nexora Bots" guild with voice channel + text channel #marktplaats-mustafa
+    await dualBotSvc.HandleGatewayDispatchJsonAsync("READY",
+        """{"session_id":"sess-1","resume_gateway_url":"wss://gateway.discord.gg","application":{"id":"999000111222"},"user":{"id":"999000111222","username":"MarktplaatsBot"}}""");
+    await dualBotSvc.HandleGatewayDispatchJsonAsync("GUILD_CREATE",
+        """{"id":"111111","name":"Other Server","channels":[{"id":"222222","name":"marktplaats-mustafa","type":0}]}""");
+    bool ignoredOtherGuild = !channelReadyFired && dualBotSvc.ChannelId == "";
+    await dualBotSvc.HandleGatewayDispatchJsonAsync("GUILD_CREATE",
+        """{"id":"555000111","name":"Nexora Bots","channels":[{"id":"555000199","name":"marktplaats-mustafa","type":2},{"id":"555000222","name":"marktplaats-mustafa","type":0}]}""");
+
+    // Dual Telegram + Discord Bot alert send + delayed AI edit
+    Listing dualAd = MakeDiscordAd(DealGrade.Steal);
+    dualAd.Id = "m99887766";
+    AlertSendResult dualSendRes = await dualOwner.Notifier.SendListingAlertAsync(dualAd, night: false, alert: "STEAL", aiPending: true);
+    dualOwner.RememberSentMessage(dualAd, dualSendRes.TelegramMessageId);
+    if (long.TryParse(dualSendRes.DiscordMessageId, out long discSnowflake))
+    {
+        dualOwner.RememberMessageAlias(dualAd, discSnowflake);
+    }
+    dualAd.AiVerdict = "BUY";
+    dualAd.AiReason = "Verified dual AI edit";
+    await dualOwner.Notifier.EditListingAlertAsync(dualSendRes, dualAd, "STEAL");
+
+    // Simulate Discord Slash Command: /price item:"rtx 3070"
+    await dualBotSvc.HandleGatewayDispatchJsonAsync("INTERACTION_CREATE",
+        """{"id":"int-slash-1","type":2,"token":"tok-slash-1","application_id":"999000111222","channel_id":"555000222","member":{"user":{"id":"777111","bot":false}},"data":{"name":"price","options":[{"name":"item","type":3,"value":"rtx 3070"}]}}""");
+
+    // Simulate Discord Button Click: Watch (w:m99887766) & Good feedback (fb:good:m99887766)
+    await dualBotSvc.HandleGatewayDispatchJsonAsync("INTERACTION_CREATE",
+        """{"id":"int-btn-1","type":3,"token":"tok-btn-1","application_id":"999000111222","channel_id":"555000222","message":{"id":"1317200000000008888"},"member":{"user":{"id":"777111","bot":false}},"data":{"custom_id":"w:m99887766"}}""");
+    await dualBotSvc.HandleGatewayDispatchJsonAsync("INTERACTION_CREATE",
+        """{"id":"int-btn-2","type":3,"token":"tok-btn-2","application_id":"999000111222","channel_id":"555000222","message":{"id":"1317200000000008888"},"member":{"user":{"id":"777111","bot":false}},"data":{"custom_id":"fb:good:m99887766"}}""");
+
+    // Simulate plain Discord message in #marktplaats-mustafa: /add ps5; 250 (plus verify unauthorized users, bots & wrong channels are ignored)
+    await dualBotSvc.HandleGatewayDispatchJsonAsync("MESSAGE_CREATE",
+        """{"id":"1317200000000009001","channel_id":"555000222","author":{"id":"777111","bot":false},"content":"/add ps5; 250"}""");
+    await dualBotSvc.HandleGatewayDispatchJsonAsync("MESSAGE_CREATE",
+        """{"id":"1317200000000009002","channel_id":"999999999","author":{"id":"777111","bot":false},"content":"/add switch; 150"}""");
+    await dualBotSvc.HandleGatewayDispatchJsonAsync("MESSAGE_CREATE",
+        """{"id":"1317200000000009003","channel_id":"555000222","author":{"id":"999000111222","bot":true},"content":"/add xbox; 150"}""");
+    await dualBotSvc.HandleGatewayDispatchJsonAsync("MESSAGE_CREATE",
+        """{"id":"1317200000000009004","channel_id":"555000222","author":{"id":"888222","bot":false},"content":"/add intruder; 999"}""");
+    await dualBotSvc.HandleGatewayDispatchJsonAsync("INTERACTION_CREATE",
+        """{"id":"int-unauth-1","type":2,"token":"tok-unauth-1","application_id":"999000111222","channel_id":"555000222","member":{"user":{"id":"888222","bot":false}},"data":{"name":"add","options":[{"name":"input","type":3,"value":"hacked; 500"}]}}""");
+
+    // Verify fail-closed behavior when DISCORD_ALLOWED_USER_IDS is empty: nobody is allowed + warning logged!
+    DiscordBotConfig emptyAllowCfg = new DiscordBotConfig
+    {
+        BotToken = "FAKE_BOT_TOKEN",
+        GuildName = "nexora bots",
+        ChannelName = "marktplaats-mustafa",
+        ChannelId = "555000222"
+    };
+    DiscordBotService lockedBotSvc = new DiscordBotService(emptyAllowCfg, dualBotNotifier, dualDiscordCmd);
+    await lockedBotSvc.HandleGatewayDispatchJsonAsync("MESSAGE_CREATE",
+        """{"id":"1317200000000009005","channel_id":"555000222","author":{"id":"777111","bot":false},"content":"/add shouldblock; 100"}""");
+    await lockedBotSvc.HandleGatewayDispatchJsonAsync("INTERACTION_CREATE",
+        """{"id":"int-locked-1","type":2,"token":"tok-locked-1","application_id":"999000111222","channel_id":"555000222","member":{"user":{"id":"777111","bot":false}},"data":{"name":"add","options":[{"name":"input","type":3,"value":"shouldblock2; 100"}]}}""");
+    string recentDiscordLogs = BotLog.GetRecent(20);
+    bool emptyAllowDenied = !lockedBotSvc.IsUserAllowed("777111") &&
+                            recentDiscordLogs.Contains("DISCORD_ALLOWED_USER_IDS is empty") &&
+                            botRestCalls.Any(c => c.Url.Contains("/interactions/int-locked-1/tok-locked-1/callback") && c.Body.Contains("\"type\":4") && c.Body.Contains("\"flags\":64"));
+    bool unauthUserDenied = !dualBotSvc.IsUserAllowed("888222") &&
+                            botRestCalls.Any(c => c.Url.Contains("/interactions/int-unauth-1/tok-unauth-1/callback") && c.Body.Contains("\"type\":4") && c.Body.Contains("\"flags\":64"));
+
+    bool registeredSlashCmds = botRestCalls.Any(c => c.Method == HttpMethod.Put && c.Url.Contains("/applications/999000111222/guilds/555000111/commands") && c.Body.Contains("\"menu\"") && c.Body.Contains("\"price\""));
+    bool slashAckedAndPatched = botRestCalls.Any(c => c.Url.Contains("/interactions/int-slash-1/tok-slash-1/callback") && c.Body.Contains("\"type\":5")) &&
+                                botRestCalls.Any(c => c.Method == HttpMethod.Patch && c.Url.Contains("/webhooks/999000111222/tok-slash-1/messages/@original") && c.Body.Contains("RTX 3070"));
+    bool buttonAckedAndEphemeral = botRestCalls.Any(c => c.Url.Contains("/interactions/int-btn-2/tok-btn-2/callback") && c.Body.Contains("\"type\":6")) &&
+                                   botRestCalls.Any(c => c.Method == HttpMethod.Post && c.Url.Contains("/webhooks/999000111222/tok-btn-2") && c.Body.Contains("\"flags\":64"));
+    bool discordAlertHadButtons = botRestCalls.Any(c => c.Method == HttpMethod.Post && c.Url.Contains("/channels/555000222/messages") && c.Body.Contains("\"custom_id\":\"w:m99887766\"") && c.Body.Contains("@here"));
+    bool discordAlertEditedAi = botRestCalls.Any(c => c.Method == HttpMethod.Patch && c.Url.Contains("/channels/555000222/messages/1317200000000008888") && c.Body.Contains("Verified dual AI edit"));
+
+    Check("27.3-27.5 Full Discord Bot resolves 'Nexora Bots' -> #marktplaats-mustafa, registers slash commands, runs dual Telegram+Discord alerts & AI edits, handles /price, Watch/Good buttons & /add, and fails closed when AllowedUserIds is empty or user is unauthorized",
+        ignoredOtherGuild && channelReadyFired &&
+        dualBotSvc.GuildId == "555000111" && dualBotSvc.ChannelId == "555000222" &&
+        dualOwner.FormatActiveChannels() == "Telegram + Discord Bot (#marktplaats-mustafa)" &&
+        registeredSlashCmds &&
+        dualTgSendCount == 1 && dualTgEditCount == 1 &&
+        dualSendRes.TelegramMessageId == 7001 && dualSendRes.DiscordMessageId == "1317200000000008888" &&
+        discordAlertHadButtons && discordAlertEditedAi &&
+        slashAckedAndPatched && buttonAckedAndEphemeral &&
+        emptyAllowDenied && unauthUserDenied &&
+        dualOwner.Watchlist.Contains("m99887766") &&
+        dualOwner.SearchList.Count == 1 && dualOwner.SearchList.GetRulesSnapshot()[0].Query == "ps5");
+
     Console.WriteLine($"\n=== RESULT: {passed} passed, {failed} failed ===");
     Environment.Exit(failed == 0 ? 0 : 1);
 }

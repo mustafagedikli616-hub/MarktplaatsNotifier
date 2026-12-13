@@ -12,13 +12,13 @@ public partial class CommandHandler
     {
         if (!session.IsOwner)
         {
-            await session.Telegram.SendText(L("🔒 Only the bot owner can set eBay keys.", "🔒 Alleen de eigenaar kan eBay-sleutels instellen."));
+            await ui.SendText(L("🔒 Only the bot owner can set eBay keys.", "🔒 Alleen de eigenaar kan eBay-sleutels instellen."));
             return;
         }
 
         if (applyEbayKeys == null)
         {
-            await session.Telegram.SendText(L("⚠️ eBay keys can't be changed from here.", "⚠️ eBay-sleutels kunnen hier niet worden aangepast."));
+            await ui.SendText(L("⚠️ eBay keys can't be changed from here.", "⚠️ eBay-sleutels kunnen hier niet worden aangepast."));
             return;
         }
 
@@ -28,7 +28,7 @@ public partial class CommandHandler
         if (args.Length == 0)
         {
             string status = ebayKeyStatus?.Invoke() ?? "";
-            await session.Telegram.SendText(
+            await ui.SendText(
                 L("🇩🇪 <b>eBay.de keys</b>\n", "🇩🇪 <b>eBay.de-sleutels</b>\n") +
                 (status != "" ? status + "\n\n" : "\n") +
                 L("Set them with:\n<code>/ebaykeys APP_ID CERT_ID</code>\n" +
@@ -42,7 +42,7 @@ public partial class CommandHandler
         }
 
         // From here on the message may contain a secret: get it out of the chat first.
-        bool deleted = messageId > 0 && await session.Telegram.DeleteMessage(messageId);
+        bool deleted = messageId > 0 && await ui.DeleteMessage(messageId);
         string deleteNote = deleted
             ? ""
             : L("\n⚠️ I couldn't delete your message, delete it yourself.", "\n⚠️ Ik kon je bericht niet verwijderen, verwijder het zelf.");
@@ -50,25 +50,25 @@ public partial class CommandHandler
         if (args.Length == 1 && args[0].Equals("clear", StringComparison.OrdinalIgnoreCase))
         {
             var (_, clearMsg) = await applyEbayKeys("", "");
-            await session.Telegram.SendText(L("🗑️ eBay keys removed. eBay.de checks are off.", "🗑️ eBay-sleutels verwijderd. eBay.de staat uit.") +
+            await ui.SendText(L("🗑️ eBay keys removed. eBay.de checks are off.", "🗑️ eBay-sleutels verwijderd. eBay.de staat uit.") +
                                             (clearMsg != "" ? "\n" + clearMsg : "") + deleteNote);
             return;
         }
 
         if (args.Length != 2)
         {
-            await session.Telegram.SendText(
+            await ui.SendText(
                 L("❌ Send exactly two values: <code>/ebaykeys APP_ID CERT_ID</code>",
                   "❌ Stuur precies twee waarden: <code>/ebaykeys APP_ID CERT_ID</code>") + deleteNote,
                 parseMode: "HTML");
             return;
         }
 
-        await session.Telegram.SendText(L("🔑 Checking the keys with eBay…", "🔑 Sleutels controleren bij eBay…"));
+        await ui.SendText(L("🔑 Checking the keys with eBay…", "🔑 Sleutels controleren bij eBay…"));
         var (ok, message) = await applyEbayKeys(args[0], args[1]);
         if (ok)
         {
-            await session.Telegram.SendText(
+            await ui.SendText(
                 L("✅ eBay keys work and are saved. eBay.de is live, no restart needed.\nApp ID: ",
                   "✅ eBay-sleutels werken en zijn opgeslagen. eBay.de draait, geen herstart nodig.\nApp ID: ") +
                 WebUtility.HtmlEncode(EbaySource.MaskKey(args[0])) +
@@ -77,7 +77,7 @@ public partial class CommandHandler
         }
         else
         {
-            await session.Telegram.SendText(
+            await ui.SendText(
                 L("❌ eBay rejected the keys, nothing was changed.\n", "❌ eBay keurde de sleutels af, er is niks veranderd.\n") +
                 WebUtility.HtmlEncode(message) + "\n" +
                 L("Check that you used the <b>Production</b> App ID + Cert ID (not Sandbox) and that the keyset is enabled.",

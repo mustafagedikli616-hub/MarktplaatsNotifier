@@ -16,7 +16,7 @@ public partial class CommandHandler
             string status = session.Settings.IsBudgetActive
                 ? $"👛 <b>Available flip budget:</b> <b>{Listing.FormatEuro(session.Settings.BudgetEuros)}</b>\n📦 Currently invested in open inventory: {Listing.FormatEuro(openInvested)}\n\nAlerts priced above your budget get a <code>💸 Over budget</code> tag.\nBudget auto-updates when you log /bought, /parts, and /sold.\n\nSet a new budget with <code>/budget 400</code> or turn off with <code>/budget off</code>."
                 : $"👛 <b>Budget awareness is OFF.</b>\n📦 Open inventory invested: {Listing.FormatEuro(openInvested)}\n\nEnable it with e.g. <code>/budget 500</code> — alerts above your remaining budget will show a <code>💸 Over budget</code> tag.";
-            await session.Telegram.SendText(status, HomeButtonMarkup(), parseMode: "HTML");
+            await ui.SendText(status, HomeButtonMarkup(), parseMode: "HTML");
             return;
         }
 
@@ -25,13 +25,13 @@ public partial class CommandHandler
             session.Settings.BudgetEnabled = false;
             session.Settings.BudgetEuros = 0;
             session.Settings.Save();
-            await session.Telegram.SendText("👛 Budget tagging turned OFF.");
+            await ui.SendText("👛 Budget tagging turned OFF.");
             return;
         }
 
         if (!TryParseEuro(arg, out double amount) || amount < 0)
         {
-            await session.Telegram.SendText("❌ Use <code>/budget 500</code> or <code>/budget off</code>.", parseMode: "HTML");
+            await ui.SendText("❌ Use <code>/budget 500</code> or <code>/budget off</code>.", parseMode: "HTML");
             return;
         }
 
@@ -40,14 +40,14 @@ public partial class CommandHandler
             session.Settings.BudgetEnabled = false;
             session.Settings.BudgetEuros = 0;
             session.Settings.Save();
-            await session.Telegram.SendText("👛 Budget tagging turned OFF.");
+            await ui.SendText("👛 Budget tagging turned OFF.");
             return;
         }
 
         session.Settings.BudgetEnabled = true;
         session.Settings.BudgetEuros = Math.Round(amount, 2);
         session.Settings.Save();
-        await session.Telegram.SendText(
+        await ui.SendText(
             $"👛 Budget set to <b>{Listing.FormatEuro(session.Settings.BudgetEuros)}</b>. Alerts above this will be tagged 💸 Over budget, and /bought / /parts / /sold will auto-update it.",
             parseMode: "HTML");
     }
@@ -58,14 +58,14 @@ public partial class CommandHandler
         if (rest == "")
         {
             step = "flip_name";
-            await session.Telegram.SendText(L("🛒 What item did you buy? (or /cancel)", "🛒 Welk item heb je gekocht? (of /cancel)"));
+            await ui.SendText(L("🛒 What item did you buy? (or /cancel)", "🛒 Welk item heb je gekocht? (of /cancel)"));
             return;
         }
 
         string[] parts = rest.Split(';', StringSplitOptions.TrimEntries);
         if (parts.Length < 2 || parts[0] == "" || !TryParseEuro(parts[1], out double price) || price < 0)
         {
-            await session.Telegram.SendText(
+            await ui.SendText(
                 "Use <code>/bought item name;price</code>, or tap <b>➕ Log purchase</b> in /profit!",
                 parseMode: "HTML");
             return;
@@ -74,7 +74,7 @@ public partial class CommandHandler
         FlipItem item = session.FlipTracker.AddPurchase(parts[0], price);
         session.AdjustBudget(-price);
         string budgetNote = session.Settings.IsBudgetActive ? $"\n👛 Budget left: {Listing.FormatEuro(session.Settings.BudgetEuros)}" : "";
-        await session.Telegram.SendText(
+        await ui.SendText(
             $"🛒 Logged #{item.Id}: <b>{Encode(item.Name)}</b> bought for {Listing.FormatEuro(item.BuyPrice)}.{budgetNote}",
             Telegram.InlineKeyboard(new[] { new[] { Telegram.CallbackButton("💰 Open Flips", "flip:home") } }),
             parseMode: "HTML");
@@ -85,19 +85,19 @@ public partial class CommandHandler
         string[] parts = rest.Split(';', StringSplitOptions.TrimEntries);
         if (parts.Length < 2 || parts[0] == "" || !TryParseEuro(parts[1], out double cost) || cost < 0)
         {
-            await session.Telegram.SendText("Use <code>/parts #1;12.50</code>, or tap the item inside /profit.", parseMode: "HTML");
+            await ui.SendText("Use <code>/parts #1;12.50</code>, or tap the item inside /profit.", parseMode: "HTML");
             return;
         }
 
         FlipItem? item = session.FlipTracker.AddParts(parts[0], cost);
         if (item == null)
         {
-            await session.Telegram.SendText($"❌ Couldn't find flip \"{parts[0]}\". Send /profit to see your open items.");
+            await ui.SendText($"❌ Couldn't find flip \"{parts[0]}\". Send /profit to see your open items.");
             return;
         }
 
         session.AdjustBudget(-cost);
-        await session.Telegram.SendText(
+        await ui.SendText(
             $"🔧 Added {Listing.FormatEuro(cost)} parts to #{item.Id} <b>{Encode(item.Name)}</b> (total cost: {Listing.FormatEuro(item.TotalCost)}).",
             parseMode: "HTML");
     }
@@ -107,14 +107,14 @@ public partial class CommandHandler
         string[] parts = rest.Split(';', StringSplitOptions.TrimEntries);
         if (parts.Length < 2 || parts[0] == "" || !TryParseEuro(parts[1], out double sellPrice) || sellPrice < 0)
         {
-            await session.Telegram.SendText("Use <code>/sold #1;135</code>, or tap the item inside /profit.", parseMode: "HTML");
+            await ui.SendText("Use <code>/sold #1;135</code>, or tap the item inside /profit.", parseMode: "HTML");
             return;
         }
 
         FlipItem? item = session.FlipTracker.MarkSold(parts[0], sellPrice, out double? prevSellPrice);
         if (item == null)
         {
-            await session.Telegram.SendText($"❌ Couldn't find flip \"{parts[0]}\". Send /profit to see your open items.");
+            await ui.SendText($"❌ Couldn't find flip \"{parts[0]}\". Send /profit to see your open items.");
             return;
         }
 
@@ -125,7 +125,7 @@ public partial class CommandHandler
     {
         double profit = item.Profit ?? 0;
         string roi = item.TotalCost > 0 ? $" ({Math.Round(profit / item.TotalCost * 100)}% ROI)" : "";
-        await session.Telegram.SendText(
+        await ui.SendText(
             $"🎉 Sold #{item.Id} <b>{Encode(item.Name)}</b>!\n" +
             $"Cost {Listing.FormatEuro(item.TotalCost)} → Sold {Listing.FormatEuro(item.SellPrice ?? 0)} = <b>{FlipTracker.FormatSignedEuro(profit)}{roi}</b>",
             Telegram.InlineKeyboard(new[] { new[] { Telegram.CallbackButton("💰 Flips & Profit", "flip:home") } }),
@@ -137,14 +137,14 @@ public partial class CommandHandler
         if (sub == "home")
         {
             step = "";
-            await session.Telegram.AnswerCallbackQuery(callbackId);
+            await ui.AnswerCallbackQuery(callbackId);
             await SendFlipsMenu(messageId);
         }
         else if (sub == "new")
         {
             step = "flip_name";
-            await session.Telegram.AnswerCallbackQuery(callbackId);
-            await session.Telegram.SendText(L(
+            await ui.AnswerCallbackQuery(callbackId);
+            await ui.SendText(L(
                 "🛒 What item did you buy? (e.g. Samsung Odyssey G5) (or /cancel)",
                 "🛒 Welk item heb je gekocht? (bijv. Samsung Odyssey G5) (of /cancel)"));
         }
@@ -153,20 +153,20 @@ public partial class CommandHandler
             FlipItem? item = session.FlipTracker.GetById(flipId);
             if (item == null)
             {
-                await session.Telegram.AnswerCallbackQuery(callbackId, "Flip not found");
+                await ui.AnswerCallbackQuery(callbackId, "Flip not found");
                 await SendFlipsMenu(messageId);
                 return;
             }
 
-            await session.Telegram.AnswerCallbackQuery(callbackId);
+            await ui.AnswerCallbackQuery(callbackId);
             await SendFlipDetail(item, messageId);
         }
         else if (sub == "parts" && parts.Length >= 3 && int.TryParse(parts[2], out int partsId))
         {
             editFlipId = partsId;
             step = "flip_parts";
-            await session.Telegram.AnswerCallbackQuery(callbackId);
-            await session.Telegram.SendText(L(
+            await ui.AnswerCallbackQuery(callbackId);
+            await ui.SendText(L(
                 "🔧 How much did the repair parts cost? (e.g. 12.50) (or /cancel)",
                 "🔧 Hoeveel kostten de onderdelen? (bijv. 12.50) (of /cancel)"));
         }
@@ -174,8 +174,8 @@ public partial class CommandHandler
         {
             editFlipId = soldId;
             step = "flip_sold";
-            await session.Telegram.AnswerCallbackQuery(callbackId);
-            await session.Telegram.SendText(L(
+            await ui.AnswerCallbackQuery(callbackId);
+            await ui.SendText(L(
                 "💵 How much did you sell it for? (e.g. 135) (or /cancel)",
                 "💵 Voor hoeveel heb je het verkocht? (bijv. 135) (of /cancel)"));
         }
@@ -184,7 +184,7 @@ public partial class CommandHandler
             FlipItem? deleted = session.FlipTracker.Delete(delId);
             if (deleted == null)
             {
-                await session.Telegram.AnswerCallbackQuery(callbackId, "Already deleted");
+                await ui.AnswerCallbackQuery(callbackId, "Already deleted");
                 await SendFlipsMenu(messageId);
                 return;
             }
@@ -197,8 +197,8 @@ public partial class CommandHandler
             }
 
             lastDeletedFlip = deleted;
-            await session.Telegram.AnswerCallbackQuery(callbackId, "Deleted");
-            await session.Telegram.EditMessage(
+            await ui.AnswerCallbackQuery(callbackId, "Deleted");
+            await ui.EditMessage(
                 messageId,
                 $"🗑️ Deleted flip #{deleted.Id} <b>{Encode(deleted.Name)}</b>.",
                 UndoMarkup("undo:flip", "flip:home", "💰 Flips & Profit"),
@@ -206,7 +206,7 @@ public partial class CommandHandler
         }
         else
         {
-            await session.Telegram.AnswerCallbackQuery(callbackId);
+            await ui.AnswerCallbackQuery(callbackId);
         }
     }
     private async Task SendFlipsMenu(long? editMessageId = null)
@@ -228,11 +228,11 @@ public partial class CommandHandler
 
         if (editMessageId.HasValue)
         {
-            await session.Telegram.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
+            await ui.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
         }
         else
         {
-            await session.Telegram.SendText(text, markup, parseMode: "HTML");
+            await ui.SendText(text, markup, parseMode: "HTML");
         }
     }
     private async Task SendFlipDetail(FlipItem item, long? editMessageId = null)
@@ -259,11 +259,11 @@ public partial class CommandHandler
 
         if (editMessageId.HasValue)
         {
-            await session.Telegram.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
+            await ui.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
         }
         else
         {
-            await session.Telegram.SendText(text, markup, parseMode: "HTML");
+            await ui.SendText(text, markup, parseMode: "HTML");
         }
     }
 }

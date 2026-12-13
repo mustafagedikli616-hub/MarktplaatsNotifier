@@ -58,7 +58,7 @@ public sealed record FirehosePageOutcome(
     int NormalTotal,
     int NormalNew,
     long HighestNumericId,
-    bool SawOldNormalAd);
+    bool BottomIsOld);
 
 public sealed record FirehoseCatchUpSummary(
     long NewWatermark,
@@ -70,6 +70,18 @@ public sealed record FirehoseCatchUpSummary(
     int PagesFetched,
     bool AbortedDueToPause,
     IReadOnlyList<FirehosePageOutcome> Pages);
+
+public sealed record EvaluatedKeywordAd(
+    Listing Ad,
+    bool IsOld,
+    long NumericId,
+    bool HasNumericId);
+
+public sealed record KeywordBatchEvaluation(
+    IReadOnlyList<EvaluatedKeywordAd> Items,
+    long HighestNumericId,
+    int NormalAdsCount,
+    bool QuietFirstRun);
 
 public sealed record UserSlotInput(
     string UserId,
@@ -99,7 +111,8 @@ public sealed record SharedKeywordSlot(
     bool IncludesOwner,
     string RequestPostcode,
     int ApiMaxPriceEuros,
-    IReadOnlyList<SharedSlotSubscriber> Subscribers)
+    IReadOnlyList<SharedSlotSubscriber> Subscribers,
+    bool IsRepairOnly = false)
 {
     public bool IsMergedAcrossUsers => Subscribers
         .Select(s => s.UserId)
@@ -178,13 +191,16 @@ public class OwnerPrioritySlotPicker
     private int ownerStreak;
     private int nonOwnerTurnOffset;
 
-    // Picks the next due shared slot with 2:1 owner turn priority and per-non-owner hourly request caps.
-    // Within each side (owner vs non-owner), Urgent beats Normal beats Slow, breaking ties by oldest due time.
+    public const double TightBudgetRepairDeferThreshold = 0.85;
+
+    // Picks the next due shared slot with 2:1 owner turn priority, per-non-owner hourly request caps,
+    // and working-hardware-first priority (repairs/defect & slow run on leftover budget; deferred at >=85% hourly budget usage).
     public SharedKeywordSlot? PickNextDue(
         IReadOnlyList<SharedKeywordSlot> slots,
         Func<SharedKeywordSlot, DateTime> getEarliestDueUtc,
         NonOwnerRequestTracker? nonOwnerLimiter = null,
-        DateTime? utcNowOverride = null)
+        DateTime? utcNowOverride = null,
+        double budgetUtilization = 0.0)
     {
         if (slots.Count == 0)
         {
@@ -192,11 +208,17 @@ public class OwnerPrioritySlotPicker
         }
 
         DateTime nowUtc = utcNowOverride ?? DateTime.UtcNow;
+        bool tightBudget = budgetUtilization >= TightBudgetRepairDeferThreshold;
         List<(SharedKeywordSlot Slot, DateTime Due)> ownerDue = new List<(SharedKeywordSlot, DateTime)>();
         List<(SharedKeywordSlot Slot, DateTime Due)> otherDue = new List<(SharedKeywordSlot, DateTime)>();
 
         foreach (SharedKeywordSlot slot in slots)
         {
+            if (tightBudget && (slot.IsRepairOnly || slot.Slow))
+            {
+                continue;
+            }
+
             DateTime due = getEarliestDueUtc(slot);
             if (due > nowUtc)
             {
@@ -223,10 +245,19 @@ public class OwnerPrioritySlotPicker
             return null;
         }
 
+        static int SlotPriorityRank(SharedKeywordSlot s)
+        {
+            if (!s.IsRepairOnly && s.Urgent) return 0; // Working urgent hardware first
+            if (!s.IsRepairOnly && !s.Slow) return 1;  // Working normal hardware second
+            if (s.IsRepairOnly && s.Urgent) return 2;  // Repair urgent on leftover budget
+            if (s.IsRepairOnly && !s.Slow) return 3;   // Repair normal on leftover budget
+            return 4;                                  // Slow last
+        }
+
         static SharedKeywordSlot PickBestByTier(List<(SharedKeywordSlot Slot, DateTime Due)> candidates)
         {
             return candidates
-                .OrderBy(c => c.Slot.Urgent ? 0 : (c.Slot.Slow ? 2 : 1))
+                .OrderBy(c => SlotPriorityRank(c.Slot))
                 .ThenBy(c => c.Due)
                 .First().Slot;
         }
@@ -974,19 +1005,96 @@ public class SearchScheduler
                bucket.MatchesRule(rule, hotFeedKeys: null, effectiveMaxPrice: effectiveMaxPrice);
     }
 
+    public static bool IsRepairRule(SearchRule rule)
+    {
+        return rule.Defect || Filters.QueryHasFaultWords(rule.Query);
+    }
+
+    public static bool IsRepairOnlySlot(IEnumerable<SearchRule> rules)
+    {
+        bool any = false;
+        foreach (SearchRule r in rules)
+        {
+            any = true;
+            if (!IsRepairRule(r))
+            {
+                return false;
+            }
+        }
+        return any;
+    }
+
+    // Priority tier for firehose category buckets:
+    // 0 = working hardware with Urgent rule, 1 = working hardware normal, 2 = repair/defect-only or slow-only (leftover budget).
+    public static int GetBucketPriorityTier(IEnumerable<SearchRule> rules)
+    {
+        bool hasWorkingUrgent = false;
+        bool hasWorkingNonSlow = false;
+        foreach (SearchRule r in rules)
+        {
+            if (!IsRepairRule(r))
+            {
+                if (r.Urgent) hasWorkingUrgent = true;
+                if (!r.Slow || r.Urgent) hasWorkingNonSlow = true;
+            }
+        }
+
+        if (hasWorkingUrgent) return 0;
+        if (hasWorkingNonSlow) return 1;
+        return 2;
+    }
+
+    // Marktplaats numeric IDs advance ~800k/day; an unseen ad whose ID sits >=1.5M (~2 days) below
+    // the current watermark is almost certainly an older (>48h) ad that was pushed back up.
+    public const long PushedUpIdGapThreshold = 1_500_000;
+
+    public static bool IsFarBelowWatermark(
+        long idNumber,
+        bool hasNumericId,
+        long currentWatermark,
+        long threshold = PushedUpIdGapThreshold)
+    {
+        return hasNumericId &&
+               currentWatermark > threshold &&
+               idNumber > 0 &&
+               (currentWatermark - idNumber) >= threshold;
+    }
+
+    private static bool IsPostedOlderThanWindow(Listing ad, DateTime utcNow)
+    {
+        if (ad.PostedAtUtc != DateTime.MinValue)
+        {
+            return utcNow - ad.PostedAtUtc > ProcessedIdStore.DefaultTtl;
+        }
+        if (ad.PostedAt != DateTime.MinValue)
+        {
+            return utcNow.ToLocalTime() - ad.PostedAt > ProcessedIdStore.DefaultTtl;
+        }
+        return false;
+    }
+
     // Executes page 1 and up to maxExtraPages (default 2: offset 30, 60) catch-up pages for a category firehose
-    // using ONE shared per-page processor. Skips DAGTOPPERs on every page, deduplicates ad IDs shifted between
-    // pages during the request gap, stops as soon as an ad <= currentWatermark is seen, and returns the updated
-    // watermark ONLY after all pages have finished.
+    // using ONE shared per-page processor:
+    // - Skips DAGTOPPERs on every page and deduplicates ads shifted across pages during the request gap.
+    // - "Caught up" is determined by whether the BOTTOM normal ad on the page is <= currentWatermark (or already processed),
+    //   so 1 pushed-up old ad near the top + 29 new ads below still correctly triggers catch-up!
+    // - Uses the 48h ProcessedIdStore so late-published new ads whose numeric ID is below currentWatermark are STILL caught.
+    // - Updates watermark ONLY after all pages finish.
     public static async Task<FirehoseCatchUpSummary> RunFirehoseWithCatchUpAsync(
         Func<int, Task<(List<Listing> Ads, bool SkippedDueToPause)>> fetchPageAsync,
         long currentWatermark,
         Func<Listing, int, bool, Task> onNormalAdAsync,
         Action<List<Listing>, int>? onRawPageFetched = null,
         int pageSize = 30,
-        int maxExtraPages = 2)
+        int maxExtraPages = 2,
+        ProcessedIdStore? processedIds = null,
+        string scopeKey = "",
+        DateTime? utcNowOverride = null)
     {
-        bool quiet = currentWatermark <= 0;
+        DateTime utcNow = utcNowOverride ?? DateTime.UtcNow;
+        bool useStore = processedIds != null && !string.IsNullOrWhiteSpace(scopeKey);
+        bool scopeHadHistory = useStore && processedIds!.HasScopeHistory(scopeKey, utcNow);
+        bool quiet = currentWatermark <= 0 && !scopeHadHistory;
         long highestAcrossPages = currentWatermark;
         List<FirehosePageOutcome> outcomes = new List<FirehosePageOutcome>();
         HashSet<string> handledIdsThisRun = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -994,20 +1102,65 @@ public class SearchScheduler
         async Task<(FirehosePageOutcome Outcome, int RawNormalCount)> ProcessSinglePageAsync(List<Listing> pageAds, int pageNumber)
         {
             long pageHighest = 0;
-            int rawNormalCount = 0;
             int normalTotal = 0;
             int normalNew = 0;
-            bool sawOldNormalAd = false;
+            bool bottomIsOld = false;
 
+            // Filter out DAGTOPPERs on every page so promoted old listings never pollute watermarks or falsely trigger caught-up
+            List<Listing> normalAds = new List<Listing>(pageAds.Count);
             foreach (Listing ad in pageAds)
             {
-                // Skip DAGTOPPERs on every page so promoted old listings never pollute watermarks or falsely trigger caught-up
-                if (ad.IsBumped)
+                if (!ad.IsBumped)
                 {
-                    continue;
+                    normalAds.Add(ad);
                 }
+            }
 
-                rawNormalCount++;
+            int rawNormalCount = normalAds.Count;
+            bool[] alreadyProcessedFlags = new bool[rawNormalCount];
+            bool[] hasNumFlags = new bool[rawNormalCount];
+            long[] numIds = new long[rawNormalCount];
+            int lastAlreadyProcessedIdx = -1;
+            int lastHigherIdIdx = -1;
+
+            for (int i = 0; i < rawNormalCount; i++)
+            {
+                Listing ad = normalAds[i];
+                long idNumber = 0;
+                bool hasNum = ad.Id.Length > 1 && long.TryParse(ad.Id.AsSpan(1), out idNumber);
+                hasNumFlags[i] = hasNum;
+                numIds[i] = hasNum ? idNumber : 0;
+
+                bool alreadyProcessed = scopeHadHistory && processedIds!.Contains(scopeKey, ad.Id, utcNow);
+                alreadyProcessedFlags[i] = alreadyProcessed;
+                if (alreadyProcessed)
+                {
+                    lastAlreadyProcessedIdx = i;
+                }
+                if (hasNum && idNumber > currentWatermark)
+                {
+                    lastHigherIdIdx = i;
+                }
+            }
+
+            int alreadyProcessedBefore = 0;
+            for (int i = 0; i < rawNormalCount; i++)
+            {
+                Listing ad = normalAds[i];
+                bool hasNum = hasNumFlags[i];
+                long idNumber = numIds[i];
+                bool alreadyProcessed = alreadyProcessedFlags[i];
+
+                // Old ads sliding up from page 2 onto the bottom tail after deletions sit strictly below
+                // all higher-ID ads and strictly below >=3 already-processed ads on the page.
+                bool inSlideUpTail = scopeHadHistory &&
+                                     alreadyProcessedBefore >= 3 &&
+                                     i > lastAlreadyProcessedIdx &&
+                                     i > lastHigherIdIdx;
+                if (alreadyProcessed)
+                {
+                    alreadyProcessedBefore++;
+                }
 
                 // Deduplicate ads that shifted from page 1 onto page 2 during the ~6s gap between requests
                 if (!string.IsNullOrEmpty(ad.Id) && !handledIdsThisRun.Add(ad.Id))
@@ -1016,8 +1169,6 @@ public class SearchScheduler
                 }
 
                 normalTotal++;
-                long idNumber = 0;
-                bool hasNum = ad.Id.Length > 1 && long.TryParse(ad.Id.AsSpan(1), out idNumber);
                 if (hasNum)
                 {
                     if (idNumber > pageHighest)
@@ -1030,21 +1181,52 @@ public class SearchScheduler
                     }
                 }
 
-                bool isOld = quiet || (hasNum && idNumber <= currentWatermark);
-                if (!quiet && hasNum && idNumber <= currentWatermark)
+                bool isOld;
+                if (quiet)
                 {
-                    sawOldNormalAd = true;
+                    isOld = true;
                 }
+                else if (alreadyProcessed)
+                {
+                    isOld = true;
+                }
+                else if (hasNum && idNumber > currentWatermark)
+                {
+                    isOld = false;
+                }
+                else if (scopeHadHistory)
+                {
+                    // Never seen in this scope in the last 48h despite numeric ID <= watermark:
+                    // treat as a brand-new late-published ad unless it slid up at the page-2 tail or is >48h old.
+                    isOld = inSlideUpTail || IsPostedOlderThanWindow(ad, utcNow);
+                }
+                else
+                {
+                    // Cold ProcessedIdStore with restored numeric watermark: use numeric watermark on this 1 warm-up pass
+                    isOld = hasNum && idNumber <= currentWatermark;
+                }
+
+                // Track the BOTTOM normal ad on this page chronologically for caught-up detection
+                bottomIsOld = !quiet && isOld;
 
                 if (!isOld)
                 {
                     normalNew++;
+                    if (IsFarBelowWatermark(idNumber, hasNum, currentWatermark))
+                    {
+                        ad.IsPushedUp = true;
+                    }
+                }
+
+                if (useStore && !string.IsNullOrEmpty(ad.Id))
+                {
+                    processedIds!.MarkProcessed(scopeKey, ad.Id, utcNow);
                 }
 
                 await onNormalAdAsync(ad, pageNumber, isOld);
             }
 
-            return (new FirehosePageOutcome(pageNumber, pageAds.Count, normalTotal, normalNew, pageHighest, sawOldNormalAd), rawNormalCount);
+            return (new FirehosePageOutcome(pageNumber, pageAds.Count, normalTotal, normalNew, pageHighest, bottomIsOld), rawNormalCount);
         }
 
         var (page1Ads, page1Paused) = await fetchPageAsync(0);
@@ -1066,7 +1248,9 @@ public class SearchScheduler
         var (p1, _) = await ProcessSinglePageAsync(page1Ads, pageNumber: 1);
         outcomes.Add(p1);
 
-        bool page1Overflowed = !quiet && p1.NormalTotal >= 5 && p1.NormalNew >= p1.NormalTotal && !p1.SawOldNormalAd;
+        // Page 1 overflowed whenever at least 5 normal ads returned and the BOTTOM normal ad is STILL not old
+        // (even if 1 or 2 pushed-up older ads sat near the top of page 1!).
+        bool page1Overflowed = !quiet && p1.NormalTotal >= 5 && !p1.BottomIsOld;
         bool abortedDueToPause = false;
         bool caughtUp = !page1Overflowed;
 
@@ -1087,7 +1271,7 @@ public class SearchScheduler
                 var (outcome, rawNormalCount) = await ProcessSinglePageAsync(extraAds, pageNumber: pageNum);
                 outcomes.Add(outcome);
 
-                if (outcome.SawOldNormalAd || rawNormalCount == 0)
+                if (outcome.BottomIsOld || rawNormalCount == 0)
                 {
                     caughtUp = true;
                     break;
@@ -1096,7 +1280,7 @@ public class SearchScheduler
         }
 
         // Catch-up is only incomplete when page 1 overflowed AND paging either stopped early due to pause
-        // or exhausted all extra pages without ever reaching an ad <= currentWatermark.
+        // or exhausted all extra pages without the bottom normal ad reaching <= currentWatermark.
         bool catchUpIncomplete = page1Overflowed && (!caughtUp || abortedDueToPause);
 
         // Only advance the watermark after ALL pages have been processed (never between page 1 and page 2)
@@ -1111,6 +1295,119 @@ public class SearchScheduler
             PagesFetched: outcomes.Count,
             AbortedDueToPause: abortedDueToPause,
             Pages: outcomes);
+    }
+
+    // Evaluates a keyword / merged slot batch with the same 48h ProcessedIdStore logic as firehose feeds,
+    // so late-published ads with numeric IDs below the watermark are detected in keyword slots too.
+    public static KeywordBatchEvaluation EvaluateKeywordBatch(
+        IReadOnlyList<Listing> ads,
+        long currentWatermark,
+        ProcessedIdStore? processedIds = null,
+        string scopeKey = "",
+        DateTime? utcNowOverride = null)
+    {
+        DateTime utcNow = utcNowOverride ?? DateTime.UtcNow;
+        bool useStore = processedIds != null && !string.IsNullOrWhiteSpace(scopeKey);
+        bool scopeHadHistory = useStore && processedIds!.HasScopeHistory(scopeKey, utcNow);
+        bool quiet = currentWatermark <= 0 && !scopeHadHistory;
+        long highest = currentWatermark;
+        int normalCount = 0;
+        List<EvaluatedKeywordAd> evaluated = new List<EvaluatedKeywordAd>(ads.Count);
+
+        int count = ads.Count;
+        bool[] alreadyProcessedFlags = new bool[count];
+        bool[] hasNumFlags = new bool[count];
+        long[] numIds = new long[count];
+        int lastAlreadyProcessedNormalIdx = -1;
+        int lastHigherIdNormalIdx = -1;
+
+        for (int i = 0; i < count; i++)
+        {
+            Listing ad = ads[i];
+            long idNumber = 0;
+            bool hasNum = ad.Id.Length > 1 && long.TryParse(ad.Id.AsSpan(1), out idNumber);
+            hasNumFlags[i] = hasNum;
+            numIds[i] = hasNum ? idNumber : 0;
+
+            bool alreadyProcessed = scopeHadHistory && processedIds!.Contains(scopeKey, ad.Id, utcNow);
+            alreadyProcessedFlags[i] = alreadyProcessed;
+
+            if (!ad.IsBumped)
+            {
+                if (alreadyProcessed)
+                {
+                    lastAlreadyProcessedNormalIdx = i;
+                }
+                if (hasNum && idNumber > currentWatermark)
+                {
+                    lastHigherIdNormalIdx = i;
+                }
+            }
+        }
+
+        int alreadyProcessedNormalBefore = 0;
+        for (int i = 0; i < count; i++)
+        {
+            Listing ad = ads[i];
+            bool hasNum = hasNumFlags[i];
+            long idNumber = numIds[i];
+            bool alreadyProcessed = alreadyProcessedFlags[i];
+
+            if (!ad.IsBumped)
+            {
+                normalCount++;
+                if (hasNum && idNumber > highest)
+                {
+                    highest = idNumber;
+                }
+            }
+
+            bool inSlideUpTail = !ad.IsBumped &&
+                                 scopeHadHistory &&
+                                 alreadyProcessedNormalBefore >= 3 &&
+                                 i > lastAlreadyProcessedNormalIdx &&
+                                 i > lastHigherIdNormalIdx;
+            if (!ad.IsBumped && alreadyProcessed)
+            {
+                alreadyProcessedNormalBefore++;
+            }
+
+            bool isOld;
+            if (quiet)
+            {
+                isOld = true;
+            }
+            else if (alreadyProcessed)
+            {
+                isOld = true;
+            }
+            else if (hasNum && idNumber > currentWatermark)
+            {
+                isOld = false;
+            }
+            else if (scopeHadHistory && !ad.IsBumped)
+            {
+                isOld = inSlideUpTail || IsPostedOlderThanWindow(ad, utcNow);
+            }
+            else
+            {
+                isOld = hasNum && idNumber <= currentWatermark;
+            }
+
+            if (!isOld && !ad.IsBumped && IsFarBelowWatermark(idNumber, hasNum, currentWatermark))
+            {
+                ad.IsPushedUp = true;
+            }
+
+            if (useStore && !string.IsNullOrEmpty(ad.Id))
+            {
+                processedIds!.MarkProcessed(scopeKey, ad.Id, utcNow);
+            }
+
+            evaluated.Add(new EvaluatedKeywordAd(ad, isOld, idNumber, hasNum));
+        }
+
+        return new KeywordBatchEvaluation(evaluated, highest, normalCount, quiet);
     }
 
     private static readonly char[] RootWordSeparators = { ' ', '-', '_', '/', ',', '.', '(', ')', '+', '&' };
@@ -1354,6 +1651,7 @@ public class SearchScheduler
                 ? subscribers[0].OriginalSlotKey
                 : BuildSharedSlotKey(first.Slot.FetchQuery, first.Slot.Category, first.Slot.SubCategory);
 
+            bool isRepairOnly = IsRepairOnlySlot(subscribers.SelectMany(s => s.Rules));
             merged.Add(new SharedKeywordSlot(
                 SlotKey: slotKey,
                 FetchQuery: first.Slot.FetchQuery,
@@ -1366,7 +1664,8 @@ public class SearchScheduler
                 IncludesOwner: includesOwner,
                 RequestPostcode: requestPostcode,
                 ApiMaxPriceEuros: apiMaxEuros,
-                Subscribers: subscribers));
+                Subscribers: subscribers,
+                IsRepairOnly: isRepairOnly));
         }
 
         return merged;
@@ -1461,9 +1760,10 @@ public class SearchScheduler
         int normalTotalCount,
         double previousWaitSeconds,
         out bool overflowed,
-        bool allSlow = false)
+        bool allSlow = false,
+        bool? overflowOverride = null)
     {
-        overflowed = !quietFirstRun && normalTotalCount >= 5 && normalNewCount >= normalTotalCount;
+        overflowed = overflowOverride ?? (!quietFirstRun && normalTotalCount >= 5 && normalNewCount >= normalTotalCount);
 
         if (hasUrgentRule)
         {

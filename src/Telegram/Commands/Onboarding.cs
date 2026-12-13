@@ -10,7 +10,7 @@ public partial class CommandHandler
     public async Task StartOnboarding()
     {
         step = "onboard_postcode";
-        await session.Telegram.SendText(
+        await ui.SendText(
             "👋 Welcome to Marktplaats Notifier!\n\nLet's set up two quick things so pickup distances work.\n📍 What's your Dutch postcode? (like 1234AB)");
     }
     private async Task HandleOnboardingInput(string text)
@@ -25,13 +25,13 @@ public partial class CommandHandler
                 session.SaveProfile();
                 step = "";
                 pendingOnboardingTour = true;
-                await session.Telegram.SendText(
+                await ui.SendText(
                     $"✅ All set! (Postcode {session.Postcode}, pickup {session.PickupKm} km)");
                 await SendStarterPacksMenu();
             }
             else
             {
-                await session.Telegram.SendText("❌ Type a whole number between 0 and 500 km (0 = shipping only), like 25.");
+                await ui.SendText("❌ Type a whole number between 0 and 500 km (0 = shipping only), like 25.");
             }
 
             return;
@@ -43,11 +43,11 @@ public partial class CommandHandler
             session.Postcode = cleanPostcode;
             session.SaveProfile();
             step = "onboard_km";
-            await session.Telegram.SendText("🚗 How many km will you travel to pick something up? (0 = shipping only)");
+            await ui.SendText("🚗 How many km will you travel to pick something up? (0 = shipping only)");
         }
         else
         {
-            await session.Telegram.SendText("❌ That's not a Dutch postcode. Use 4 numbers and 2 letters, like 1234AB.");
+            await ui.SendText("❌ That's not a Dutch postcode. Use 4 numbers and 2 letters, like 1234AB.");
         }
     }
     private async Task<bool> TryHandleReplyShortcut(string text, SentListingRef listing)
@@ -58,7 +58,7 @@ public partial class CommandHandler
         {
             if (!listing.Id.StartsWith("m", StringComparison.OrdinalIgnoreCase) || listing.Id.Contains('-'))
             {
-                await session.Telegram.SendText("ℹ️ Watchlist currently tracks Marktplaats listings only.");
+                await ui.SendText("ℹ️ Watchlist currently tracks Marktplaats listings only.");
                 return true;
             }
 
@@ -68,7 +68,7 @@ public partial class CommandHandler
                 string priceArg = lower.Substring(5).Trim();
                 if (!TryParseEuro(priceArg, out targetPrice) || targetPrice < 0)
                 {
-                    await session.Telegram.SendText("❌ Use <code>watch</code> or <code>watch 80</code>.", parseMode: "HTML");
+                    await ui.SendText("❌ Use <code>watch</code> or <code>watch 80</code>.", parseMode: "HTML");
                     return true;
                 }
             }
@@ -87,7 +87,7 @@ public partial class CommandHandler
             });
 
             string targetNote = targetPrice > 0 ? $" (target ≤ {Listing.FormatEuro(targetPrice)})" : "";
-            await session.Telegram.SendText($"👀 Watching <b>{Encode(listing.Title)}</b>{targetNote}.", parseMode: "HTML");
+            await ui.SendText($"👀 Watching <b>{Encode(listing.Title)}</b>{targetNote}.", parseMode: "HTML");
             return true;
         }
 
@@ -96,13 +96,13 @@ public partial class CommandHandler
             string priceArg = lower.Substring(7).Trim();
             if (!TryParseEuro(priceArg, out double buyPrice) || buyPrice < 0)
             {
-                await session.Telegram.SendText("❌ Reply with <code>bought 50</code> to log the purchase price.", parseMode: "HTML");
+                await ui.SendText("❌ Reply with <code>bought 50</code> to log the purchase price.", parseMode: "HTML");
                 return true;
             }
 
             FlipItem flip = session.FlipTracker.AddPurchase(listing.Title, buyPrice);
             session.AdjustBudget(-buyPrice);
-            await session.Telegram.SendText(
+            await ui.SendText(
                 $"🛒 Logged purchase #{flip.Id}: <b>{Encode(flip.Name)}</b> for {Listing.FormatEuro(flip.BuyPrice)}.",
                 Telegram.InlineKeyboard(new[] { new[] { Telegram.CallbackButton("💰 Open Flips", "flip:home") } }),
                 parseMode: "HTML");
@@ -113,12 +113,12 @@ public partial class CommandHandler
         {
             if (string.IsNullOrWhiteSpace(listing.SellerName))
             {
-                await session.Telegram.SendText("❌ Couldn't find the seller name on that listing.");
+                await ui.SendText("❌ Couldn't find the seller name on that listing.");
                 return true;
             }
 
             bool added = session.Blocklist.AddSeller(listing.SellerName);
-            await session.Telegram.SendText(added
+            await ui.SendText(added
                 ? $"🚫 Blocked seller <b>{Encode(listing.SellerName)}</b>."
                 : $"ℹ️ Seller <b>{Encode(listing.SellerName)}</b> is already blocked.",
                 parseMode: "HTML");
@@ -167,7 +167,7 @@ public partial class CommandHandler
             Link = "https://www.marktplaats.nl"
         };
 
-        long msgId = await session.Telegram.SendListing(sample, night: false, alert: "TEST ALERT", isWatched: false, dutch: session.Settings.IsDutch);
+        long msgId = await ui.SendListing(sample, night: false, alert: "TEST ALERT", isWatched: false, dutch: session.Settings.IsDutch);
         session.RememberSentMessage(sample, msgId);
     }
 }

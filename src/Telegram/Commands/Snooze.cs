@@ -21,7 +21,7 @@ public partial class CommandHandler
         {
             DateTime tomorrow8 = DateTime.Today.AddDays(1).AddHours(8);
             ApplySnoozeUntil(tomorrow8);
-            await session.Telegram.SendText(L(
+            await ui.SendText(L(
                 $"🌅 Snoozed until tomorrow {tomorrow8:HH:mm}.",
                 $"🌅 Gesnoozed tot morgen {tomorrow8:HH:mm}."));
             return;
@@ -30,7 +30,7 @@ public partial class CommandHandler
         Match m = SnoozeDurationPattern.Match(arg);
         if (!m.Success || !int.TryParse(m.Groups[1].Value, out int amount) || amount <= 0)
         {
-            await session.Telegram.SendText(L(
+            await ui.SendText(L(
                 "❌ Use e.g. <code>/snooze 30m</code>, <code>/snooze 2h</code>, or <code>/snooze tomorrow</code>.",
                 "❌ Gebruik bijv. <code>/snooze 30m</code>, <code>/snooze 2h</code>, of <code>/snooze morgen</code>."),
                 parseMode: "HTML");
@@ -47,7 +47,7 @@ public partial class CommandHandler
 
         DateTime until = DateTime.Now + duration;
         ApplySnoozeUntil(until);
-        await session.Telegram.SendText(L(
+        await ui.SendText(L(
             $"⏰ Snoozed until <b>{until:HH:mm}</b> ({until:d MMM}). I'll resume automatically!",
             $"⏰ Gesnoozed tot <b>{until:HH:mm}</b> ({until:d MMM}). Ik ga daarna vanzelf weer verder!"),
             parseMode: "HTML");
@@ -61,27 +61,27 @@ public partial class CommandHandler
         if (mode == "1h")
         {
             ApplySnoozeUntil(DateTime.Now.AddHours(1));
-            await session.Telegram.AnswerCallbackQuery(callbackId, "Snoozed 1 hour");
+            await ui.AnswerCallbackQuery(callbackId, "Snoozed 1 hour");
         }
         else if (mode == "3h")
         {
             ApplySnoozeUntil(DateTime.Now.AddHours(3));
-            await session.Telegram.AnswerCallbackQuery(callbackId, "Snoozed 3 hours");
+            await ui.AnswerCallbackQuery(callbackId, "Snoozed 3 hours");
         }
         else if (mode == "tomorrow")
         {
             ApplySnoozeUntil(DateTime.Today.AddDays(1).AddHours(8));
-            await session.Telegram.AnswerCallbackQuery(callbackId, "Snoozed until 08:00");
+            await ui.AnswerCallbackQuery(callbackId, "Snoozed until 08:00");
         }
         else if (mode == "forever")
         {
             session.SetPaused(true, null);
-            await session.Telegram.AnswerCallbackQuery(callbackId, "Paused");
+            await ui.AnswerCallbackQuery(callbackId, "Paused");
         }
         else if (mode == "resume")
         {
             session.SetPaused(false, null);
-            await session.Telegram.AnswerCallbackQuery(callbackId, "Resumed ▶️");
+            await ui.AnswerCallbackQuery(callbackId, "Resumed ▶️");
         }
 
         await SendPauseMenu(messageId);
@@ -118,11 +118,11 @@ public partial class CommandHandler
 
         if (editMessageId.HasValue)
         {
-            await session.Telegram.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
+            await ui.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
         }
         else
         {
-            await session.Telegram.SendText(text, markup, parseMode: "HTML");
+            await ui.SendText(text, markup, parseMode: "HTML");
         }
     }
 }

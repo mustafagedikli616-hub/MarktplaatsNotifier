@@ -221,6 +221,8 @@ public class AiGrader
     public static AiPriority ClassifyPriority(SearchRule rule, string alertBadge = "")
     {
         if (rule.Urgent ||
+            alertBadge.Equals("STEAL", StringComparison.OrdinalIgnoreCase) ||
+            alertBadge.Equals("BARGAIN", StringComparison.OrdinalIgnoreCase) ||
             alertBadge.Equals("SUPER DEAL", StringComparison.OrdinalIgnoreCase) ||
             alertBadge.Equals("PRICE ERROR", StringComparison.OrdinalIgnoreCase))
         {

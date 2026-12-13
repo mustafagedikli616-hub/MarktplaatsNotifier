@@ -408,6 +408,63 @@ public class SoldTracker
         }
     }
 
+    // Returns recent sold prices matching an exact (variantKey, conditionBand) across all searches,
+    // along with the newest SoldAt timestamp for ProductCatalog & offline /price.
+    public List<double> GetRecentSoldPricesByVariant(
+        string variantKey,
+        string conditionBand,
+        out DateTime latestSoldAt,
+        int days = 30,
+        bool uncappedOnly = false)
+    {
+        latestSoldAt = DateTime.MinValue;
+        List<double> prices = new List<double>();
+        if (string.IsNullOrWhiteSpace(variantKey))
+        {
+            return prices;
+        }
+
+        string targetBand = string.IsNullOrWhiteSpace(conditionBand)
+            ? VariantClassifier.ConditionUsed
+            : conditionBand;
+        DateTime cutoff = DateTime.Now.AddDays(-days);
+
+        lock (syncLock)
+        {
+            foreach (SoldRecord rec in soldRecords.Values)
+            {
+                if (rec.SoldAt < cutoff || rec.Price < 15)
+                {
+                    continue;
+                }
+
+                if (uncappedOnly && !rec.Uncapped)
+                {
+                    continue;
+                }
+
+                if (!rec.VariantKey.Equals(variantKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string recBand = string.IsNullOrEmpty(rec.ConditionBand) ? VariantClassifier.ConditionUsed : rec.ConditionBand;
+                if (!recBand.Equals(targetBand, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                prices.Add(rec.Price);
+                if (rec.SoldAt > latestSoldAt)
+                {
+                    latestSoldAt = rec.SoldAt;
+                }
+            }
+        }
+
+        return prices;
+    }
+
     public List<SoldRecord> GetRecentFastSales(int days = 7, int maxMinutes = 60)
     {
         DateTime cutoff = DateTime.Now.AddDays(-days);

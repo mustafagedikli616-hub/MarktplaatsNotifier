@@ -750,9 +750,72 @@ public class ListingHistory
         }
     }
 
-    public List<double> GetPricesForQuery(string query)
+    // Returns stored prices matching an exact (variantKey, conditionBand) across all searches,
+    // separating uncapped samples so ProductCatalog & offline /price use data without downward drift.
+    public void GetPricesByVariant(
+        string variantKey,
+        string conditionBand,
+        out List<double> uncappedPrices,
+        out List<double> allPrices,
+        out DateTime latestSeen)
+    {
+        uncappedPrices = new List<double>();
+        allPrices = new List<double>();
+        latestSeen = DateTime.MinValue;
+        if (string.IsNullOrWhiteSpace(variantKey))
+        {
+            return;
+        }
+
+        string targetBand = string.IsNullOrWhiteSpace(conditionBand)
+            ? VariantClassifier.ConditionUsed
+            : conditionBand;
+
+        lock (listLock)
+        {
+            foreach (HistoryEntry entry in entries.Values)
+            {
+                if (entry.Price < 15 || Filters.IsNotForSale(entry.Title))
+                {
+                    continue;
+                }
+
+                if (!entry.VariantKey.Equals(variantKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string entryBand = string.IsNullOrEmpty(entry.ConditionBand)
+                    ? VariantClassifier.ConditionUsed
+                    : entry.ConditionBand;
+                if (!entryBand.Equals(targetBand, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string baseQ = ExtractBaseQuery(entry.Search);
+                if (Filters.FindAccessoryWord(entry.Title, baseQ) != "")
+                {
+                    continue;
+                }
+
+                allPrices.Add(entry.Price);
+                if (entry.Uncapped)
+                {
+                    uncappedPrices.Add(entry.Price);
+                }
+                if (entry.LastSeen > latestSeen)
+                {
+                    latestSeen = entry.LastSeen;
+                }
+            }
+        }
+    }
+
+    public List<double> GetPricesForQuery(string query, out DateTime latestSeen)
     {
         List<double> prices = new List<double>();
+        latestSeen = DateTime.MinValue;
         string lower = query.Trim().ToLowerInvariant();
         if (lower == "")
         {
@@ -776,12 +839,18 @@ public class ListingHistory
                     entry.Title.ToLowerInvariant().Contains(lower, StringComparison.Ordinal))
                 {
                     prices.Add(entry.Price);
+                    if (entry.LastSeen > latestSeen)
+                    {
+                        latestSeen = entry.LastSeen;
+                    }
                 }
             }
         }
 
         return prices;
     }
+
+    public List<double> GetPricesForQuery(string query) => GetPricesForQuery(query, out _);
 
     public static string NormalizeTitleForRepost(string title)
     {

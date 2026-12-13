@@ -19,7 +19,7 @@ public partial class CommandHandler
         if (rest.Equals("word", StringComparison.OrdinalIgnoreCase) ||
             rest.Equals("seller", StringComparison.OrdinalIgnoreCase))
         {
-            await session.Telegram.SendText(
+            await ui.SendText(
                 "Use <code>/block word waterschade</code> or <code>/block seller SellerName</code>, or send <code>/block</code> for buttons.",
                 parseMode: "HTML");
             return;
@@ -30,11 +30,11 @@ public partial class CommandHandler
             string[] words = ParseSkipWords(rest.Substring(5));
             if (words.Length == 0)
             {
-                await session.Telegram.SendText("❌ Include at least one word, e.g. <code>/block word waterschade</code>.", parseMode: "HTML");
+                await ui.SendText("❌ Include at least one word, e.g. <code>/block word waterschade</code>.", parseMode: "HTML");
                 return;
             }
             int added = session.Blocklist.AddGlobalSkipWords(words);
-            await session.Telegram.SendText(added > 0
+            await ui.SendText(added > 0
                 ? $"🚫 Added {added} global skip word(s)."
                 : "ℹ️ Those word(s) were already in your global skip list.");
             return;
@@ -45,12 +45,12 @@ public partial class CommandHandler
             : rest;
         if (seller == "")
         {
-            await session.Telegram.SendText("❌ Include a seller name, e.g. <code>/block seller ShopBV</code>.", parseMode: "HTML");
+            await ui.SendText("❌ Include a seller name, e.g. <code>/block seller ShopBV</code>.", parseMode: "HTML");
             return;
         }
 
         bool addedSeller = session.Blocklist.AddSeller(seller);
-        await session.Telegram.SendText(addedSeller
+        await ui.SendText(addedSeller
             ? $"🚫 Blocked seller \"{seller}\"."
             : $"ℹ️ \"{seller}\" is already blocked.");
     }
@@ -60,20 +60,20 @@ public partial class CommandHandler
         if (sub == "addseller")
         {
             step = "block_seller";
-            await session.Telegram.AnswerCallbackQuery(callbackId);
-            await session.Telegram.SendText("🚫 Send the exact seller name to block. (or /cancel)");
+            await ui.AnswerCallbackQuery(callbackId);
+            await ui.SendText("🚫 Send the exact seller name to block. (or /cancel)");
         }
         else if (sub == "addword")
         {
             step = "block_word";
-            await session.Telegram.AnswerCallbackQuery(callbackId);
-            await session.Telegram.SendText("🚫 Send global skip word(s), comma-separated (e.g. <code>waterschade,alleen doos</code>). (or /cancel)",
+            await ui.AnswerCallbackQuery(callbackId);
+            await ui.SendText("🚫 Send global skip word(s), comma-separated (e.g. <code>waterschade,alleen doos</code>). (or /cancel)",
                 parseMode: "HTML");
         }
         else if (sub == "preset")
         {
             int added = session.Blocklist.AddGlobalSkipWords(JunkGlobalPreset);
-            await session.Telegram.AnswerCallbackQuery(callbackId, added > 0 ? $"Added {added} words" : "Already added");
+            await ui.AnswerCallbackQuery(callbackId, added > 0 ? $"Added {added} words" : "Already added");
             await SendBlocklistMenu(messageId);
         }
         else if (sub == "rmseller" && parts.Length >= 3 && int.TryParse(parts[2], out int sIdx))
@@ -83,12 +83,12 @@ public partial class CommandHandler
             {
                 string name = sellers[sIdx];
                 session.Blocklist.RemoveSeller(name);
-                await session.Telegram.AnswerCallbackQuery(callbackId, $"Unblocked {name}");
+                await ui.AnswerCallbackQuery(callbackId, $"Unblocked {name}");
                 await SendBlocklistMenu(messageId);
             }
             else
             {
-                await session.Telegram.AnswerCallbackQuery(callbackId, "Already removed");
+                await ui.AnswerCallbackQuery(callbackId, "Already removed");
                 await SendBlocklistMenu(messageId);
             }
         }
@@ -99,18 +99,18 @@ public partial class CommandHandler
             {
                 string word = words[wIdx];
                 session.Blocklist.RemoveGlobalSkipWord(word);
-                await session.Telegram.AnswerCallbackQuery(callbackId, $"Removed '{word}'");
+                await ui.AnswerCallbackQuery(callbackId, $"Removed '{word}'");
                 await SendBlocklistMenu(messageId);
             }
             else
             {
-                await session.Telegram.AnswerCallbackQuery(callbackId, "Already removed");
+                await ui.AnswerCallbackQuery(callbackId, "Already removed");
                 await SendBlocklistMenu(messageId);
             }
         }
         else
         {
-            await session.Telegram.AnswerCallbackQuery(callbackId);
+            await ui.AnswerCallbackQuery(callbackId);
         }
     }
     private async Task SendBlocklistMenu(long? editMessageId = null)
@@ -154,11 +154,11 @@ public partial class CommandHandler
         string markup = Telegram.InlineKeyboard(rows);
         if (editMessageId.HasValue)
         {
-            await session.Telegram.EditMessage(editMessageId.Value, sb.ToString(), markup, parseMode: "HTML");
+            await ui.EditMessage(editMessageId.Value, sb.ToString(), markup, parseMode: "HTML");
         }
         else
         {
-            await session.Telegram.SendText(sb.ToString(), markup, parseMode: "HTML");
+            await ui.SendText(sb.ToString(), markup, parseMode: "HTML");
         }
     }
 }

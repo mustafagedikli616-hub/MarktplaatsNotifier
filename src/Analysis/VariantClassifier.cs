@@ -88,6 +88,74 @@ public static class VariantClassifier
         @"\b(rtx|gtx|rx)\s*([1-9]\d{3})\s*(ti\s*super|super|ti|xtx|xt|gre)?\b",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
+    private static readonly Regex IntelArcGpuRegex = new Regex(
+        @"\barc\s*([ab][357]\d{2})\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex Ps5Cfi12Regex = new Regex(
+        @"\bcfi[\s\-]?12\d{2}([ab])?\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex Ps5Cfi20Regex = new Regex(
+        @"\bcfi[\s\-]?20\d{2}([ab])?\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex Ps5Cfi70Regex = new Regex(
+        @"\bcfi[\s\-]?70\d{2}[a-z]?\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex RyzenCpuRegex = new Regex(
+        @"\bryzen\s*(?:[3579]\s+)?([3579]\d{3}(?:x3d|xt|gt|x|g|f)?)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex IntelDesktopCpuRegex = new Regex(
+        @"\b(?:core\s*)?i([3579])[\s\-](1[234]\d{3}(?:ks|kf|k|f|t)?)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex MakitaModelRegex = new Regex(
+        @"\b(d(?:df|hp|td|tw|ga|hr|jv|hs|tm|mr|ub|uc|cl|bo|kp|ls|jr|rt|fs|fr|sc|pj|fn|pt)\d{3}|bl18[3456]0b?|dc18rc)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex LenovoTinyModelRegex = new Regex(
+        @"\b(m(?:710|720|920|70|80|90|75)[qx])\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex OptiPlexMicroRegex = new Regex(
+        @"\boptiplex\s*(30[6789]0|50[789]0|70[789]0)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex NvmeModelRegex = new Regex(
+        @"\b(990\s*pro|980\s*pro|970\s*evo\s*plus|sn850x|kc3000|p5\s*plus|t500)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex StorageTbRegex = new Regex(
+        @"\b(1|2|4)\s*tb\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex BundleInclusionBeforeRegex = new Regex(
+        @"(?:\b(?:met|incl\.?|inclusief|inc\.?|with)\b|\+|&|\ben\b)[^:!?\n]{0,24}$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly string[] ConsoleAccessoryTerms =
+    {
+        "controller", "controllers", "dualsense", "dualshock", "joycon", "joy-con",
+        "headset", "laadstation", "charging", "faceplate", "cover", "platen",
+        "standaard", "vertical stand", "tas", "koffer", "case",
+        "spel", "spellen", "game", "games", "lege doos", "alleen doos", "doos zonder"
+    };
+
+    private static readonly string[] HardwarePartAccessoryTerms =
+    {
+        "waterblock", "waterblok", "backplate", "riser", "ventilator", "koeler",
+        "lege doos", "alleen doos", "doos zonder"
+    };
+
+    private static readonly string[] AudioAccessoryTerms =
+    {
+        "muurbeugel", "beugel", "standaard", "vloerstandaard", "voet",
+        "stroomkabel", "kabel", "lege doos", "alleen doos"
+    };
+
     private static readonly Regex RamSpecRegex = new Regex(
         @"\b(ddr[345])\b",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
@@ -125,6 +193,10 @@ public static class VariantClassifier
             qLower.Contains("imac", StringComparison.Ordinal) ||
             tLower.Contains("mac studio", StringComparison.Ordinal))
         {
+            if (IsStandaloneAccessoryTitle(title, tLower, AudioAccessoryTerms))
+            {
+                return null;
+            }
             return ClassifyMac(tLower, descShort);
         }
 
@@ -132,9 +204,10 @@ public static class VariantClassifier
                                        HasWord(qLower, "dualshock") || qLower.Contains("joycon", StringComparison.Ordinal) ||
                                        qLower.Contains("joy-con", StringComparison.Ordinal) ||
                                        HasWord(qLower, "game") || HasWord(qLower, "games") || HasWord(qLower, "spel");
+        bool titleIsConsoleAccessory = IsStandaloneAccessoryTitle(title, tLower, ConsoleAccessoryTerms);
 
         // 2. Nintendo Switch (Lite vs Standard v1/v2 vs OLED vs Switch 2)
-        if (!queryIsControllerOrGame && (HasWord(tLower, "switch") || HasWord(qLower, "switch")))
+        if (!queryIsControllerOrGame && !titleIsConsoleAccessory && (HasWord(tLower, "switch") || HasWord(qLower, "switch")))
         {
             if (Switch2Regex.IsMatch(tLower))
             {
@@ -162,18 +235,22 @@ public static class VariantClassifier
             return new VariantInfo("switch-std", "Switch v1/v2", "switch", StrictIsolation: true);
         }
 
-        // 3. PlayStation 5 (Pro vs Slim Digital vs Slim Disc vs Slim vs Digital vs Disc)
-        if (!queryIsControllerOrGame &&
+        // 3. PlayStation 5 (Pro vs Slim Digital/Disc vs CFI-12xx Digital/Disc vs Digital/Disc)
+        if (!queryIsControllerOrGame && !titleIsConsoleAccessory &&
             (tLower.Contains("ps5", StringComparison.Ordinal) || tLower.Contains("playstation 5", StringComparison.Ordinal) ||
              qLower.Contains("ps5", StringComparison.Ordinal) || qLower.Contains("playstation 5", StringComparison.Ordinal)))
         {
-            if (HasUnnegatedConsolePro(tLower))
+            if (HasUnnegatedConsolePro(tLower) || Ps5Cfi70Regex.IsMatch(titleAndDesc))
             {
                 return new VariantInfo("ps5-pro", "PS5 Pro", "ps5", StrictIsolation: true);
             }
 
+            Match cfi20 = Ps5Cfi20Regex.Match(titleAndDesc);
+            Match cfi12 = Ps5Cfi12Regex.Match(titleAndDesc);
+
             bool isSlim = HasUnnegatedWord(tLower, "slim") ||
-                          (descShort != "" && HasUnnegatedWord(descShort, "slim"));
+                          (descShort != "" && HasUnnegatedWord(descShort, "slim")) ||
+                          cfi20.Success;
             bool isDigital = HasUnnegatedWord(tLower, "digital") ||
                              HasUnnegatedWord(tLower, "digitaal") ||
                              tLower.Contains("zonder disc", StringComparison.Ordinal);
@@ -195,11 +272,24 @@ public static class VariantClassifier
                 }
             }
 
+            if (!isDigital && !isDisc)
+            {
+                string revSuffix = cfi20.Success ? cfi20.Groups[1].Value : (cfi12.Success ? cfi12.Groups[1].Value : "");
+                if (revSuffix.Equals("b", StringComparison.OrdinalIgnoreCase)) isDigital = true;
+                else if (revSuffix.Equals("a", StringComparison.OrdinalIgnoreCase)) isDisc = true;
+            }
+
             if (isSlim)
             {
                 if (isDigital) return new VariantInfo("ps5-slim-digital", "PS5 Slim Digital", "ps5", StrictIsolation: true);
                 if (isDisc) return new VariantInfo("ps5-slim-disc", "PS5 Slim Disc", "ps5", StrictIsolation: true);
                 return new VariantInfo("ps5-slim", "PS5 Slim", "ps5", StrictIsolation: true);
+            }
+
+            if (cfi12.Success)
+            {
+                if (isDigital) return new VariantInfo("ps5-digital-cfi12", "PS5 Digital CFI-12xx", "ps5", StrictIsolation: true);
+                if (isDisc) return new VariantInfo("ps5-disc-cfi12", "PS5 Disc CFI-12xx", "ps5", StrictIsolation: true);
             }
 
             if (isDigital) return new VariantInfo("ps5-digital", "PS5 Digital", "ps5", StrictIsolation: true);
@@ -208,22 +298,45 @@ public static class VariantClassifier
         }
 
         // 4. PlayStation 4 (Pro vs Slim vs Fat)
-        if (!queryIsControllerOrGame && (tLower.Contains("ps4", StringComparison.Ordinal) || tLower.Contains("playstation 4", StringComparison.Ordinal)))
+        if (!queryIsControllerOrGame && !titleIsConsoleAccessory &&
+            (tLower.Contains("ps4", StringComparison.Ordinal) || tLower.Contains("playstation 4", StringComparison.Ordinal)))
         {
             if (HasUnnegatedConsolePro(tLower)) return new VariantInfo("ps4-pro", "PS4 Pro", "ps4", StrictIsolation: true);
             if (HasUnnegatedWord(tLower, "slim")) return new VariantInfo("ps4-slim", "PS4 Slim", "ps4", StrictIsolation: true);
             return new VariantInfo("ps4-std", "PS4", "ps4", StrictIsolation: true);
         }
 
-        // 5. Steam Deck (OLED vs LCD)
-        if (tLower.Contains("steam deck", StringComparison.Ordinal) || tLower.Contains("steamdeck", StringComparison.Ordinal) ||
-            qLower.Contains("steam deck", StringComparison.Ordinal))
+        // 4b. Xbox Series X / S
+        if (!queryIsControllerOrGame && !titleIsConsoleAccessory &&
+            (tLower.Contains("xbox series", StringComparison.Ordinal) || qLower.Contains("xbox series", StringComparison.Ordinal)))
+        {
+            if (Regex.IsMatch(tLower, @"\bseries\s*x\b")) return new VariantInfo("xbox-series-x", "Xbox Series X", "xbox", StrictIsolation: true);
+            if (Regex.IsMatch(tLower, @"\bseries\s*s\b")) return new VariantInfo("xbox-series-s", "Xbox Series S", "xbox", StrictIsolation: true);
+        }
+
+        // 5. Handhelds: Steam Deck (OLED vs LCD), ROG Ally (X / Z1 Extreme / Z1), Legion Go
+        if (!titleIsConsoleAccessory &&
+            (tLower.Contains("steam deck", StringComparison.Ordinal) || tLower.Contains("steamdeck", StringComparison.Ordinal) ||
+             qLower.Contains("steam deck", StringComparison.Ordinal)))
         {
             if (HasUnnegatedWord(titleAndDesc, "oled"))
             {
                 return new VariantInfo("steamdeck-oled", "Steam Deck OLED", "steamdeck", StrictIsolation: true);
             }
             return new VariantInfo("steamdeck-lcd", "Steam Deck LCD", "steamdeck", StrictIsolation: true);
+        }
+
+        if (!titleIsConsoleAccessory && (tLower.Contains("rog ally", StringComparison.Ordinal) || qLower.Contains("rog ally", StringComparison.Ordinal)))
+        {
+            if (Regex.IsMatch(tLower, @"\bally\s*x\b")) return new VariantInfo("rog-ally-x", "ROG Ally X", "handheld", StrictIsolation: true);
+            if (tLower.Contains("extreme", StringComparison.Ordinal) || tLower.Contains("z1e", StringComparison.Ordinal))
+                return new VariantInfo("rog-ally-z1e", "ROG Ally Z1 Extreme", "handheld", StrictIsolation: true);
+            return new VariantInfo("rog-ally-z1", "ROG Ally Z1", "handheld", StrictIsolation: true);
+        }
+
+        if (!titleIsConsoleAccessory && (tLower.Contains("legion go", StringComparison.Ordinal) || qLower.Contains("legion go", StringComparison.Ordinal)))
+        {
+            return new VariantInfo("legion-go", "Lenovo Legion Go", "handheld", StrictIsolation: true);
         }
 
         // 6. AirPods (Max vs Pro 2 vs Pro vs Gen 4/3/2)
@@ -271,8 +384,9 @@ public static class VariantClassifier
             return new VariantInfo(key, label, "ipad", StrictIsolation: true);
         }
 
-        // 9. Discrete GPUs (only when NOT a whole computer search)
-        if (!Filters.IsWholeComputerQuery(qLower) && !IsWholePcTitle(tLower))
+        // 9. Discrete GPUs (only when NOT a whole computer search and NOT a standalone GPU part/waterblock/box)
+        if (!Filters.IsWholeComputerQuery(qLower) && !IsWholePcTitle(tLower) &&
+            !IsStandaloneAccessoryTitle(title, tLower, HardwarePartAccessoryTerms))
         {
             Match gm = GpuModelRegex.Match(tLower);
             if (gm.Success)
@@ -287,6 +401,33 @@ public static class VariantClassifier
                     ? $"{prefix.ToUpperInvariant()} {num} {suffix.Replace('-', ' ').ToUpperInvariant()}"
                     : $"{prefix.ToUpperInvariant()} {num}";
                 return new VariantInfo(key, label, "gpu", StrictIsolation: true);
+            }
+
+            Match arc = IntelArcGpuRegex.Match(tLower);
+            if (arc.Success)
+            {
+                string model = arc.Groups[1].Value.ToLowerInvariant();
+                return new VariantInfo($"gpu-arc-{model}", $"Intel Arc {model.ToUpperInvariant()}", "gpu", StrictIsolation: true);
+            }
+        }
+
+        // 9b. Standalone CPUs (AMD Ryzen & Intel Core 12th-14th gen; never on whole PC/laptop)
+        if (!Filters.IsWholeComputerQuery(qLower) && !IsWholePcTitle(tLower) &&
+            !IsStandaloneAccessoryTitle(title, tLower, HardwarePartAccessoryTerms))
+        {
+            Match rzm = RyzenCpuRegex.Match(tLower);
+            if (rzm.Success)
+            {
+                string code = rzm.Groups[1].Value.ToLowerInvariant();
+                return new VariantInfo($"cpu-ryzen-{code}", $"Ryzen {code.ToUpperInvariant()}", "cpu", StrictIsolation: true);
+            }
+
+            Match icm = IntelDesktopCpuRegex.Match(tLower);
+            if (icm.Success)
+            {
+                string tier = icm.Groups[1].Value;
+                string sku = icm.Groups[2].Value.ToLowerInvariant();
+                return new VariantInfo($"cpu-intel-{sku}", $"Core i{tier}-{sku.ToUpperInvariant()}", "cpu", StrictIsolation: true);
             }
         }
 
@@ -310,7 +451,122 @@ public static class VariantClassifier
             }
         }
 
+        // 11. Standalone NVMe SSD models (when NOT a whole computer)
+        if (!Filters.IsWholeComputerQuery(qLower) && !IsWholePcTitle(tLower))
+        {
+            Match ssdm = NvmeModelRegex.Match(tLower);
+            Match tbm = StorageTbRegex.Match(tLower);
+            if (ssdm.Success && tbm.Success)
+            {
+                string model = WhitespaceCollapseRegex.Replace(ssdm.Groups[1].Value.Trim().ToLowerInvariant(), "-");
+                string cap = tbm.Groups[1].Value + "tb";
+                string label = $"{System.Globalization.CultureInfo.InvariantCulture.TextInfo.ToTitleCase(model.Replace('-', ' '))} {cap.ToUpperInvariant()}";
+                return new VariantInfo($"ssd-{model}-{cap}", label, "ssd", StrictIsolation: true);
+            }
+        }
+
+        // 12. Sonos speakers & soundbars (strict model & gen split, excluding wall mounts/stands/cables)
+        if ((HasWord(tLower, "sonos") || HasWord(qLower, "sonos")) &&
+            !IsStandaloneAccessoryTitle(title, tLower, AudioAccessoryTerms))
+        {
+            VariantInfo? sonos = ClassifySonos(tLower);
+            if (sonos != null)
+            {
+                return sonos;
+            }
+        }
+
+        // 13. Makita cordless tools & batteries (strict exact model code match)
+        if (HasWord(tLower, "makita") || HasWord(qLower, "makita") || MakitaModelRegex.IsMatch(tLower))
+        {
+            Match mk = MakitaModelRegex.Match(tLower);
+            if (mk.Success)
+            {
+                string code = mk.Groups[1].Value.ToLowerInvariant();
+                return new VariantInfo($"makita-{code}", $"Makita {code.ToUpperInvariant()}", "makita", StrictIsolation: true);
+            }
+        }
+
+        // 14. Mini PCs (Lenovo ThinkCentre Tiny & Dell OptiPlex Micro)
+        Match tiny = LenovoTinyModelRegex.Match(tLower);
+        if (tiny.Success && (tLower.Contains("lenovo", StringComparison.Ordinal) || tLower.Contains("thinkcentre", StringComparison.Ordinal) ||
+                             tLower.Contains("tiny", StringComparison.Ordinal) || qLower.Contains("tiny", StringComparison.Ordinal) ||
+                             qLower.Contains("lenovo", StringComparison.Ordinal) || qLower.Contains(tiny.Groups[1].Value, StringComparison.OrdinalIgnoreCase)))
+        {
+            string code = tiny.Groups[1].Value.ToLowerInvariant();
+            return new VariantInfo($"minipc-lenovo-{code}", $"Lenovo Tiny {code.ToUpperInvariant()}", "minipc", StrictIsolation: true);
+        }
+
+        Match opti = OptiPlexMicroRegex.Match(tLower);
+        if (opti.Success && (tLower.Contains("micro", StringComparison.Ordinal) || tLower.Contains("mff", StringComparison.Ordinal) ||
+                             tLower.Contains("mini", StringComparison.Ordinal) || qLower.Contains("micro", StringComparison.Ordinal)))
+        {
+            string num = opti.Groups[1].Value;
+            return new VariantInfo($"minipc-optiplex-{num}", $"OptiPlex {num} Micro", "minipc", StrictIsolation: true);
+        }
+
         return null;
+    }
+
+    private static VariantInfo? ClassifySonos(string tLower)
+    {
+        if (Regex.IsMatch(tLower, @"\bera\s*300\b")) return new VariantInfo("sonos-era-300", "Sonos Era 300", "sonos", StrictIsolation: true);
+        if (Regex.IsMatch(tLower, @"\bera\s*100\b")) return new VariantInfo("sonos-era-100", "Sonos Era 100", "sonos", StrictIsolation: true);
+        if (Regex.IsMatch(tLower, @"\barc\s*ultra\b")) return new VariantInfo("sonos-arc-ultra", "Sonos Arc Ultra", "sonos", StrictIsolation: true);
+        if (HasUnnegatedWord(tLower, "arc")) return new VariantInfo("sonos-arc", "Sonos Arc", "sonos", StrictIsolation: true);
+        if (Regex.IsMatch(tLower, @"\bsub\s*mini\b")) return new VariantInfo("sonos-sub-mini", "Sonos Sub Mini", "sonos", StrictIsolation: true);
+        if (HasUnnegatedWord(tLower, "sub")) return new VariantInfo("sonos-sub", "Sonos Sub", "sonos", StrictIsolation: true);
+        if (HasUnnegatedWord(tLower, "beam"))
+        {
+            if (Regex.IsMatch(tLower, @"\b(?:gen\s*2|2e?\s*gen|g2|beam\s*2)\b"))
+                return new VariantInfo("sonos-beam-gen2", "Sonos Beam Gen 2", "sonos", StrictIsolation: true);
+            return new VariantInfo("sonos-beam-gen1", "Sonos Beam Gen 1", "sonos", StrictIsolation: true);
+        }
+        if (Regex.IsMatch(tLower, @"\bmove\s*2\b")) return new VariantInfo("sonos-move-2", "Sonos Move 2", "sonos", StrictIsolation: true);
+        if (HasUnnegatedWord(tLower, "move")) return new VariantInfo("sonos-move", "Sonos Move", "sonos", StrictIsolation: true);
+        if (Regex.IsMatch(tLower, @"\broam\s*2\b")) return new VariantInfo("sonos-roam-2", "Sonos Roam 2", "sonos", StrictIsolation: true);
+        if (HasUnnegatedWord(tLower, "roam")) return new VariantInfo("sonos-roam", "Sonos Roam", "sonos", StrictIsolation: true);
+        if (Regex.IsMatch(tLower, @"\bone\s*sl\b")) return new VariantInfo("sonos-one-sl", "Sonos One SL", "sonos", StrictIsolation: true);
+        if (HasUnnegatedWord(tLower, "one")) return new VariantInfo("sonos-one", "Sonos One", "sonos", StrictIsolation: true);
+        if (Regex.IsMatch(tLower, @"\bplay\s*:?\s*1\b")) return new VariantInfo("sonos-play-1", "Sonos Play:1", "sonos", StrictIsolation: true);
+        if (HasUnnegatedWord(tLower, "five") || Regex.IsMatch(tLower, @"\bplay\s*:?\s*5\b"))
+            return new VariantInfo("sonos-five", "Sonos Five", "sonos", StrictIsolation: true);
+        if (HasUnnegatedWord(tLower, "ray")) return new VariantInfo("sonos-ray", "Sonos Ray", "sonos", StrictIsolation: true);
+        return null;
+    }
+
+    // Detects standalone accessory/game/empty-box listings while keeping real main-device bundles ("PS5 met 2 controllers").
+    private static bool IsStandaloneAccessoryTitle(string originalTitle, string tLower, string[] extraAccessoryTerms)
+    {
+        if (Filters.FindAccessoryWord(originalTitle, "") != "")
+        {
+            return true;
+        }
+
+        foreach (string term in extraAccessoryTerms)
+        {
+            int idx = tLower.IndexOf(term, StringComparison.Ordinal);
+            while (idx >= 0)
+            {
+                int end = idx + term.Length;
+                bool startOk = idx == 0 || !char.IsLetterOrDigit(tLower[idx - 1]);
+                bool endOk = end == tLower.Length || !char.IsLetterOrDigit(tLower[end]);
+                if (startOk && endOk)
+                {
+                    int preStart = Math.Max(0, idx - 26);
+                    string before = tLower.Substring(preStart, idx - preStart);
+                    bool bundled = BundleInclusionBeforeRegex.IsMatch(before);
+                    bool negated = NegatedBeforeRegex.IsMatch(before);
+                    if (!bundled && !negated)
+                    {
+                        return true;
+                    }
+                }
+                idx = tLower.IndexOf(term, idx + 1, StringComparison.Ordinal);
+            }
+        }
+
+        return false;
     }
 
     // Formats a persisted variant key (e.g. "mac-air-m1") into a readable label & strict flag when loading from disk.

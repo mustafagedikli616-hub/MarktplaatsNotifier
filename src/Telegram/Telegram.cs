@@ -6,8 +6,10 @@ using System.Text.RegularExpressions;
 
 namespace MarktplaatsNotifier;
 
-public class Telegram
+public class Telegram : IAlertNotifier, ICommandTransport
 {
+    public string ChannelName => "telegram";
+
     private const int MaxMessageLength = 4000;
     private const int MaxCaptionLength = 1024;
     private static readonly Regex HtmlTags = new Regex("<[^>]+>", RegexOptions.Compiled);
@@ -353,13 +355,63 @@ public class Telegram
         return result.MessageId;
     }
 
-    // MAYBE (and non-auto-skipped SKIP) alerts arrive silently 24/7; other normal alerts only go silent at night.
+    public async Task<AlertSendResult> SendListingAlertAsync(
+        Listing ad,
+        bool night,
+        string alert,
+        bool isWatched = false,
+        bool dutch = false,
+        bool aiPending = false)
+    {
+        var (msgId, isPhoto) = await SendListingDetailed(ad, night, alert, isWatched, dutch, aiPending);
+        return new AlertSendResult(new[]
+        {
+            new SentAlertReceipt(ChannelName, msgId.ToString(System.Globalization.CultureInfo.InvariantCulture), isPhoto)
+        });
+    }
+
+    public async Task EditListingAlertAsync(
+        AlertSendResult receipt,
+        Listing ad,
+        string alert,
+        bool isWatched = false,
+        bool dutch = false)
+    {
+        foreach (SentAlertReceipt r in receipt.Receipts)
+        {
+            if (r.Channel.Equals(ChannelName, StringComparison.OrdinalIgnoreCase) &&
+                long.TryParse(r.MessageId, out long msgId) && msgId > 0)
+            {
+                await EditListingMessage(msgId, r.IsPhoto, ad, alert, isWatched, dutch);
+            }
+        }
+    }
+
+    public Task SendPlainTextAsync(string text, bool silent = false)
+    {
+        return SendText(text, silent: silent);
+    }
+
+    // Notification sound policy:
+    // - AI MAYBE / SKIP are always silent 24/7.
+    // - Catalog-graded deals: ONLY Steal and Bargain ping loudly; Good, Check, and Bidding arrive silently 24/7.
+    // - Ungraded/unknown products (DealGrade.None): loud during daytime, silent at night unless alert header is set.
     public static bool ShouldSendSilently(Listing ad, bool night, string alert)
     {
         if (ad.AiVerdict.Equals("MAYBE", StringComparison.OrdinalIgnoreCase) ||
             ad.AiVerdict.Equals("SKIP", StringComparison.OrdinalIgnoreCase))
         {
             return true;
+        }
+
+        if (ad.DealGrade != DealGrade.None)
+        {
+            if (!DealGrader.ShouldPingLoudly(ad.DealGrade))
+            {
+                return true;
+            }
+
+            return night && alert == "";
         }
 
         return night && alert == "";
@@ -529,6 +581,13 @@ public class Telegram
 
         sb.Append($"<b>{Encode(ad.Title)}</b>\n");
 
+        if (ad.IsPushedUp)
+        {
+            sb.Append(dutch
+                ? "🔁 <b>pushed up</b> (oudere advertentie)\n"
+                : "🔁 <b>pushed up</b> (older listing)\n");
+        }
+
         if (ad.OverBudget && ad.UserBudget > 0)
         {
             sb.Append($"💸 <b>Over budget</b> (budget: {Listing.FormatEuro(ad.UserBudget)})\n");
@@ -557,7 +616,28 @@ public class Telegram
                 : $"🖼️ <b>Stock/catalog photo{stockDetail}</b> — ask for real photos\n");
         }
 
-        if (ad.Price > 0 && ad.TypicalPrice > 0 && !ad.IsAuction && !ad.IsStockPhoto && !ad.UsedFallbackParse && !ad.LikelyBusiness &&
+        if (ad.DealGrade != DealGrade.None)
+        {
+            string gradeBadge = DealGrader.FormatGradeBadge(ad.DealGrade, dutch);
+            if (ad.DealGrade is DealGrade.Steal or DealGrade.Bargain or DealGrade.Good && ad.CatalogNormalPrice > 0)
+            {
+                int pctDisplay = (int)Math.Round(ad.DealPctUnder);
+                string prodTag = ad.CatalogProductName != "" ? $"{Encode(ad.CatalogProductName)} " : "";
+                string srcTag = ad.CatalogIsFallback ? "catalog" : $"{ad.CatalogSampleCount} ads";
+                sb.Append($"<b>{gradeBadge}</b> · {pctDisplay}% under {prodTag}normal {Listing.FormatEuro(ad.CatalogNormalPrice)} ({srcTag}) · save <b>{Listing.FormatEuro(ad.DealSavingEuros)}</b>\n");
+            }
+            else if (ad.DealGrade == DealGrade.Check)
+            {
+                string why = ad.DealGradeReason != "" ? $" · {Encode(ad.DealGradeReason)}" : "";
+                sb.Append($"<b>{gradeBadge}</b>{why}\n");
+            }
+            else if (ad.DealGrade == DealGrade.Bidding)
+            {
+                string normTag = ad.CatalogNormalPrice > 0 ? $" · normal {Listing.FormatEuro(ad.CatalogNormalPrice)}" : "";
+                sb.Append($"<b>{gradeBadge}</b>{normTag}\n");
+            }
+        }
+        else if (ad.Price > 0 && ad.TypicalPrice > 0 && !ad.IsAuction && !ad.IsStockPhoto && !ad.UsedFallbackParse && !ad.LikelyBusiness &&
             ad.SellerType != "TRADER" && !Filters.IsRiskyNewAccount(ad) && !ad.CrossSellerRepost &&
             !isCheckSellerAlert && !Filters.IsTooGoodToBeTrue(ad))
         {

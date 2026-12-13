@@ -38,7 +38,7 @@ public partial class CommandHandler
             }
         });
 
-        await session.Telegram.SendText(
+        await ui.SendText(
             $"👀 <b>Now watching:</b>\n{Encode(item.Title)}\n💶 Current: {priceStr}\n\nI'll ping you on price drops, new higher bids, or if it gets reserved/removed.",
             markup,
             parseMode: "HTML");
@@ -58,8 +58,8 @@ public partial class CommandHandler
             WatchItem? existing = session.Watchlist.Get(itemId);
             string url = existing != null && !string.IsNullOrWhiteSpace(existing.Link) ? existing.Link : fallbackUrl;
             session.Watchlist.Remove(itemId);
-            await session.Telegram.EditReplyMarkup(messageId, Telegram.ListingButtons(url, itemId, watching: false, session.Settings.IsDutch));
-            await session.Telegram.AnswerCallbackQuery(callbackId, L("Stopped watching", "Gestopt met volgen"));
+            await ui.EditReplyMarkup(messageId, Telegram.ListingButtons(url, itemId, watching: false, session.Settings.IsDutch));
+            await ui.AnswerCallbackQuery(callbackId, L("Stopped watching", "Gestopt met volgen"));
             return;
         }
 
@@ -78,8 +78,8 @@ public partial class CommandHandler
             LastCheckedAt = DateTime.Now
         });
 
-        await session.Telegram.EditReplyMarkup(messageId, Telegram.ListingButtons(fallbackUrl, itemId, watching: true, session.Settings.IsDutch));
-        await session.Telegram.AnswerCallbackQuery(callbackId, L("👀 Watching! Use /watchlist to manage.", "👀 Gevolgd! Beheer via /watchlist."));
+        await ui.EditReplyMarkup(messageId, Telegram.ListingButtons(fallbackUrl, itemId, watching: true, session.Settings.IsDutch));
+        await ui.AnswerCallbackQuery(callbackId, L("👀 Watching! Use /watchlist to manage.", "👀 Gevolgd! Beheer via /watchlist."));
     }
     private async Task SendWatchlistMenu(long? editMessageId = null)
     {
@@ -91,11 +91,11 @@ public partial class CommandHandler
                 "Tap <b>👀 Watch</b> under any listing, swipe-reply <code>watch 80</code>, or Share a listing straight from the Marktplaats app!";
             if (editMessageId.HasValue)
             {
-                await session.Telegram.EditMessage(editMessageId.Value, empty, HomeButtonMarkup(), parseMode: "HTML");
+                await ui.EditMessage(editMessageId.Value, empty, HomeButtonMarkup(), parseMode: "HTML");
             }
             else
             {
-                await session.Telegram.SendText(empty, HomeButtonMarkup(), parseMode: "HTML");
+                await ui.SendText(empty, HomeButtonMarkup(), parseMode: "HTML");
             }
 
             return;
@@ -126,11 +126,11 @@ public partial class CommandHandler
         string markup = Telegram.InlineKeyboard(rows);
         if (editMessageId.HasValue)
         {
-            await session.Telegram.EditMessage(editMessageId.Value, sb.ToString().TrimEnd(), markup, parseMode: "HTML");
+            await ui.EditMessage(editMessageId.Value, sb.ToString().TrimEnd(), markup, parseMode: "HTML");
         }
         else
         {
-            await session.Telegram.SendText(sb.ToString().TrimEnd(), markup, parseMode: "HTML");
+            await ui.SendText(sb.ToString().TrimEnd(), markup, parseMode: "HTML");
         }
     }
     private async Task SendStaleListings(int minDays)
@@ -138,7 +138,7 @@ public partial class CommandHandler
         var stale = session.History.FindStaleListings(session.SearchList, session.Blocklist, minDays, autoPrices: session.AutoPrices);
         if (stale.Count == 0)
         {
-            await session.Telegram.SendText(
+            await ui.SendText(
                 $"⏳ No stale listings found sitting unsold for {minDays}+ days just above your max prices yet.\n" +
                 "(This fills up as the bot tracks listings over 7+ days in history.txt.)",
                 HomeButtonMarkup());
@@ -161,6 +161,6 @@ public partial class CommandHandler
         }
 
         rows.Add(new[] { Telegram.CallbackButton("🏠 Menu", "menu:home") });
-        await session.Telegram.SendText(sb.ToString().TrimEnd(), Telegram.InlineKeyboard(rows), parseMode: "HTML");
+        await ui.SendText(sb.ToString().TrimEnd(), Telegram.InlineKeyboard(rows), parseMode: "HTML");
     }
 }

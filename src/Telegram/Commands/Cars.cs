@@ -109,11 +109,11 @@ public partial class CommandHandler
         string markup = Telegram.InlineKeyboard(rows);
         if (editMessageId.HasValue)
         {
-            await session.Telegram.EditMessage(editMessageId.Value, sb.ToString().TrimEnd(), markup, parseMode: "HTML");
+            await ui.EditMessage(editMessageId.Value, sb.ToString().TrimEnd(), markup, parseMode: "HTML");
         }
         else
         {
-            await session.Telegram.SendText(sb.ToString().TrimEnd(), markup, parseMode: "HTML");
+            await ui.SendText(sb.ToString().TrimEnd(), markup, parseMode: "HTML");
         }
     }
 
@@ -207,11 +207,11 @@ public partial class CommandHandler
         string markup = Telegram.InlineKeyboard(rows);
         if (editMessageId.HasValue)
         {
-            await session.Telegram.EditMessage(editMessageId.Value, sb.ToString(), markup, parseMode: "HTML");
+            await ui.EditMessage(editMessageId.Value, sb.ToString(), markup, parseMode: "HTML");
         }
         else
         {
-            await session.Telegram.SendText(sb.ToString(), markup, parseMode: "HTML");
+            await ui.SendText(sb.ToString(), markup, parseMode: "HTML");
         }
     }
 
@@ -249,11 +249,11 @@ public partial class CommandHandler
         string markup = Telegram.InlineKeyboard(rows);
         if (editMessageId.HasValue)
         {
-            await session.Telegram.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
+            await ui.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
         }
         else
         {
-            await session.Telegram.SendText(text, markup, parseMode: "HTML");
+            await ui.SendText(text, markup, parseMode: "HTML");
         }
     }
 
@@ -281,11 +281,11 @@ public partial class CommandHandler
         string markup = Telegram.InlineKeyboard(rows);
         if (editMessageId.HasValue)
         {
-            await session.Telegram.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
+            await ui.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
         }
         else
         {
-            await session.Telegram.SendText(text, markup, parseMode: "HTML");
+            await ui.SendText(text, markup, parseMode: "HTML");
         }
     }
 
@@ -314,11 +314,11 @@ public partial class CommandHandler
         string markup = Telegram.InlineKeyboard(rows);
         if (editMessageId.HasValue)
         {
-            await session.Telegram.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
+            await ui.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
         }
         else
         {
-            await session.Telegram.SendText(text, markup, parseMode: "HTML");
+            await ui.SendText(text, markup, parseMode: "HTML");
         }
     }
 
@@ -346,11 +346,11 @@ public partial class CommandHandler
         string markup = Telegram.InlineKeyboard(rows);
         if (editMessageId.HasValue)
         {
-            await session.Telegram.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
+            await ui.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
         }
         else
         {
-            await session.Telegram.SendText(text, markup, parseMode: "HTML");
+            await ui.SendText(text, markup, parseMode: "HTML");
         }
     }
 
@@ -379,11 +379,11 @@ public partial class CommandHandler
         string text = $"⛽ <b>{L("Pick fuel type:", "Kies brandstof:")}</b>";
         if (editMessageId.HasValue)
         {
-            await session.Telegram.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
+            await ui.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
         }
         else
         {
-            await session.Telegram.SendText(text, markup, parseMode: "HTML");
+            await ui.SendText(text, markup, parseMode: "HTML");
         }
     }
 
@@ -406,11 +406,11 @@ public partial class CommandHandler
         string text = $"⚙️ <b>{L("Pick gearbox:", "Kies transmissie:")}</b>";
         if (editMessageId.HasValue)
         {
-            await session.Telegram.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
+            await ui.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
         }
         else
         {
-            await session.Telegram.SendText(text, markup, parseMode: "HTML");
+            await ui.SendText(text, markup, parseMode: "HTML");
         }
     }
 
@@ -433,11 +433,11 @@ public partial class CommandHandler
         string markup = Telegram.InlineKeyboard(rows);
         if (editMessageId.HasValue)
         {
-            await session.Telegram.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
+            await ui.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
         }
         else
         {
-            await session.Telegram.SendText(text, markup, parseMode: "HTML");
+            await ui.SendText(text, markup, parseMode: "HTML");
         }
     }
 
@@ -463,11 +463,11 @@ public partial class CommandHandler
                       "• <b>Slow</b>: low-priority (saves budget)";
         if (editMessageId.HasValue)
         {
-            await session.Telegram.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
+            await ui.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
         }
         else
         {
-            await session.Telegram.SendText(text, markup, parseMode: "HTML");
+            await ui.SendText(text, markup, parseMode: "HTML");
         }
     }
 
@@ -535,7 +535,7 @@ public partial class CommandHandler
                 session.AutoPrices.RemoveOverride(removedKey);
             }
 
-            await RunWithCallbackAck(callbackId, () => session.Telegram.EditMessage(
+            await RunWithCallbackAck(callbackId, () => ui.EditMessage(
                 messageId,
                 $"🗑️ {L("Removed car search", "Auto-zoekopdracht verwijderd")}: <b>{Encode(existing.Query)}</b>.",
                 UndoMarkup("undo:search", "car:home", L("🚗 Back to Cars", "🚗 Terug naar Auto's")),
@@ -581,8 +581,8 @@ public partial class CommandHandler
             if (val == "custom")
             {
                 step = "car_brand";
-                await session.Telegram.AnswerCallbackQuery(callbackId);
-                await session.Telegram.SendText(L(
+                await ui.AnswerCallbackQuery(callbackId);
+                await ui.SendText(L(
                     "🚗 Type the car brand or model (e.g. <code>volkswagen golf</code> or <code>toyota aygo</code>). (or /cancel)",
                     "🚗 Typ het merk of model (bijv. <code>volkswagen golf</code> of <code>toyota aygo</code>). (of /cancel)"),
                     parseMode: "HTML");
@@ -613,8 +613,8 @@ public partial class CommandHandler
             if (parts[2] == "custom")
             {
                 step = "car_price";
-                await session.Telegram.AnswerCallbackQuery(callbackId);
-                await session.Telegram.SendText(L(
+                await ui.AnswerCallbackQuery(callbackId);
+                await ui.SendText(L(
                     "💶 Type max price in euros (e.g. <code>6500</code>). (or /cancel)",
                     "💶 Typ de maximale prijs in euro's (bijv. <code>6500</code>). (of /cancel)"),
                     parseMode: "HTML");
@@ -645,8 +645,8 @@ public partial class CommandHandler
             if (parts[2] == "custom")
             {
                 step = "car_km";
-                await session.Telegram.AnswerCallbackQuery(callbackId);
-                await session.Telegram.SendText(L(
+                await ui.AnswerCallbackQuery(callbackId);
+                await ui.SendText(L(
                     "🛣️ Type max mileage in km (e.g. <code>160000</code> or <code>0</code> for any). (or /cancel)",
                     "🛣️ Typ maximale km-stand (bijv. <code>160000</code> of <code>0</code> voor geen limiet). (of /cancel)"),
                     parseMode: "HTML");
@@ -674,8 +674,8 @@ public partial class CommandHandler
             if (parts[2] == "custom")
             {
                 step = "car_year";
-                await session.Telegram.AnswerCallbackQuery(callbackId);
-                await session.Telegram.SendText(L(
+                await ui.AnswerCallbackQuery(callbackId);
+                await ui.SendText(L(
                     "📅 Type minimum build year (e.g. <code>2014</code> or <code>0</code> for any). (or /cancel)",
                     "📅 Typ minimaal bouwjaar (bijv. <code>2014</code> of <code>0</code> voor elk jaar). (of /cancel)"),
                     parseMode: "HTML");
@@ -796,11 +796,11 @@ public partial class CommandHandler
                     Telegram.CallbackButton("🏠 Menu", "menu:home")
                 }
             });
-            await RunWithCallbackAck(callbackId, () => session.Telegram.EditMessage(messageId, htmlMsg, markup, parseMode: "HTML"), "Saved!");
+            await RunWithCallbackAck(callbackId, () => ui.EditMessage(messageId, htmlMsg, markup, parseMode: "HTML"), "Saved!");
             return;
         }
 
-        await session.Telegram.AnswerCallbackQuery(callbackId);
+        await ui.AnswerCallbackQuery(callbackId);
     }
 
     private async Task<bool> TryHandleCarStepInput(string text)
@@ -814,7 +814,7 @@ public partial class CommandHandler
         if (active == null)
         {
             step = "";
-            await session.Telegram.SendText("⚠️ Car editor expired. Send /cars to open it again.");
+            await ui.SendText("⚠️ Car editor expired. Send /cars to open it again.");
             return true;
         }
 
@@ -823,7 +823,7 @@ public partial class CommandHandler
             string clean = text.Trim();
             if (clean == "" || clean.Contains(';') || clean.Contains('|'))
             {
-                await session.Telegram.SendText("❌ Send a valid car brand/model without ';' or '|', e.g. <code>volkswagen golf</code>. (or /cancel)", parseMode: "HTML");
+                await ui.SendText("❌ Send a valid car brand/model without ';' or '|', e.g. <code>volkswagen golf</code>. (or /cancel)", parseMode: "HTML");
                 return true;
             }
 
@@ -845,7 +845,7 @@ public partial class CommandHandler
         {
             if (!TryParseEuro(text, out double parsedPrice) || parsedPrice < 0 || parsedPrice > 1_000_000)
             {
-                await session.Telegram.SendText("❌ Send a whole euro amount like <code>6500</code>. (or /cancel)", parseMode: "HTML");
+                await ui.SendText("❌ Send a whole euro amount like <code>6500</code>. (or /cancel)", parseMode: "HTML");
                 return true;
             }
 
@@ -871,7 +871,7 @@ public partial class CommandHandler
             }
             else if (!int.TryParse(clean, out km) || km < 0 || km > 2_000_000)
             {
-                await session.Telegram.SendText("❌ Send a number like <code>160000</code> (or <code>160k</code>, max 2.000.000, or <code>0</code> for any). (or /cancel)", parseMode: "HTML");
+                await ui.SendText("❌ Send a number like <code>160000</code> (or <code>160k</code>, max 2.000.000, or <code>0</code> for any). (or /cancel)", parseMode: "HTML");
                 return true;
             }
 
@@ -887,7 +887,7 @@ public partial class CommandHandler
             string clean = text.Trim().TrimEnd('+');
             if (!int.TryParse(clean, out int yr) || (yr != 0 && (yr < 1950 || yr > 2035)))
             {
-                await session.Telegram.SendText("❌ Send a year between 1950 and 2035 (or <code>0</code> for any). (or /cancel)", parseMode: "HTML");
+                await ui.SendText("❌ Send a year between 1950 and 2035 (or <code>0</code> for any). (or /cancel)", parseMode: "HTML");
                 return true;
             }
 

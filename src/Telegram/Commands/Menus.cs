@@ -20,6 +20,7 @@ public partial class CommandHandler
         new { command = "searchstats", description = "Silent searches (14d+) with delete buttons" },
         new { command = "tuneup", description = "Run weekly report & tune-up suggestions" },
         new { command = "cars", description = "Car search settings (brand, price, km, fuel, APK/NAP)" },
+        new { command = "discord", description = "Configure Discord webhook alerts & channels" },
         new { command = "settings", description = "Settings, language, filters" },
         new { command = "pause", description = "Pause or snooze notifications" },
         new { command = "export", description = "Export recent event logs as .zip (owner)" },
@@ -44,10 +45,10 @@ public partial class CommandHandler
                     await SendStaleListings(7);
                     break;
                 case "today":
-                    await session.Telegram.EditMessage(messageId, session.Digest.BuildTodaySummaryHtml(), HomeButtonMarkup(), parseMode: "HTML");
+                    await ui.EditMessage(messageId, session.Digest.BuildTodaySummaryHtml(), HomeButtonMarkup(), parseMode: "HTML");
                     break;
                 case "stats":
-                    await session.Telegram.EditMessage(messageId, session.Stats.BuildReport(session.SearchList.GetKeysSnapshot()), HomeButtonMarkup());
+                    await ui.EditMessage(messageId, session.Stats.BuildReport(session.SearchList.GetKeysSnapshot()), HomeButtonMarkup());
                     break;
                 case "packs":
                     await SendStarterPacksMenu(messageId);
@@ -76,7 +77,7 @@ public partial class CommandHandler
                 case "tuneup":
                     if (Interlocked.CompareExchange(ref tuneUpRunning, 1, 0) != 0)
                     {
-                        await session.Telegram.SendText("⏳ Tune-up is already running, please wait...");
+                        await ui.SendText("⏳ Tune-up is already running, please wait...");
                         break;
                     }
                     _ = Task.Run(async () =>
@@ -84,7 +85,7 @@ public partial class CommandHandler
                         try
                         {
                             var (tuHtml, tuMarkup) = await session.TuneUp.BuildSundayTuneUpAsync(session, markWeekSent: false);
-                            await session.Telegram.SendText(tuHtml, tuMarkup, parseMode: "HTML");
+                            await ui.SendText(tuHtml, tuMarkup, parseMode: "HTML");
                         }
                         catch (Exception ex)
                         {
@@ -100,7 +101,7 @@ public partial class CommandHandler
                     await SendUsersMenu(messageId);
                     break;
                 case "logs" when session.IsOwner:
-                    await session.Telegram.EditMessage(messageId, BotLog.GetRecent(25), HomeButtonMarkup());
+                    await ui.EditMessage(messageId, BotLog.GetRecent(25), HomeButtonMarkup());
                     break;
             }
         });
@@ -112,8 +113,8 @@ public partial class CommandHandler
             SearchRule restore = lastDeletedRule;
             lastDeletedRule = null;
             string res = session.SearchList.AddRule(restore);
-            await session.Telegram.AnswerCallbackQuery(callbackId, "Restored!");
-            await session.Telegram.EditMessage(messageId, $"↩️ {res}", HomeButtonMarkup());
+            await ui.AnswerCallbackQuery(callbackId, "Restored!");
+            await ui.EditMessage(messageId, $"↩️ {res}", HomeButtonMarkup());
         }
         else if (kind == "flip" && lastDeletedFlip != null)
         {
@@ -125,7 +126,7 @@ public partial class CommandHandler
             {
                 session.AdjustBudget(reapplyDelta);
             }
-            await session.Telegram.AnswerCallbackQuery(callbackId, "Restored!");
+            await ui.AnswerCallbackQuery(callbackId, "Restored!");
             await SendFlipsMenu(messageId);
         }
         else if (kind == "watch" && lastDeletedWatch != null)
@@ -133,20 +134,20 @@ public partial class CommandHandler
             WatchItem restore = lastDeletedWatch;
             lastDeletedWatch = null;
             session.Watchlist.AddOrUpdate(restore);
-            await session.Telegram.AnswerCallbackQuery(callbackId, "Restored!");
+            await ui.AnswerCallbackQuery(callbackId, "Restored!");
             await SendWatchlistMenu(messageId);
         }
         else
         {
-            await session.Telegram.AnswerCallbackQuery(callbackId, "Nothing to undo");
+            await ui.AnswerCallbackQuery(callbackId, "Nothing to undo");
         }
     }
     private async Task HandleStarterPackCallback(string callbackId, long messageId, string packId)
     {
         if (packId == "empty")
         {
-            await session.Telegram.AnswerCallbackQuery(callbackId, "Starting empty");
-            await session.Telegram.EditMessage(
+            await ui.AnswerCallbackQuery(callbackId, "Starting empty");
+            await ui.EditMessage(
                 messageId,
                 L("✅ Ready! Send /add, paste a Marktplaats URL, or open /menu anytime.",
                   "✅ Klaar! Stuur /add, plak een Marktplaats link, of open /menu."),
@@ -172,8 +173,8 @@ public partial class CommandHandler
                 }
             }
 
-            await session.Telegram.AnswerCallbackQuery(callbackId, $"Added {added} searches!");
-            await session.Telegram.EditMessage(
+            await ui.AnswerCallbackQuery(callbackId, $"Added {added} searches!");
+            await ui.EditMessage(
                 messageId,
                 $"🎁 Added <b>{added}</b> searches from <b>{Encode(pack.Title)}</b>! ({session.SearchList.Count} total)\nYou can tweak any price in /list.",
                 Telegram.InlineKeyboard(new[]
@@ -189,14 +190,14 @@ public partial class CommandHandler
         }
         else
         {
-            await session.Telegram.AnswerCallbackQuery(callbackId);
+            await ui.AnswerCallbackQuery(callbackId);
             return;
         }
 
         if (pendingOnboardingTour)
         {
             pendingOnboardingTour = false;
-            await session.Telegram.SendText(
+            await ui.SendText(
                 "Here's what a listing looks like:\n" +
                 "• <b>Great deal</b> = well under the typical price\n" +
                 "• <b>Watch</b> = tap to track price drops and bids\n" +
@@ -282,11 +283,11 @@ public partial class CommandHandler
         string markup = Telegram.InlineKeyboard(rows);
         if (editMessageId.HasValue)
         {
-            await session.Telegram.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
+            await ui.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
         }
         else
         {
-            await session.Telegram.SendText(text, markup, parseMode: "HTML");
+            await ui.SendText(text, markup, parseMode: "HTML");
         }
     }
     private async Task SendStarterPacksMenu(long? editMessageId = null)
@@ -316,11 +317,11 @@ public partial class CommandHandler
 
         if (editMessageId.HasValue)
         {
-            await session.Telegram.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
+            await ui.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
         }
         else
         {
-            await session.Telegram.SendText(text, markup, parseMode: "HTML");
+            await ui.SendText(text, markup, parseMode: "HTML");
         }
     }
     private string BuildHelpText()
@@ -340,7 +341,7 @@ public partial class CommandHandler
             "• Send a <code>.zip</code> backup or <code>searches.txt</code> to restore\n\n" +
             "<b>All commands</b>\n" +
             "/menu · /add · /list · /find · /cars · /price · /watchlist · /stale · /stats · /searchstats\n" +
-            "/settings · /ai · /block · /profit · /budget · /tuneup · /today · /backup\n" +
+            "/settings · /discord · /ai · /block · /profit · /budget · /tuneup · /today · /backup\n" +
             "/pause · /snooze 2h · /resume · /status · /test\n" +
             ownerExtra;
     }

@@ -17,7 +17,7 @@ public partial class CommandHandler
         string lowerName = fileName.Trim().ToLowerInvariant();
         if (!lowerName.EndsWith(".zip") && lowerName != "searches.txt")
         {
-            await session.Telegram.SendText(
+            await ui.SendText(
                 L("ℹ️ Send a <code>marktplaats-backup-*.zip</code> or <code>searches.txt</code> file to restore it.",
                   "ℹ️ Stuur een <code>marktplaats-backup-*.zip</code> of <code>searches.txt</code> bestand om te herstellen."),
                 parseMode: "HTML");
@@ -26,10 +26,10 @@ public partial class CommandHandler
 
         try
         {
-            byte[]? bytes = await session.Telegram.DownloadFileAsync(fileId);
+            byte[]? bytes = await ui.DownloadFileAsync(fileId);
             if (bytes == null || bytes.Length == 0)
             {
-                await session.Telegram.SendText("❌ Couldn't download that file from Telegram.");
+                await ui.SendText("❌ Couldn't download that file from Telegram.");
                 return;
             }
 
@@ -39,7 +39,7 @@ public partial class CommandHandler
                 string err = SearchList.ValidateContent(content);
                 if (err != "")
                 {
-                    await session.Telegram.SendText($"❌ Invalid searches.txt:\n{err}\n\nKept your previous searches.");
+                    await ui.SendText($"❌ Invalid searches.txt:\n{err}\n\nKept your previous searches.");
                     return;
                 }
 
@@ -61,7 +61,7 @@ public partial class CommandHandler
                     }
                 }
 
-                await session.Telegram.SendText(
+                await ui.SendText(
                     $"✅ Restored <b>searches.txt</b> ({session.SearchList.Count} searches loaded)!",
                     Telegram.InlineKeyboard(new[] { new[] { Telegram.CallbackButton("🏠 Menu", "menu:home") } }),
                     parseMode: "HTML");
@@ -75,19 +75,19 @@ public partial class CommandHandler
                     reloadHints();
                 }
 
-                await session.Telegram.SendText(
+                await ui.SendText(
                     $"✅ <b>Backup restored!</b>\nRestored files: <code>{Encode(string.Join(", ", restored))}</code>\n🔎 {session.SearchList.Count} searches active.",
                     Telegram.InlineKeyboard(new[] { new[] { Telegram.CallbackButton("🏠 Menu", "menu:home") } }),
                     parseMode: "HTML");
             }
             else
             {
-                await session.Telegram.SendText("❌ " + zipError);
+                await ui.SendText("❌ " + zipError);
             }
         }
         catch (Exception ex)
         {
-            await session.Telegram.SendText($"❌ Restore failed: {ex.Message}");
+            await ui.SendText($"❌ Restore failed: {ex.Message}");
         }
     }
     private async Task HandleSettingsCallback(string callbackId, long messageId, string settingAction)
@@ -96,121 +96,128 @@ public partial class CommandHandler
         {
             session.Settings.Language = session.Settings.IsDutch ? "en" : "nl";
             session.Settings.Save();
-            await session.Telegram.AnswerCallbackQuery(callbackId, session.Settings.IsDutch ? "Taal: Nederlands 🇳🇱" : "Language: English 🇬🇧");
+            await ui.AnswerCallbackQuery(callbackId, session.Settings.IsDutch ? "Taal: Nederlands 🇳🇱" : "Language: English 🇬🇧");
             await SendSettingsMenu(messageId);
         }
         else if (settingAction == "postcode")
         {
             step = "set_postcode";
-            await session.Telegram.AnswerCallbackQuery(callbackId);
-            await session.Telegram.SendText($"📍 Send your new Dutch postcode (currently {session.Postcode}), like 1234AB. (or /cancel)");
+            await ui.AnswerCallbackQuery(callbackId);
+            await ui.SendText($"📍 Send your new Dutch postcode (currently {session.Postcode}), like 1234AB. (or /cancel)");
         }
         else if (settingAction == "km")
         {
             step = "set_km";
-            await session.Telegram.AnswerCallbackQuery(callbackId);
-            await session.Telegram.SendText($"🚗 Send your max pickup distance in km (currently {session.PickupKm} km, 0 = shipping only). (or /cancel)");
+            await ui.AnswerCallbackQuery(callbackId);
+            await ui.SendText($"🚗 Send your max pickup distance in km (currently {session.PickupKm} km, 0 = shipping only). (or /cancel)");
         }
         else if (settingAction == "night_toggle")
         {
             session.Settings.QuietNightsEnabled = !session.Settings.QuietNightsEnabled;
             session.Settings.Save();
-            await session.Telegram.AnswerCallbackQuery(callbackId, session.Settings.QuietNightsEnabled ? "Quiet nights ON" : "Quiet nights OFF");
+            await ui.AnswerCallbackQuery(callbackId, session.Settings.QuietNightsEnabled ? "Quiet nights ON" : "Quiet nights OFF");
             await SendSettingsMenu(messageId);
         }
         else if (settingAction == "night_hours")
         {
             step = "set_night_hours";
-            await session.Telegram.AnswerCallbackQuery(callbackId);
-            await session.Telegram.SendText("🕐 Send quiet night hours as <code>start-end</code>, e.g. <code>23-7</code> or <code>22-8</code>. (or /cancel)", parseMode: "HTML");
+            await ui.AnswerCallbackQuery(callbackId);
+            await ui.SendText("🕐 Send quiet night hours as <code>start-end</code>, e.g. <code>23-7</code> or <code>22-8</code>. (or /cancel)", parseMode: "HTML");
         }
         else if (settingAction == "biz")
         {
             session.Settings.SkipLikelyBusinesses = !session.Settings.SkipLikelyBusinesses;
             session.Settings.Save();
-            await session.Telegram.AnswerCallbackQuery(callbackId, session.Settings.SkipLikelyBusinesses ? "Skipping likely businesses" : "Showing likely businesses");
+            await ui.AnswerCallbackQuery(callbackId, session.Settings.SkipLikelyBusinesses ? "Skipping likely businesses" : "Showing likely businesses");
             await SendSettingsMenu(messageId);
         }
         else if (settingAction == "descprice")
         {
             session.Settings.SkipHighDescriptionPrice = !session.Settings.SkipHighDescriptionPrice;
             session.Settings.Save();
-            await session.Telegram.AnswerCallbackQuery(callbackId, session.Settings.SkipHighDescriptionPrice ? "Skipping high desc. prices" : "Showing all desc. prices");
+            await ui.AnswerCallbackQuery(callbackId, session.Settings.SkipHighDescriptionPrice ? "Skipping high desc. prices" : "Showing all desc. prices");
             await SendSettingsMenu(messageId);
         }
         else if (settingAction == "digest")
         {
             session.Settings.MorningDigestEnabled = !session.Settings.MorningDigestEnabled;
             session.Settings.Save();
-            await session.Telegram.AnswerCallbackQuery(callbackId, session.Settings.MorningDigestEnabled ? "Morning digest ON" : "Morning digest OFF");
+            await ui.AnswerCallbackQuery(callbackId, session.Settings.MorningDigestEnabled ? "Morning digest ON" : "Morning digest OFF");
             await SendSettingsMenu(messageId);
         }
         else if (settingAction == "fastcat")
         {
             session.Settings.FastCategoryMode = !session.Settings.FastCategoryMode;
             session.Settings.Save();
-            await session.Telegram.AnswerCallbackQuery(callbackId, session.Settings.FastCategoryMode ? "Fast 35s category mode ON" : "Fast category mode OFF");
+            await ui.AnswerCallbackQuery(callbackId, session.Settings.FastCategoryMode ? "Fast 35s category mode ON" : "Fast category mode OFF");
             await SendSettingsMenu(messageId);
         }
         else if (settingAction == "tweakers")
         {
             session.Settings.EnableTweakers = !session.Settings.EnableTweakers;
             session.Settings.Save();
-            await session.Telegram.AnswerCallbackQuery(callbackId, session.Settings.EnableTweakers ? "Tweakers V&A ON" : "Tweakers V&A OFF");
+            await ui.AnswerCallbackQuery(callbackId, session.Settings.EnableTweakers ? "Tweakers V&A ON" : "Tweakers V&A OFF");
             await SendSettingsMenu(messageId);
         }
         else if (settingAction == "2dehands")
         {
             session.Settings.EnableTweedehands = !session.Settings.EnableTweedehands;
             session.Settings.Save();
-            await session.Telegram.AnswerCallbackQuery(callbackId, session.Settings.EnableTweedehands ? "2dehands.be ON" : "2dehands.be OFF");
+            await ui.AnswerCallbackQuery(callbackId, session.Settings.EnableTweedehands ? "2dehands.be ON" : "2dehands.be OFF");
             await SendSettingsMenu(messageId);
         }
         else if (settingAction == "coolblue")
         {
             session.Settings.EnableCoolblue = !session.Settings.EnableCoolblue;
             session.Settings.Save();
-            await session.Telegram.AnswerCallbackQuery(callbackId, session.Settings.EnableCoolblue ? "Coolblue Tweedekans ON" : "Coolblue Tweedekans OFF");
+            await ui.AnswerCallbackQuery(callbackId, session.Settings.EnableCoolblue ? "Coolblue Tweedekans ON" : "Coolblue Tweedekans OFF");
             await SendSettingsMenu(messageId);
         }
         else if (settingAction == "vinted")
         {
             session.Settings.EnableVinted = !session.Settings.EnableVinted;
             session.Settings.Save();
-            await session.Telegram.AnswerCallbackQuery(callbackId, session.Settings.EnableVinted ? "Vinted ON" : "Vinted OFF");
+            await ui.AnswerCallbackQuery(callbackId, session.Settings.EnableVinted ? "Vinted ON" : "Vinted OFF");
             await SendSettingsMenu(messageId);
         }
         else if (settingAction == "vinted_nlbe")
         {
             session.Settings.VintedNlBeOnly = !session.Settings.VintedNlBeOnly;
             session.Settings.Save();
-            await session.Telegram.AnswerCallbackQuery(callbackId, session.Settings.VintedNlBeOnly ? "Vinted NL/BE only ON" : "Vinted all EU");
+            await ui.AnswerCallbackQuery(callbackId, session.Settings.VintedNlBeOnly ? "Vinted NL/BE only ON" : "Vinted all EU");
             await SendSettingsMenu(messageId);
         }
         else if (settingAction == "ebay")
         {
             session.Settings.EnableEbay = !session.Settings.EnableEbay;
             session.Settings.Save();
-            await session.Telegram.AnswerCallbackQuery(callbackId, session.Settings.EnableEbay ? "eBay.de ON" : "eBay.de OFF");
+            await ui.AnswerCallbackQuery(callbackId, session.Settings.EnableEbay ? "eBay.de ON" : "eBay.de OFF");
             await SendSettingsMenu(messageId);
         }
         else if (settingAction == "autoprice")
         {
             session.Settings.AutoApplyPrices = !session.Settings.AutoApplyPrices;
             session.Settings.Save();
-            await session.Telegram.AnswerCallbackQuery(callbackId, session.Settings.AutoApplyPrices ? "Auto-apply prices ON" : "Suggest-only prices");
+            await ui.AnswerCallbackQuery(callbackId, session.Settings.AutoApplyPrices ? "Auto-apply prices ON" : "Suggest-only prices");
             await SendSettingsMenu(messageId);
+        }
+        else if (settingAction == "minsaving")
+        {
+            step = "set_min_saving";
+            await ui.AnswerCallbackQuery(callbackId);
+            await ui.SendText(
+                $"💶 Send the max minimum saving in euros for catalog deals (currently €{session.Settings.MinSavingEuros}, default €40; automatically scales to 25% of normal price down to €15 for cheaper items, 0 = off; defect searches exempt; override per search with minsave=N). (or /cancel)");
         }
         else
         {
-            await session.Telegram.AnswerCallbackQuery(callbackId);
+            await ui.AnswerCallbackQuery(callbackId);
         }
     }
     private async Task SendBackupZip()
     {
         byte[] zipBytes = session.CreateBackupZip();
         string fileName = $"marktplaats-backup-{DateTime.Now:yyyy-MM-dd}.zip";
-        await session.Telegram.SendDocument(
+        await ui.SendDocument(
             zipBytes,
             fileName,
             L("📦 Backup (no secrets). Send this .zip back here anytime to restore.",
@@ -224,7 +231,7 @@ public partial class CommandHandler
         {
             byte[] zipBytes = File.ReadAllBytes(zipPath);
             string fileName = $"events-last-{days}d-{DateTime.Now:yyyy-MM-dd}.zip";
-            await session.Telegram.SendDocument(
+            await ui.SendDocument(
                 zipBytes,
                 fileName,
                 $"📊 Event logs for the last {days} day(s) (JSONL, user IDs hashed).");
@@ -255,6 +262,8 @@ public partial class CommandHandler
             $"🔧 Tweakers V&amp;A: <b>{(s.EnableTweakers ? "ON" : "OFF")}</b> · 🇧🇪 2dehands: <b>{(s.EnableTweedehands ? "ON" : "OFF")}</b>\n" +
             $"🔵 Coolblue: <b>{(s.EnableCoolblue ? "ON" : "OFF")}</b> · 🛍️ Vinted: <b>{(s.EnableVinted ? "ON" : "OFF")}</b> {(s.VintedNlBeOnly ? "(NL/BE)" : "(EU)")}\n" +
             $"🇩🇪 eBay.de: <b>{(s.EnableEbay ? "ON" : "OFF")}</b> · 💶 Auto-prices: <b>{(s.AutoApplyPrices ? "AUTO" : "Suggest")}</b>\n" +
+            $"💰 {L("Min saving (catalog)", "Min besparing (catalogus)")}: <b>{(s.MinSavingEuros > 0 ? $"€{s.MinSavingEuros}" : "OFF")}</b>\n" +
+            $"📣 {L("Alert channels", "Meldingen via")}: <b>{Encode(session.FormatActiveChannels())}</b> (/discord)\n" +
             $"☀️ {L("Morning digest", "Ochtendoverzicht")}: <b>{digestText}</b>";
 
         string markup = Telegram.InlineKeyboard(new[]
@@ -294,7 +303,11 @@ public partial class CommandHandler
             },
             new[]
             {
-                Telegram.CallbackButton(s.MorningDigestEnabled ? "☀️ Digest: ON" : "☀️ Digest: OFF", "set:digest"),
+                Telegram.CallbackButton($"💰 Min saving: {(s.MinSavingEuros > 0 ? $"€{s.MinSavingEuros}" : "OFF")}", "set:minsaving"),
+                Telegram.CallbackButton(s.MorningDigestEnabled ? "☀️ Digest: ON" : "☀️ Digest: OFF", "set:digest")
+            },
+            new[]
+            {
                 Telegram.CallbackButton(L("🚗 Car settings", "🚗 Auto's"), "menu:cars"),
                 Telegram.CallbackButton("🏠 Menu", "menu:home")
             }
@@ -302,11 +315,11 @@ public partial class CommandHandler
 
         if (editMessageId.HasValue)
         {
-            await session.Telegram.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
+            await ui.EditMessage(editMessageId.Value, text, markup, parseMode: "HTML");
         }
         else
         {
-            await session.Telegram.SendText(text, markup, parseMode: "HTML");
+            await ui.SendText(text, markup, parseMode: "HTML");
         }
     }
     private async Task SendUsersMenu(long? editMessageId = null)
@@ -318,7 +331,7 @@ public partial class CommandHandler
         foreach (UserSession u in userManager.AllUsers)
         {
             string role = u.IsOwner ? "👑 Owner" : "👤 Member";
-            sb.AppendLine($"• {role}: <b>{Encode(u.Name)}</b> — {u.SearchList.Count} searches, {Encode(u.Postcode)} ({u.PickupKm} km)");
+            sb.AppendLine($"• {role}: <b>{Encode(u.Name)}</b> — {u.SearchList.Count} searches, {Encode(u.Postcode)} ({u.PickupKm} km) · {Encode(u.FormatActiveChannels())}");
             if (!u.IsOwner)
             {
                 rows.Add(new[] { Telegram.CallbackButton($"🗑️ Remove {u.Name}", $"usr:del:{u.ChatId}") });
@@ -331,11 +344,11 @@ public partial class CommandHandler
 
         if (editMessageId.HasValue)
         {
-            await session.Telegram.EditMessage(editMessageId.Value, sb.ToString(), markup, parseMode: "HTML");
+            await ui.EditMessage(editMessageId.Value, sb.ToString(), markup, parseMode: "HTML");
         }
         else
         {
-            await session.Telegram.SendText(sb.ToString(), markup, parseMode: "HTML");
+            await ui.SendText(sb.ToString(), markup, parseMode: "HTML");
         }
     }
 }
