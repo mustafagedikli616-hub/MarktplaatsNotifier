@@ -162,7 +162,7 @@ public static class VariantClassifier
             return new VariantInfo("switch-std", "Switch v1/v2", "switch", StrictIsolation: true);
         }
 
-        // 3. PlayStation 5 (Pro vs Digital vs Disc)
+        // 3. PlayStation 5 (Pro vs Slim Digital vs Slim Disc vs Slim vs Digital vs Disc)
         if (!queryIsControllerOrGame &&
             (tLower.Contains("ps5", StringComparison.Ordinal) || tLower.Contains("playstation 5", StringComparison.Ordinal) ||
              qLower.Contains("ps5", StringComparison.Ordinal) || qLower.Contains("playstation 5", StringComparison.Ordinal)))
@@ -171,25 +171,39 @@ public static class VariantClassifier
             {
                 return new VariantInfo("ps5-pro", "PS5 Pro", "ps5", StrictIsolation: true);
             }
-            if (HasUnnegatedWord(tLower, "digital") || HasUnnegatedWord(tLower, "digitaal") || tLower.Contains("zonder disc", StringComparison.Ordinal))
-            {
-                return new VariantInfo("ps5-digital", "PS5 Digital", "ps5", StrictIsolation: true);
-            }
-            if (HasUnnegatedWord(tLower, "disc") || HasUnnegatedWord(tLower, "disk") || HasUnnegatedWord(tLower, "bluray") || tLower.Contains("blu-ray", StringComparison.Ordinal))
-            {
-                return new VariantInfo("ps5-disc", "PS5 Disc", "ps5", StrictIsolation: true);
-            }
-            if (descShort != "")
+
+            bool isSlim = HasUnnegatedWord(tLower, "slim") ||
+                          (descShort != "" && HasUnnegatedWord(descShort, "slim"));
+            bool isDigital = HasUnnegatedWord(tLower, "digital") ||
+                             HasUnnegatedWord(tLower, "digitaal") ||
+                             tLower.Contains("zonder disc", StringComparison.Ordinal);
+            bool isDisc = !isDigital &&
+                          (HasUnnegatedWord(tLower, "disc") ||
+                           HasUnnegatedWord(tLower, "disk") ||
+                           HasUnnegatedWord(tLower, "bluray") ||
+                           tLower.Contains("blu-ray", StringComparison.Ordinal));
+
+            if (!isDigital && !isDisc && descShort != "")
             {
                 if (HasUnnegatedWord(descShort, "digital") || HasUnnegatedWord(descShort, "digitaal"))
                 {
-                    return new VariantInfo("ps5-digital", "PS5 Digital", "ps5", StrictIsolation: true);
+                    isDigital = true;
                 }
-                if (HasUnnegatedWord(descShort, "disc") || HasUnnegatedWord(descShort, "disk"))
+                else if (HasUnnegatedWord(descShort, "disc") || HasUnnegatedWord(descShort, "disk"))
                 {
-                    return new VariantInfo("ps5-disc", "PS5 Disc", "ps5", StrictIsolation: true);
+                    isDisc = true;
                 }
             }
+
+            if (isSlim)
+            {
+                if (isDigital) return new VariantInfo("ps5-slim-digital", "PS5 Slim Digital", "ps5", StrictIsolation: true);
+                if (isDisc) return new VariantInfo("ps5-slim-disc", "PS5 Slim Disc", "ps5", StrictIsolation: true);
+                return new VariantInfo("ps5-slim", "PS5 Slim", "ps5", StrictIsolation: true);
+            }
+
+            if (isDigital) return new VariantInfo("ps5-digital", "PS5 Digital", "ps5", StrictIsolation: true);
+            if (isDisc) return new VariantInfo("ps5-disc", "PS5 Disc", "ps5", StrictIsolation: true);
             return new VariantInfo("ps5-base", "PS5", "ps5", StrictIsolation: false);
         }
 
@@ -335,6 +349,68 @@ public static class VariantClassifier
         string fallback = System.Globalization.CultureInfo.InvariantCulture.TextInfo
             .ToTitleCase(key.Replace('-', ' '));
         return (fallback, strict);
+    }
+
+    private static readonly Regex SealedOrNewRegex = new Regex(
+        @"\b(?:nieuw\s+in\s+(?:de\s+)?doos|nieuwe?\s+in\s+doos|nid|bnib|nib|sealed|geseald|gesealde|ongeopend|ongeopende|fabrieksnieuw|splinternieuw|ongebruikt\s+in\s+doos|niet\s+geopend|nog\s+in\s+(?:de\s+)?seal|in\s+seal|nog\s+geseald)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex UsedOverrideRegex = new Regex(
+        @"\b(?:zo\s+goed\s+als\s+nieuw|z\.?g\.?a\.?n\.?|als\s+nieuw|gebruikt|gebruikte|tweedehands|defect|defecte|kapot|kapotte|onderdelen|for\s+parts)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex QueryWantsNewRegex = new Regex(
+        @"\b(?:nieuw|nieuwe|sealed|geseald|bnib|ongeopend|splinternieuw|fabrieksnieuw)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    public const string ConditionUsed = "used";
+    public const string ConditionNew = "new";
+
+    // Splits listings into "new" (brand-new / sealed / BNIB) vs "used" so sealed/retail listings
+    // never inflate used market medians (e.g. sealed PS5 Digital mixing with used PS5 Digital).
+    public static string ClassifyConditionBand(string? condition, string? title = "", string? description = "")
+    {
+        string cond = (condition ?? "").Trim().ToLowerInvariant();
+        string tLower = (title ?? "").ToLowerInvariant();
+        string dLower = string.IsNullOrWhiteSpace(description)
+            ? ""
+            : (description.Length > 300 ? description.Substring(0, 300) : description).ToLowerInvariant();
+
+        if (UsedOverrideRegex.IsMatch(tLower))
+        {
+            return ConditionUsed;
+        }
+
+        if (FindUnnegatedMatch(tLower, SealedOrNewRegex) != null)
+        {
+            return ConditionNew;
+        }
+
+        if (cond is "nieuw" or "new" or "brand new")
+        {
+            if (dLower != "" && UsedOverrideRegex.IsMatch(dLower))
+            {
+                return ConditionUsed;
+            }
+            return ConditionNew;
+        }
+
+        if (cond is "niet werkend" or "gebruikt" or "used" or "refurbished" or "zo goed als nieuw")
+        {
+            return ConditionUsed;
+        }
+
+        if (dLower != "" && !UsedOverrideRegex.IsMatch(dLower) && FindUnnegatedMatch(dLower, SealedOrNewRegex) != null)
+        {
+            return ConditionNew;
+        }
+
+        return ConditionUsed;
+    }
+
+    public static bool QueryWantsNewCondition(string? query)
+    {
+        return !string.IsNullOrWhiteSpace(query) && QueryWantsNewRegex.IsMatch(query);
     }
 
     public static bool IsAmbiguousKey(string key) =>

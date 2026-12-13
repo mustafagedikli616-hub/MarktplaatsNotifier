@@ -1973,7 +1973,7 @@ try
         vM1ProLaptop?.Key == "mac-pro-m1" && vM1ProLaptop.Label == "MacBook Pro M1" &&
         vM1ProChip?.Key == "mac-pro-m1-pro" && vM1ProChip.Label == "MacBook Pro M1 Pro" &&
         vSwitchOled?.Key == "switch-oled" && vSwitchLite?.Key == "switch-lite" && vSwitchNegOled?.Key == "switch-std" &&
-        vPs5Digital?.Key == "ps5-digital" && vPs5ProNeg?.Key == "ps5-disc" &&
+        vPs5Digital?.Key == "ps5-digital" && vPs5ProNeg?.Key == "ps5-slim-disc" &&
         vRtx4070?.Key == "gpu-rtx-4070" && vRtx4070TiS?.Key == "gpu-rtx-4070-ti-super" &&
         vRam32?.Key == "ram-ddr5-32gb");
 
@@ -2181,6 +2181,447 @@ try
         !Filters.IsSuperDeal(ebayAuctionRam, ramAucRule) &&
         !aucRendered.Contains("Great deal") &&
         mpLinkKeep == "https://www.marktplaats.nl/v/computers/m2189123456");
+
+    Console.WriteLine("\n=== 23. 11-Item Speed, Quota, Multi-User, Metrics & Pool-Split Suite ===");
+
+    // 23.1 Item 1: Firehose overflow catch-up page (2 fake pages, page 2 matching ad alerted, DAGTOPPERs skipped, shifted dupes deduped, CatchUpIncomplete accurate, watermark updated ONLY after all pages)
+    List<int> fetchedOffsets = new List<int>();
+    List<(string Id, int Page)> alertedFromCatchUp = new List<(string, int)>();
+    Dictionary<string, int> handledCountsById = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+    FirehoseCatchUpSummary cuSummary = await SearchScheduler.RunFirehoseWithCatchUpAsync(
+        fetchPageAsync: offset =>
+        {
+            fetchedOffsets.Add(offset);
+            if (offset == 0)
+            {
+                // Page 1: 2 old DAGTOPPERs (must be skipped!) + 6 new normal ads m2020..m2015 (all > watermark 2000 -> overflow!)
+                List<Listing> p1 = new List<Listing>
+                {
+                    new Listing { Id = "m1500", Title = "Promoted Shop Laptop", Price = 100, IsBumped = true },
+                    new Listing { Id = "m1499", Title = "Promoted Shop Laptop 2", Price = 100, IsBumped = true }
+                };
+                for (long id = 2020; id >= 2015; id--)
+                {
+                    p1.Add(new Listing { Id = $"m{id}", Title = $"Random Laptop {id}", Price = 150, CategoryId = 339 });
+                }
+                return Task.FromResult((p1, false));
+            }
+            if (offset == 30)
+            {
+                // Page 2: shifted duplicate m2015 from page 1 (must be deduped!) + 1 DAGTOPPER + target EliteBook (m2005, new!) + old ad m1998 (<= watermark 2000 -> caught up!)
+                List<Listing> p2 = new List<Listing>
+                {
+                    new Listing { Id = "m2015", Title = "Random Laptop 2015", Price = 150, CategoryId = 339 },
+                    new Listing { Id = "m1400", Title = "Promoted EliteBook", Price = 90, IsBumped = true },
+                    new Listing { Id = "m2005", Title = "HP EliteBook 840 G7", Price = 140, CategoryId = 339 },
+                    new Listing { Id = "m1998", Title = "Older Laptop", Price = 120, CategoryId = 339 }
+                };
+                return Task.FromResult((p2, false));
+            }
+            return Task.FromResult((new List<Listing>(), false));
+        },
+        currentWatermark: 2000,
+        onNormalAdAsync: (ad, pageNum, isOld) =>
+        {
+            handledCountsById[ad.Id] = handledCountsById.GetValueOrDefault(ad.Id, 0) + 1;
+            if (!isOld && Filters.MatchesTitle("elitebook", ad.Title))
+            {
+                alertedFromCatchUp.Add((ad.Id, pageNum));
+            }
+            return Task.CompletedTask;
+        },
+        pageSize: 30,
+        maxExtraPages: 2);
+    // Also verify maxExtraPages=2 cap & CatchUpIncomplete=true when last page still never reached old ads, AND pause abort -> CatchUpIncomplete=true
+    List<int> capOffsets = new List<int>();
+    FirehoseCatchUpSummary cuMaxCap = await SearchScheduler.RunFirehoseWithCatchUpAsync(
+        fetchPageAsync: offset =>
+        {
+            capOffsets.Add(offset);
+            long baseId = offset == 0 ? 3010 : (offset == 30 ? 3099 : 3005);
+            List<Listing> page = Enumerable.Range(0, 6)
+                .Select(i => new Listing { Id = $"m{baseId - i}", Title = $"Item {offset}-{i}", Price = 50 })
+                .ToList();
+            return Task.FromResult((page, false));
+        },
+        currentWatermark: 2900,
+        onNormalAdAsync: (_, _, _) => Task.CompletedTask,
+        pageSize: 30,
+        maxExtraPages: 2);
+    FirehoseCatchUpSummary cuPaused = await SearchScheduler.RunFirehoseWithCatchUpAsync(
+        fetchPageAsync: offset =>
+        {
+            if (offset == 0)
+            {
+                List<Listing> p1 = Enumerable.Range(0, 6)
+                    .Select(i => new Listing { Id = $"m{4010 - i}", Title = $"Item {i}", Price = 50 })
+                    .ToList();
+                return Task.FromResult((p1, false));
+            }
+            return Task.FromResult((new List<Listing>(), true)); // paused on page 2!
+        },
+        currentWatermark: 4000,
+        onNormalAdAsync: (_, _, _) => Task.CompletedTask,
+        pageSize: 30,
+        maxExtraPages: 2);
+    Check("Item 1: Firehose overflow catch-up fetches page 2, deduplicates shifted page-1 IDs, alerts page-2 match, sets CatchUpIncomplete ONLY when catch-up failed/paused, and updates watermark across all pages",
+        cuSummary.Page1Overflowed &&
+        !cuSummary.CatchUpIncomplete && // page 2 reached old ad m1998 -> caught up cleanly!
+        cuSummary.PagesFetched == 2 &&
+        fetchedOffsets.SequenceEqual(new[] { 0, 30 }) &&
+        handledCountsById.GetValueOrDefault("m2015", 0) == 1 && // shifted duplicate processed ONCE
+        cuSummary.Pages[1].NormalNew == 1 && // only m2005 counted as new on page 2 (m2015 skipped, m1998 old)
+        alertedFromCatchUp.Count == 1 && alertedFromCatchUp[0] == ("m2005", 2) &&
+        cuSummary.NewWatermark == 2020 &&
+        cuMaxCap.PagesFetched == 3 && cuMaxCap.CatchUpIncomplete && capOffsets.SequenceEqual(new[] { 0, 30, 60 }) &&
+        cuMaxCap.NewWatermark == 3099 &&
+        cuPaused.AbortedDueToPause && cuPaused.CatchUpIncomplete && cuPaused.NewWatermark == 4000);
+
+    // 23.2 Item 2: Price-band split for busy feeds — every rule lands in EXACTLY ONE place (feed OR direct keyword slot)
+    List<SearchRule> mixedBandRules = new List<SearchRule>
+    {
+        new SearchRule { Query = "thinkpad", MaxPrice = 100, Category = "322", SubCategory = 339 },
+        new SearchRule { Query = "elitebook", MaxPrice = 120, Category = "322", SubCategory = 339 },
+        new SearchRule { Query = "probook", MaxPrice = 140, Category = "322", SubCategory = 339 },
+        new SearchRule { Query = "latitude", MaxPrice = 160, Category = "322", SubCategory = 339 },
+        new SearchRule { Query = "rtx 4070 laptop", MaxPrice = 650, Category = "322", SubCategory = 339, Urgent = true },
+        new SearchRule { Query = "rtx 3070", MaxPrice = 150, Category = "322", SubCategory = 353, Urgent = true },
+        new SearchRule { Query = "rtx 3080", MaxPrice = 220, Category = "322", SubCategory = 353 },
+        new SearchRule { Query = "sonos beam", MaxPrice = 180, Category = "31", SubCategory = 182 }
+    };
+    List<FirehoseBucket> bandBuckets = SearchScheduler.PlanFirehoseBuckets(mixedBandRules, hotSubCategoryThreshold: 2);
+    Dictionary<string, FirehoseBucket> coveredMap = SearchScheduler.GetCoveredBuckets(mixedBandRules, hotSubCategoryThreshold: 2);
+    List<KeywordFetchSlot> bandSlots = SearchScheduler.PlanKeywordSlots(mixedBandRules, fastCategoryMode: true, hotSubCategoryThreshold: 2, sharedCoveredBuckets: coveredMap);
+    FirehoseBucket? laptopBucket = bandBuckets.FirstOrDefault(b => b.FeedKey == "322/339");
+    SearchRule expensiveLaptop = mixedBandRules[4];
+    bool allExactlyOnePlace = true;
+    foreach (SearchRule ruleItem in mixedBandRules)
+    {
+        bool inFeed = bandBuckets.Any(b => b.MatchesRule(ruleItem, hotFeedKeys: null));
+        bool inDirectKeyword = bandSlots.Any(s => !s.CoveredByFirehose && s.Rules.Any(sr => sr.Key.Equals(ruleItem.Key, StringComparison.OrdinalIgnoreCase)));
+        if (inFeed == inDirectKeyword) // must be XOR (exactly one!)
+        {
+            allExactlyOnePlace = false;
+        }
+    }
+    int laptopFeedApiMax = SearchScheduler.ComputeApiMaxPriceEuros(
+        mixedBandRules.Where(r => laptopBucket != null && laptopBucket.MatchesRule(r, null)).Select(r => (r, r.MaxPrice)));
+    Check("Item 2: Price-band split keeps cheap laptops in feed (€160 cap), drops €650 laptop to direct keyword slot, and places EVERY rule in exactly one place",
+        laptopBucket != null && laptopBucket.MaxRulePriceEuros <= 300 &&
+        !laptopBucket.MatchesRule(expensiveLaptop, null) &&
+        !SearchScheduler.IsCoveredByFirehose(expensiveLaptop, coveredMap, fastCategoryMode: true) &&
+        laptopFeedApiMax == 160 &&
+        allExactlyOnePlace);
+
+    // 23.3 Item 3: Faster safety re-check (15-20 min) ONLY for the overflowing bucket, reverting cleanly once quiet
+    SearchScheduler ovSched = new SearchScheduler();
+    ovSched.Done("thinkpad|322/339", foundNew: false, urgent: false, night: false, quiet: false, coveredByFirehose: true, slow: false, recentlyOverflowedBucket: true);
+    ovSched.Done("rtx 3070|322/353", foundNew: false, urgent: false, night: false, quiet: false, coveredByFirehose: true, slow: false, recentlyOverflowedBucket: false);
+    int ovWaitSec = ovSched.SecondsUntil("thinkpad|322/339");
+    int healthyWaitSec = ovSched.SecondsUntil("rtx 3070|322/353");
+    ovSched.AccelerateFirehoseBackup(new[] { "thinkpad|322/339" });
+    int accelOvSec = ovSched.SecondsUntil("thinkpad|322/339");
+    int untouchedHealthySec = ovSched.SecondsUntil("rtx 3070|322/353");
+    ovSched.Done("thinkpad|322/339", foundNew: false, urgent: false, night: false, quiet: false, coveredByFirehose: true, slow: false, recentlyOverflowedBucket: false);
+    int revertedSec = ovSched.SecondsUntil("thinkpad|322/339");
+    Check("Item 3: Overflowing bucket safety re-check tightens to 15-20m without speeding up healthy buckets, then reverts to 1-2h",
+        ovWaitSec >= 700 && ovWaitSec <= 1500 &&
+        healthyWaitSec >= 2800 &&
+        accelOvSec <= 1500 && untouchedHealthySec >= 2800 &&
+        revertedSec >= 2800);
+
+    // 23.4 Item 4: AI cache (reuses on <=15% drop & same-seller repost; re-grades on >15% drop & different seller; falls back to cached when out of quota), weighted evening pacing, priority tiers, non-owner cap & limit note
+    string aiTestDir = Path.Combine(simDir, "ai_quota_test");
+    Directory.CreateDirectory(aiTestDir);
+    AiGrader quotaGrader = new AiGrader(new HttpClient(), aiTestDir);
+    BotSettings aiSettings = new BotSettings { AiEnabled = true, AiProvider = "gemini", AiDailyLimit = 150 };
+    SearchRule normalAiRule = new SearchRule { Query = "rtx 3070", MaxPrice = 200, Category = "322", SubCategory = 353 };
+    SearchRule urgentAiRule = new SearchRule { Query = "macbook", MaxPrice = 400, Urgent = true };
+    SearchRule lowAiRule = new SearchRule { Query = "sonos one", MaxPrice = 100 };
+    Listing origAiAd = new Listing { Id = "m555001", Title = "MSI RTX 3070 Ventus 8GB", SellerName = "SellerOne", Price = 200 };
+    quotaGrader.StoreCachedGrade(origAiAd, normalAiRule, new AiGradeResult { Match = true, Verdict = "MAYBE", Reason = "Fair price at 200" });
+
+    // Small <=15% drop (€200 -> €180 = 10%) -> reuses cached verdict directly
+    Listing smallDropAd = new Listing { Id = "m555001", Title = "MSI RTX 3070 Ventus 8GB", SellerName = "SellerOne", Price = 180 };
+    bool cacheHitSmallDrop = quotaGrader.TryGetCachedGrade(smallDropAd, normalAiRule, out AiGradeResult? smallDropCached);
+
+    // Large >15% drop (€200 -> €130 = 35%) -> triggers fresh re-grade (TryGetCachedGrade == false, TryLookupCachedGrade flags needsPriceDropRegrade == true)
+    Listing bigDropAd = new Listing { Id = "m555001", Title = "MSI RTX 3070 Ventus 8GB", SellerName = "SellerOne", Price = 130 };
+    bool cacheDirectHitBigDrop = quotaGrader.TryGetCachedGrade(bigDropAd, normalAiRule, out _);
+    bool lookupBigDrop = quotaGrader.TryLookupCachedGrade(bigDropAd, normalAiRule, out AiGradeResult? bigDropFallback, out bool bigDropNeedsRegrade);
+
+    // Same-seller repost at similar price -> cache hit; DIFFERENT seller with identical title -> cache MISS!
+    Listing sameSellerRepost = new Listing { Id = "m555999", Title = "MSI RTX 3070 Ventus 8GB!", SellerName = "SellerOne", Price = 195 };
+    Listing diffSellerSameTitle = new Listing { Id = "m555888", Title = "MSI RTX 3070 Ventus 8GB", SellerName = "DifferentPerson", Price = 195 };
+    bool cacheHitSameSellerRepost = quotaGrader.TryGetCachedGrade(sameSellerRepost, normalAiRule, out AiGradeResult? repostCached);
+    bool cacheHitDiffSeller = quotaGrader.TryGetCachedGrade(diffSellerSameTitle, normalAiRule, out _);
+
+    // Out-of-quota fallback on >15% price drop reuses cached verdict instead of returning null
+    AiGrader exhaustedGrader = new AiGrader(new HttpClient(), Path.Combine(simDir, "ai_exhausted"));
+    BotSettings zeroQuotaOllama = new BotSettings { AiEnabled = true, AiProvider = "ollama", AiDailyLimit = 0 };
+    exhaustedGrader.StoreCachedGrade(origAiAd, normalAiRule, new AiGradeResult { Match = true, Verdict = "MAYBE", Reason = "Cached at 200" });
+    var (fallbackBigDropRes, fallbackBigDropNote) = await exhaustedGrader.GradeWithStatusAsync(bigDropAd, normalAiRule, zeroQuotaOllama);
+
+    DateTime morning11 = new DateTime(2026, 12, 13, 11, 0, 0);
+    int normalMorningAllowed = 0;
+    string normalBlockedReason = "";
+    for (int i = 0; i < 30; i++)
+    {
+        if (quotaGrader.TryReserveQuota(aiSettings, AiPriority.Normal, isOwner: true, out string rsn, morning11))
+            normalMorningAllowed++;
+        else
+        {
+            normalBlockedReason = rsn;
+            break;
+        }
+    }
+    bool lowBlockedAfterNormal = !quotaGrader.TryReserveQuota(aiSettings, AiPriority.Low, isOwner: true, out _, morning11);
+    bool highStillAllowed = quotaGrader.TryReserveQuota(aiSettings, AiPriority.High, isOwner: true, out _, morning11);
+
+    // Evening 18:00 gets higher hourly allowance (2x weight!) than daytime 11:00
+    DateTime evening18 = new DateTime(2026, 12, 13, 18, 0, 0);
+    int eveningAllowed = 0;
+    for (int i = 0; i < 40; i++)
+    {
+        if (quotaGrader.TryReserveQuota(aiSettings, AiPriority.Normal, isOwner: true, out _, evening18))
+            eveningAllowed++;
+        else
+            break;
+    }
+    int ownerEffLimit = quotaGrader.GetEffectiveDailyLimit(aiSettings, isOwner: true);
+    int nonOwnerEffLimit = quotaGrader.GetEffectiveDailyLimit(aiSettings, isOwner: false);
+    string limitBody = Telegram.BuildListingMessageBody(
+        new Listing { Title = "RTX 3070", Price = 150, PriceText = "€150", AiLimitNote = "AI: limit reached" }, "", dutch: false);
+    Check("Item 4: AI cache scopes reposts to same seller, re-grades >15% price drops (with cached fallback when out of quota), paces for evening, prioritizes High, caps non-owners & renders limit note",
+        cacheHitSmallDrop && smallDropCached?.Verdict == "MAYBE" &&
+        !cacheDirectHitBigDrop && lookupBigDrop && bigDropNeedsRegrade && bigDropFallback?.Verdict == "MAYBE" &&
+        fallbackBigDropRes?.Verdict == "MAYBE" && fallbackBigDropNote == "" &&
+        cacheHitSameSellerRepost && repostCached?.Verdict == "MAYBE" &&
+        !cacheHitDiffSeller &&
+        AiGrader.ClassifyPriority(urgentAiRule, "") == AiPriority.High &&
+        AiGrader.ClassifyPriority(normalAiRule, "SUPER DEAL") == AiPriority.High &&
+        AiGrader.ClassifyPriority(lowAiRule, "") == AiPriority.Low &&
+        normalMorningAllowed is >= 5 and <= 12 && normalBlockedReason.Contains("AI: limit reached") &&
+        lowBlockedAfterNormal && highStillAllowed &&
+        eveningAllowed > normalMorningAllowed &&
+        ownerEffLimit == 150 && nonOwnerEffLimit == BotSettings.DefaultNonOwnerSharedAiDailyLimit &&
+        limitBody.Contains("AI: limit reached"));
+
+    // 23.5 Item 5: 24h SellerInfoCache skips detail fetch + missing seller review/verification shows "reviews unknown" (never "0 reviews / unverified")
+    SellerInfoCache testSellerCache = new SellerInfoCache();
+    DateTime cacheT0 = new DateTime(2026, 12, 13, 10, 0, 0, DateTimeKind.Utc);
+    Listing fetchedSellerAd = new Listing
+    {
+        SellerName = "JanB",
+        SellerYears = 6,
+        SellerRating = 4.9,
+        SellerReviewCount = 42,
+        SellerType = "CONSUMER",
+        SellerVerified = true,
+        PageDetailsLoaded = true
+    };
+    testSellerCache.Store(fetchedSellerAd, cacheT0);
+    Listing secondAdSameSeller = new Listing
+    {
+        Source = "Marktplaats",
+        Title = "RTX 3070 8GB",
+        Description = "Goed werkende kaart, op te halen in Utrecht.",
+        Price = 160,
+        PriceType = "FIXED",
+        SellerName = "JanB"
+    };
+    bool appliedWithin24h = testSellerCache.TryApply(secondAdSameSeller, cacheT0.AddHours(12));
+    bool needDetailsWhenCached = SellerInfoCache.NeedsDetailFetch(secondAdSameSeller, normalAiRule, appliedWithin24h, isSpeculativeBonusCheck: false);
+    Listing bietenAdSameSeller = secondAdSameSeller.Clone();
+    bietenAdSameSeller.Price = 0;
+    bietenAdSameSeller.PriceType = "FAST_BID";
+    bool needDetailsForBieden = SellerInfoCache.NeedsDetailFetch(bietenAdSameSeller, normalAiRule, sellerCached: true, isSpeculativeBonusCheck: false);
+    Listing expiredSellerAd = new Listing { SellerName = "JanB" };
+    bool appliedAfter25h = testSellerCache.TryApply(expiredSellerAd, cacheT0.AddHours(25));
+
+    // Seller unknown bug fix: missing review count (-1) & missing isVerified (SellerVerificationKnown=false) NEVER trigger risky/scam or "0 reviews"
+    Listing missingSellerData = new Listing
+    {
+        Source = "Marktplaats",
+        Title = "Nintendo Switch",
+        Price = 160,
+        PriceText = "€160",
+        CanShip = true,
+        SellerName = "OwnAccount",
+        SellerYears = 0,
+        SellerReviewCount = -1
+    };
+    string missingSellerBody = Telegram.BuildListingMessageBody(missingSellerData, "", dutch: false);
+    Listing confirmedRiskyNew = new Listing
+    {
+        Source = "Marktplaats",
+        Title = "Nintendo Switch",
+        Price = 160,
+        PriceText = "€160",
+        CanShip = true,
+        SellerName = "BrandNewZero",
+        SellerYears = 0,
+        SellerReviewCount = 0,
+        SellerVerified = false
+    };
+    Check("Item 5: 24h SellerInfoCache avoids redundant detail fetches and missing review/verification data shows 'reviews unknown' (never false-flags risky)",
+        appliedWithin24h && secondAdSameSeller.SellerYears == 6 && secondAdSameSeller.SellerReviewCount == 42 &&
+        !needDetailsWhenCached && needDetailsForBieden && !appliedAfter25h &&
+        !missingSellerData.SellerVerificationKnown &&
+        !Filters.IsRiskyNewAccount(missingSellerData) &&
+        Filters.FindScamSigns(missingSellerData) == "" &&
+        missingSellerBody.Contains("reviews unknown") && !missingSellerBody.Contains("0 reviews") &&
+        Filters.IsRiskyNewAccount(confirmedRiskyNew) &&
+        Filters.FindScamSigns(confirmedRiskyNew).Contains("0 reviews"));
+
+    // 23.6 Items 6 & 7: Non-owner max searches cap, 2:1 owner turn priority, non-owner hourly cap, and cross-user merged slots
+    string capSearchDir = Path.Combine(simDir, "non_owner_cap");
+    Directory.CreateDirectory(capSearchDir);
+    SearchList cappedList = new SearchList(capSearchDir) { MaxRules = 3 };
+    string capAdd1 = cappedList.AddRule(new SearchRule { Query = "ps5", MaxPrice = 250 });
+    string capAdd2 = cappedList.AddRule(new SearchRule { Query = "switch", MaxPrice = 150 });
+    string capAdd3 = cappedList.AddRule(new SearchRule { Query = "rtx 3070", MaxPrice = 180 });
+    string capAdd4 = cappedList.AddRule(new SearchRule { Query = "macbook", MaxPrice = 300 });
+
+    List<UserSlotInput> multiUserInputs = new List<UserSlotInput>
+    {
+        new UserSlotInput("owner-1", IsOwner: true, Postcode: "1011AB", FastCategoryMode: false, Rules: new[]
+        {
+            new SearchRule { Query = "ps5", MaxPrice = 250, Category = "356", SubCategory = 2954 },
+            new SearchRule { Query = "macbook", MaxPrice = 350, Category = "322", SubCategory = 325 }
+        }),
+        new UserSlotInput("friend-1", IsOwner: false, Postcode: "3011AA", FastCategoryMode: false, Rules: new[]
+        {
+            new SearchRule { Query = "ps5", MaxPrice = 320, Category = "356", SubCategory = 2954, Urgent = true },
+            new SearchRule { Query = "racefiets", MaxPrice = 200, Category = "445", SubCategory = 0 }
+        })
+    };
+    List<SharedKeywordSlot> mergedSlots = SearchScheduler.PlanSharedKeywordSlots(multiUserInputs, hotSubCategoryThreshold: 2);
+    SharedKeywordSlot? mergedPs5 = mergedSlots.FirstOrDefault(s => s.FetchQuery.Equals("ps5", StringComparison.OrdinalIgnoreCase));
+
+    // Owner 2:1 priority turn picker + non-owner hourly cap test
+    OwnerPrioritySlotPicker picker = new OwnerPrioritySlotPicker();
+    NonOwnerRequestTracker friendCap = new NonOwnerRequestTracker(maxRequestsPerHour: 2);
+    DateTime pickNow = new DateTime(2026, 12, 13, 12, 0, 0, DateTimeKind.Utc);
+    List<SharedKeywordSlot> turnSlots = new List<SharedKeywordSlot>
+    {
+        new SharedKeywordSlot("own-a", "macbook", "322", 325, false, false, false, false, IncludesOwner: true, "1011AB", 350,
+            new[] { new SharedSlotSubscriber("owner-1", true, "1011AB", "own-a", false, Array.Empty<SearchRule>()) }),
+        new SharedKeywordSlot("fr-a", "racefiets", "445", 0, false, false, false, false, IncludesOwner: false, "3011AA", 200,
+            new[] { new SharedSlotSubscriber("friend-1", false, "3011AA", "fr-a", false, Array.Empty<SearchRule>()) })
+    };
+    List<bool> turnOwners = new List<bool>();
+    for (int t = 0; t < 7; t++)
+    {
+        SharedKeywordSlot? picked = picker.PickNextDue(turnSlots, _ => pickNow.AddMinutes(-5), friendCap, pickNow);
+        if (picked != null)
+        {
+            turnOwners.Add(picked.IncludesOwner);
+            if (!picked.IncludesOwner) friendCap.RecordRequest("friend-1", pickNow);
+        }
+    }
+    // Turns 0..5 = O, O, F(1), O, O, F(2); turn 6: friend capped at 2/hr so owner gets turn 6 too!
+    // Also verify split-safe watermark handoff when a merged slot splits back into a single user's slot
+    long splitWm = SearchScheduler.ResolveSplitSafeWatermark(userWatermark: 1000, mergedWatermark: 2500);
+    string sharedKeyCheck = SearchScheduler.BuildSharedSlotKey("PS5", "356", 2954);
+    Check("Items 6 & 7: Non-owner search cap enforced, identical 'ps5' merged across users (highest max, fastest tier, owner postcode, split-safe watermark), and 2:1 owner priority + non-owner hourly cap work",
+        capAdd1.StartsWith("✅") && capAdd3.StartsWith("✅") && capAdd4.Contains("Limit reached") && cappedList.Count == 3 &&
+        mergedSlots.Count == 3 && // merged ps5 + owner macbook + friend racefiets (3 slots, NOT 4!)
+        mergedPs5 != null && mergedPs5.IsMergedAcrossUsers && mergedPs5.Subscribers.Count == 2 &&
+        mergedPs5.SlotKey == sharedKeyCheck && splitWm == 2500 &&
+        mergedPs5.ApiMaxPriceEuros == 320 && mergedPs5.Urgent && mergedPs5.IncludesOwner && mergedPs5.RequestPostcode == "1011AB" &&
+        turnOwners.SequenceEqual(new[] { true, true, false, true, true, false, true }));
+
+    // 23.7 Item 8: Found-via path delay medians & daily feed overflow/blind counters
+    SearchStats pathStats = new SearchStats(Path.Combine(simDir, "path_stats"));
+    DateTime pNowUtc = DateTime.UtcNow;
+    pathStats.RecordPathSpeed("feed", 1.0, pNowUtc.AddMinutes(-10));
+    pathStats.RecordPathSpeed("feed", 2.0, pNowUtc.AddMinutes(-5));
+    pathStats.RecordPathSpeed("feed", 3.0, pNowUtc.AddMinutes(-1));
+    pathStats.RecordPathSpeed("catch-up", 4.5, pNowUtc.AddMinutes(-2));
+    pathStats.RecordPathSpeed("safety", 22.0, pNowUtc.AddMinutes(-3));
+    pathStats.RecordCategoryOverflow("322/339", new DateTime(2026, 12, 13, 14, 0, 0));
+    pathStats.RecordCategoryOverflow("322/339", new DateTime(2026, 12, 13, 15, 0, 0));
+    pathStats.RecordCategoryBlind("322/336", new DateTime(2026, 12, 13, 15, 5, 0));
+    var recentPathMed = pathStats.GetRecentPathSpeedMedians(TimeSpan.FromHours(2), pNowUtc);
+    var healthToday = pathStats.GetTodayCategoryHealth(new DateTime(2026, 12, 13, 16, 0, 0));
+    var healthNextDay = pathStats.GetTodayCategoryHealth(new DateTime(2026, 12, 14, 8, 0, 0));
+    Check("Item 8: SearchStats tracks median alert delay per foundVia path and daily overflow/blind counters per feed (with day rollover)",
+        recentPathMed.ContainsKey("feed") && Math.Abs(recentPathMed["feed"].MedianMin - 2.0) < 0.01 &&
+        recentPathMed.ContainsKey("catch-up") && Math.Abs(recentPathMed["catch-up"].MedianMin - 4.5) < 0.01 &&
+        recentPathMed.ContainsKey("safety") && Math.Abs(recentPathMed["safety"].MedianMin - 22.0) < 0.01 &&
+        healthToday["322/339"].Overflows == 2 && healthToday["322/336"].Blinds == 1 &&
+        healthNextDay.Count == 0);
+
+    // 23.8 Item 9: Missed fast sales counter counts ONLY alert-eligible ads (ignores overpriced, accessories, skip-word hits, DAGTOPPERs)
+    SoldTracker eligSold = new SoldTracker(Path.Combine(simDir, "elig_sold"));
+    SearchRule ps5EligRule = new SearchRule { Query = "ps5", MaxPrice = 220, Category = "356", SubCategory = 2954, SkipWords = new[] { "barst", "controller" } };
+    DateTime eligT0 = DateTime.Now.AddMinutes(-25);
+    bool CheckElig(Listing ad, string _) =>
+        !ad.IsBumped && ad.Price > 0 && ad.Price <= ps5EligRule.MaxPrice &&
+        !Filters.IsNotForSale(ad.Title) &&
+        Filters.MatchesTitle(ps5EligRule.Query, ad.Title) &&
+        Filters.FindAccessoryWord(ad.Title, ps5EligRule.Query) == "" &&
+        Filters.FindBadFault(ad.Title + ". " + ad.Description, ps5EligRule.SkipWords) == "";
+    eligSold.ObserveBatch("cat:356/2954", new List<Listing>
+    {
+        new Listing { Id = "m8000010", Title = "PS5 Console Overpriced", Price = 450, CategoryId = 2954 }, // overpriced
+        new Listing { Id = "m8000009", Title = "PS5 oplader kabel los", Price = 20, CategoryId = 2954 },   // built-in accessory
+        new Listing { Id = "m8000008", Title = "PS5 Controller los", Price = 35, CategoryId = 2954 },      // rule skip word ('controller')
+        new Listing { Id = "m8000007", Title = "PS5 Disc Console", Price = 180, CategoryId = 2954 },       // genuinely missed eligible!
+        new Listing { Id = "m8000006", Title = "PS5 Promoted Shop", Price = 180, CategoryId = 2954, IsBumped = true }, // DAGTOPPER
+        new Listing { Id = "m8000005", Title = "PS5 Console Alerted", Price = 175, CategoryId = 2954 },    // eligible BUT already alerted!
+        new Listing { Id = "m8000002", Title = "PS5 Bottom Anchor 1", Price = 300, CategoryId = 2954 },
+        new Listing { Id = "m8000001", Title = "PS5 Bottom Anchor 2", Price = 310, CategoryId = 2954 }
+    }, _ => ps5EligRule.Key, id => id == "m8000005", nowOverride: eligT0, uncapped: true, isEligibleForAlert: CheckElig);
+    eligSold.ObserveBatch("cat:356/2954", new List<Listing>
+    {
+        new Listing { Id = "m8000011", Title = "PS5 Brand New Anchor", Price = 320, CategoryId = 2954 },
+        new Listing { Id = "m8000002", Title = "PS5 Bottom Anchor 1", Price = 300, CategoryId = 2954 },
+        new Listing { Id = "m8000001", Title = "PS5 Bottom Anchor 2", Price = 310, CategoryId = 2954 }
+    }, _ => ps5EligRule.Key, id => id == "m8000005", nowOverride: eligT0.AddMinutes(15), uncapped: true, isEligibleForAlert: CheckElig);
+    List<SoldRecord> allFast = eligSold.GetRecentFastSales(7, 60);
+    List<SoldRecord> missedElig = eligSold.GetMissedEligibleFastSales(7, 60);
+    Check("Item 9: Missed fast sales counts ONLY unalerted eligible ads (1), filtering out overpriced, accessory, skip-word, DAGTOPPER & alerted sales",
+        allFast.Count == 4 && // overpriced + controller skip-word + missed-eligible + alerted-eligible
+        missedElig.Count == 1 && missedElig[0].Id == "m8000007");
+
+    // 23.9 Item 10: Auto-pricing & TypicalPrice split pools by model variant (Digital/Disc/Slim/Pro) AND condition (new/sealed vs used)
+    VariantInfo? vPs5SlimDig = VariantClassifier.Extract("PS5 Slim Digital Edition 1TB", "ps5");
+    VariantInfo? vPs5SlimDisc = VariantClassifier.Extract("PlayStation 5 Slim Disc", "ps5");
+    VariantInfo? vPs5Pro = VariantClassifier.Extract("PS5 Pro 2TB", "ps5");
+    string cbSealed = VariantClassifier.ClassifyConditionBand("Gebruikt", "PS5 Digital nieuw in doos geseald");
+    string cbCondNew = VariantClassifier.ClassifyConditionBand("Nieuw", "PlayStation 5 Digital Edition");
+    string cbZgan = VariantClassifier.ClassifyConditionBand("Nieuw", "PS5 Digital zo goed als nieuw");
+    string cbUsedPart = VariantClassifier.ClassifyConditionBand("Gebruikt", "MacBook Pro met nieuwe accu");
+    ListingHistory ps5PoolHist = new ListingHistory(Path.Combine(simDir, "ps5_pools"));
+    for (int i = 0; i < 15; i++)
+    {
+        ps5PoolHist.Remember(new Listing { Id = $"ps5-dig-new-{i}", Title = $"PS5 Digital nieuw in doos geseald #{i}", Condition = "Nieuw", Price = 460, CategoryId = 2954 }, "ps5 digital|356/2954", uncapped: true);
+        ps5PoolHist.Remember(new Listing { Id = $"ps5-dig-used-{i}", Title = $"PS5 Digital Edition gebruikt #{i}", Condition = "Gebruikt", Price = 260, CategoryId = 2954 }, "ps5 digital|356/2954", uncapped: true);
+        ps5PoolHist.Remember(new Listing { Id = $"ps5-disc-used-{i}", Title = $"PS5 Disc Edition gebruikt #{i}", Condition = "Gebruikt", Price = 340, CategoryId = 2954 }, "ps5 disc|356/2954", uncapped: true);
+    }
+    ps5PoolHist.Save();
+    ListingHistory ps5PoolReloaded = new ListingHistory(Path.Combine(simDir, "ps5_pools"));
+    ps5PoolReloaded.Load();
+    double usedDigTypical = ps5PoolReloaded.TypicalPrice("ps5 digital|356/2954", 2954, out int usedDigCnt, null, "PS5 Digital", "", out string usedDigLbl, listingCondition: "Gebruikt");
+    double newDigTypical = ps5PoolReloaded.TypicalPrice("ps5 digital|356/2954", 2954, out int newDigCnt, null, "PS5 Digital geseald", "", out string newDigLbl, listingCondition: "Nieuw");
+    double digMarketMed = ps5PoolReloaded.MarketMedian("ps5 digital|356/2954", 2954, 15, out int digMedCnt);
+    double discMarketMed = ps5PoolReloaded.MarketMedian("ps5 disc|356/2954", 2954, 15, out int discMedCnt);
+    Check("Item 10: Variant + condition pools isolate PS5 Digital/Disc/Slim/Pro and new/sealed vs used across Save/Load so Digital (€260) never exceeds Disc (€340)",
+        vPs5SlimDig?.Key == "ps5-slim-digital" && vPs5SlimDisc?.Key == "ps5-slim-disc" && vPs5Pro?.Key == "ps5-pro" &&
+        cbSealed == "new" && cbCondNew == "new" && cbZgan == "used" && cbUsedPart == "used" &&
+        Math.Abs(usedDigTypical - 260) < 1 && usedDigCnt == 15 && usedDigLbl == "PS5 Digital" &&
+        Math.Abs(newDigTypical - 460) < 1 && newDigCnt == 15 && newDigLbl.Contains("nieuw/sealed") &&
+        Math.Abs(digMarketMed - 260) < 1 && digMedCnt == 15 &&
+        Math.Abs(discMarketMed - 340) < 1 && discMedCnt == 15 &&
+        digMarketMed < discMarketMed);
+
+    // 23.10 Item 11: Default AI model in BotSettings & AiGrader is up to date (gemini-3.5-flash-lite)
+    Check("Item 11: Default AI model in BotSettings & AiGrader is gemini-3.5-flash-lite",
+        new BotSettings().AiModel == "gemini-3.5-flash-lite" &&
+        AiGrader.DefaultModelFor("gemini") == "gemini-3.5-flash-lite" &&
+        AiGrader.DefaultModelFor("openrouter") == "google/gemini-3.5-flash-lite");
 
     Console.WriteLine($"\n=== RESULT: {passed} passed, {failed} failed ===");
     Environment.Exit(failed == 0 ? 0 : 1);

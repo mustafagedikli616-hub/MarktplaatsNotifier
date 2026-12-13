@@ -188,7 +188,11 @@ public static class Filters
             return false;
         }
 
-        return ad.SellerYears == 0 && ad.SellerReviewCount <= 0 && !ad.SellerVerified;
+        // Require confirmed 0 reviews (never -1 = missing/unknown) AND confirmed unverified status
+        return ad.SellerYears == 0 &&
+               ad.SellerReviewCount == 0 &&
+               ad.SellerVerificationKnown &&
+               !ad.SellerVerified;
     }
 
     public static bool IsScamHeavyCategory(Listing ad, SearchRule? rule = null)
@@ -1422,7 +1426,7 @@ public static class Filters
         double effectivePrice = ad.Price > 0 ? ad.Price : ad.HighestBid;
         string lowerDesc = (ad.Title + " " + ad.Description).ToLowerInvariant();
 
-        if (ad.SellerYears == 0 && ad.SellerReviewCount <= 0 && !ad.SellerVerified && effectivePrice >= 50)
+        if (IsRiskyNewAccount(ad) && effectivePrice >= 50)
         {
             signs.Add(ad.CanShip ? "0 yr / 0 reviews / unverified (shipping)" : "0 yr / 0 reviews / unverified");
         }
@@ -1436,7 +1440,8 @@ public static class Filters
             }
         }
 
-        if (ad.PhotoCount == 1 && effectivePrice >= 100 && ad.SellerYears == 0 && !ad.SellerVerified &&
+        if (ad.PhotoCount == 1 && effectivePrice >= 100 && ad.SellerYears == 0 &&
+            ad.SellerVerificationKnown && !ad.SellerVerified &&
             ad.TypicalPrice > 0 && effectivePrice <= ad.TypicalPrice * 0.40)
         {
             signs.Add("1 photo & suspiciously cheap");

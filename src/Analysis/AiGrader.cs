@@ -4,6 +4,13 @@ using System.Text.Json;
 
 namespace MarktplaatsNotifier;
 
+public enum AiPriority
+{
+    Low = 0,
+    Normal = 1,
+    High = 2
+}
+
 public class AiGradeResult
 {
     public bool Match { get; set; } = true;
@@ -15,6 +22,19 @@ public class AiGradeResult
     public string MaxBid { get; set; } = "";
     public string Plate { get; set; } = "";
     public string Opener { get; set; } = "";
+
+    public AiGradeResult Clone() => new AiGradeResult
+    {
+        Match = Match,
+        StockPhoto = StockPhoto,
+        ItemType = ItemType,
+        Verdict = Verdict,
+        Reason = Reason,
+        Resale = Resale,
+        MaxBid = MaxBid,
+        Plate = Plate,
+        Opener = Opener
+    };
 }
 
 public class AiGrader
@@ -31,16 +51,26 @@ public class AiGrader
 
     private const int MaxPhotosToSend = 2;
     private const int MaxImageBytes = 2 * 1024 * 1024;
+    private const double PriceDropRegradeThreshold = 0.15;
+    private static readonly TimeSpan RepostCacheTtl = TimeSpan.FromDays(7);
+
+    private static readonly string[] LowPriorityMaybeQueries =
+    {
+        "sonos", "soundbar", "bose", "jbl", "koffie", "nespresso", "dyson", "stofzuiger"
+    };
 
     private readonly HttpClient aiClient;
     private readonly HttpClient imageClient;
     private readonly string keyFilePath;
     private readonly object keyFileLock = new object();
     private readonly object cacheLock = new object();
-    private readonly Dictionary<string, AiGradeResult> cache = new Dictionary<string, AiGradeResult>(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (AiGradeResult Result, DateTime CachedAtUtc, double CachedPrice)> cache =
+        new Dictionary<string, (AiGradeResult, DateTime, double)>(StringComparer.OrdinalIgnoreCase);
 
     private DateOnly usageDate = DateOnly.FromDateTime(DateTime.Now);
+    private int currentHour = DateTime.Now.Hour;
     private int callsToday = 0;
+    private int callsThisHour = 0;
 
     public int CallsToday
     {
@@ -48,8 +78,20 @@ public class AiGrader
         {
             lock (cacheLock)
             {
-                RolloverDayUnlocked();
+                RolloverDayUnlocked(DateTime.Now);
                 return callsToday;
+            }
+        }
+    }
+
+    public int CallsThisHour
+    {
+        get
+        {
+            lock (cacheLock)
+            {
+                RolloverDayUnlocked(DateTime.Now);
+                return callsThisHour;
             }
         }
     }
@@ -144,33 +186,344 @@ public class AiGrader
         return GetApiKey(settings.AiProvider) != "";
     }
 
+    public bool HasOwnApiKey()
+    {
+        lock (keyFileLock)
+        {
+            if (!File.Exists(keyFilePath))
+            {
+                return false;
+            }
+
+            try
+            {
+                return !string.IsNullOrWhiteSpace(File.ReadAllText(keyFilePath));
+            }
+            catch
+            {
+                return false;
+            }
+        }
+    }
+
+    public int GetEffectiveDailyLimit(BotSettings settings, bool isOwner = true)
+    {
+        int configured = Math.Max(0, settings.AiDailyLimit);
+        if (isOwner || HasOwnApiKey() || settings.AiProvider.Equals("ollama", StringComparison.OrdinalIgnoreCase))
+        {
+            return configured;
+        }
+
+        // Non-owner users sharing the host/env API key get a small cap so they never drain the owner's evening quota
+        return Math.Min(configured, BotSettings.DefaultNonOwnerSharedAiDailyLimit);
+    }
+
+    public static AiPriority ClassifyPriority(SearchRule rule, string alertBadge = "")
+    {
+        if (rule.Urgent ||
+            alertBadge.Equals("SUPER DEAL", StringComparison.OrdinalIgnoreCase) ||
+            alertBadge.Equals("PRICE ERROR", StringComparison.OrdinalIgnoreCase))
+        {
+            return AiPriority.High;
+        }
+
+        if (rule.Slow)
+        {
+            return AiPriority.Low;
+        }
+
+        string qLower = (rule.Query ?? "").ToLowerInvariant();
+        foreach (string kw in LowPriorityMaybeQueries)
+        {
+            if (qLower.Contains(kw, StringComparison.Ordinal))
+            {
+                return AiPriority.Low;
+            }
+        }
+
+        return AiPriority.Normal;
+    }
+
+    // Weight prime evening hours (17:00-23:00) 2x higher than daytime and 4x higher than night
+    // so daily quota comfortably stretches through evening prime time.
+    public static double GetHourWeight(int hour)
+    {
+        if (hour is >= 17 and <= 22)
+        {
+            return 2.0;
+        }
+        if (hour is >= 8 and <= 16)
+        {
+            return 1.0;
+        }
+        return 0.5;
+    }
+
+    private static double GetRemainingDayWeight(int startHour)
+    {
+        double total = 0;
+        for (int h = Math.Clamp(startHour, 0, 23); h <= 23; h++)
+        {
+            total += GetHourWeight(h);
+        }
+        return Math.Max(0.5, total);
+    }
+
+    private static (string PrimaryKey, string RepostTitleKey) BuildCacheKeys(Listing ad, SearchRule rule)
+    {
+        string normTitle = ListingHistory.NormalizeTitleForRepost(ad.Title);
+        string rulePart = $"{rule.Key.Trim().ToLowerInvariant()}|{rule.Intent.Trim().ToLowerInvariant()}";
+        string idPart = (ad.Id ?? "").Trim().ToLowerInvariant();
+
+        // Keyed by listing ID + normalized title; price changes >15% trigger re-grade when quota allows
+        string primary = idPart != "" ? $"id|{idPart}|{normTitle}|{rulePart}" : "";
+
+        // Secondary repost cache is scoped to the SAME seller so two different sellers listing the same title never collide
+        string normSeller = (ad.SellerName ?? "").Trim().ToLowerInvariant();
+        bool hasValidSeller = normSeller.Length >= 2 &&
+                              normSeller != "onbekend" &&
+                              normSeller != "marktplaats";
+        string repost = hasValidSeller && normTitle.Length >= 8 && normTitle.Contains(' ')
+            ? $"repost|{normSeller}|{normTitle}|{rulePart}"
+            : "";
+
+        return (primary, repost);
+    }
+
+    // Looks up any non-expired cached grade and reports whether a >15% price drop (or >15% price shift on a repost)
+    // warrants re-grading when AI quota allows.
+    public bool TryLookupCachedGrade(
+        Listing ad,
+        SearchRule rule,
+        out AiGradeResult? cached,
+        out bool needsPriceDropRegrade,
+        DateTime? utcNowOverride = null)
+    {
+        cached = null;
+        needsPriceDropRegrade = false;
+        var (primaryKey, repostKey) = BuildCacheKeys(ad, rule);
+        if (primaryKey == "" && repostKey == "")
+        {
+            return false;
+        }
+
+        DateTime utcNow = utcNowOverride ?? DateTime.UtcNow;
+        lock (cacheLock)
+        {
+            if (primaryKey != "" && cache.TryGetValue(primaryKey, out var exact))
+            {
+                if (utcNow - exact.CachedAtUtc <= RepostCacheTtl)
+                {
+                    cached = exact.Result.Clone();
+                    needsPriceDropRegrade = ad.Price > 0 && exact.CachedPrice > 0 &&
+                                            ad.Price < exact.CachedPrice * (1.0 - PriceDropRegradeThreshold);
+                    return true;
+                }
+                cache.Remove(primaryKey);
+            }
+
+            if (repostKey != "" && cache.TryGetValue(repostKey, out var repost))
+            {
+                if (utcNow - repost.CachedAtUtc <= RepostCacheTtl)
+                {
+                    cached = repost.Result.Clone();
+                    needsPriceDropRegrade = ad.Price > 0 && repost.CachedPrice > 0 &&
+                                            Math.Abs(ad.Price - repost.CachedPrice) > repost.CachedPrice * PriceDropRegradeThreshold;
+                    return true;
+                }
+                cache.Remove(repostKey);
+            }
+        }
+
+        return false;
+    }
+
+    // Returns true ONLY when a cached grade can be reused directly without calling AI (no >15% price drop).
+    public bool TryGetCachedGrade(Listing ad, SearchRule rule, out AiGradeResult? cached, DateTime? utcNowOverride = null)
+    {
+        if (TryLookupCachedGrade(ad, rule, out AiGradeResult? found, out bool needsRegrade, utcNowOverride) && !needsRegrade)
+        {
+            cached = found;
+            return true;
+        }
+
+        cached = null;
+        return false;
+    }
+
+    public void StoreCachedGrade(Listing ad, SearchRule rule, AiGradeResult result, DateTime? utcNowOverride = null)
+    {
+        var (primaryKey, repostKey) = BuildCacheKeys(ad, rule);
+        if (primaryKey == "" && repostKey == "")
+        {
+            return;
+        }
+
+        DateTime utcNow = utcNowOverride ?? DateTime.UtcNow;
+        AiGradeResult snapshot = result.Clone();
+        double priceSnapshot = ad.Price > 0 ? ad.Price : 0;
+        lock (cacheLock)
+        {
+            if (cache.Count >= 5000)
+            {
+                DateTime cutoff = utcNow - RepostCacheTtl;
+                foreach (string k in cache.Where(kv => kv.Value.CachedAtUtc < cutoff).Select(kv => kv.Key).ToList())
+                {
+                    cache.Remove(k);
+                }
+                if (cache.Count >= 5000)
+                {
+                    cache.Clear();
+                }
+            }
+
+            if (primaryKey != "")
+            {
+                cache[primaryKey] = (snapshot, utcNow, priceSnapshot);
+            }
+            if (repostKey != "")
+            {
+                cache[repostKey] = (snapshot, utcNow, priceSnapshot);
+            }
+        }
+    }
+
+    private bool CheckBudgetUnlocked(int effectiveDailyLimit, AiPriority priority, DateTime nowLocal, out string limitReason)
+    {
+        limitReason = "";
+        if (effectiveDailyLimit <= 0 || callsToday >= effectiveDailyLimit)
+        {
+            limitReason = "AI: limit reached";
+            return false;
+        }
+
+        // Urgent / SUPER DEAL / PRICE ERROR bypass hourly pacing & evening reserve up to the hard daily limit
+        if (priority == AiPriority.High || effectiveDailyLimit < 20)
+        {
+            return true;
+        }
+
+        int remaining = effectiveDailyLimit - callsToday;
+        if (nowLocal.Hour < 17)
+        {
+            int eveningReserve = (int)Math.Ceiling(effectiveDailyLimit * 0.30);
+            int lowPriorityFloor = (int)Math.Ceiling(effectiveDailyLimit * 0.45);
+            if (priority == AiPriority.Low && remaining <= lowPriorityFloor)
+            {
+                limitReason = "AI: limit reached (evening reserve)";
+                return false;
+            }
+            if (priority == AiPriority.Normal && remaining <= eveningReserve)
+            {
+                limitReason = "AI: limit reached (evening reserve)";
+                return false;
+            }
+        }
+
+        double currentWeight = GetHourWeight(nowLocal.Hour);
+        double remainingWeight = GetRemainingDayWeight(nowLocal.Hour);
+        int startOfHourRemaining = remaining + callsThisHour;
+        int hourlyBudget = Math.Max(2, (int)Math.Ceiling(startOfHourRemaining * currentWeight / remainingWeight));
+        int allowedThisHour = priority == AiPriority.Low ? Math.Max(1, hourlyBudget / 2) : hourlyBudget;
+
+        if (callsThisHour >= allowedThisHour)
+        {
+            limitReason = "AI: limit reached";
+            return false;
+        }
+
+        return true;
+    }
+
+    public bool CanAfford(
+        BotSettings settings,
+        AiPriority priority,
+        bool isOwner,
+        out string limitReason,
+        DateTime? localNowOverride = null)
+    {
+        limitReason = "";
+        if (!IsReady(settings))
+        {
+            return false;
+        }
+
+        DateTime nowLocal = localNowOverride ?? DateTime.Now;
+        int effectiveDailyLimit = GetEffectiveDailyLimit(settings, isOwner);
+        lock (cacheLock)
+        {
+            RolloverDayUnlocked(nowLocal);
+            return CheckBudgetUnlocked(effectiveDailyLimit, priority, nowLocal, out limitReason);
+        }
+    }
+
+    public bool TryReserveQuota(
+        BotSettings settings,
+        AiPriority priority,
+        bool isOwner,
+        out string limitReason,
+        DateTime? localNowOverride = null)
+    {
+        limitReason = "";
+        DateTime nowLocal = localNowOverride ?? DateTime.Now;
+        int effectiveDailyLimit = GetEffectiveDailyLimit(settings, isOwner);
+        lock (cacheLock)
+        {
+            RolloverDayUnlocked(nowLocal);
+            if (!CheckBudgetUnlocked(effectiveDailyLimit, priority, nowLocal, out limitReason))
+            {
+                return false;
+            }
+
+            callsToday++;
+            callsThisHour++;
+            return true;
+        }
+    }
+
     public async Task<AiGradeResult?> GradeAsync(
         Listing ad,
         SearchRule rule,
         BotSettings settings,
-        IReadOnlyList<(bool Good, string Title, double Price)>? feedbackExamples = null)
+        IReadOnlyList<(bool Good, string Title, double Price)>? feedbackExamples = null,
+        AiPriority priority = AiPriority.Normal,
+        bool isOwner = true)
+    {
+        var (result, _) = await GradeWithStatusAsync(ad, rule, settings, feedbackExamples, priority, isOwner);
+        return result;
+    }
+
+    public async Task<(AiGradeResult? Result, string LimitNote)> GradeWithStatusAsync(
+        Listing ad,
+        SearchRule rule,
+        BotSettings settings,
+        IReadOnlyList<(bool Good, string Title, double Price)>? feedbackExamples = null,
+        AiPriority priority = AiPriority.Normal,
+        bool isOwner = true,
+        DateTime? localNowOverride = null)
     {
         if (!IsReady(settings))
         {
-            return null;
+            return (null, "");
         }
 
-        string cacheKey = $"{ad.Id}|{Math.Round(ad.Price, 2).ToString(System.Globalization.CultureInfo.InvariantCulture)}|{rule.Key.ToLowerInvariant()}|{rule.MaxPrice}|{rule.Intent.ToLowerInvariant()}";
-        lock (cacheLock)
+        bool foundCache = TryLookupCachedGrade(ad, rule, out AiGradeResult? cached, out bool needsRegrade);
+        if (foundCache && !needsRegrade)
         {
-            RolloverDayUnlocked();
-            if (!string.IsNullOrEmpty(ad.Id) && cache.TryGetValue(cacheKey, out AiGradeResult? cached))
-            {
-                return cached;
-            }
+            return (cached, "");
+        }
 
-            if (callsToday >= settings.AiDailyLimit)
+        DateTime nowLocal = localNowOverride ?? DateTime.Now;
+        int reservedHour = nowLocal.Hour;
+        DateOnly reservedDate = DateOnly.FromDateTime(nowLocal);
+        if (!TryReserveQuota(settings, priority, isOwner, out string limitNote, nowLocal))
+        {
+            // When a >15% price drop can't re-grade because quota/pacing is full, reuse the cached verdict instead of empty
+            if (foundCache && cached != null)
             {
-                return null;
+                return (cached, "");
             }
-
-            // Reserve daily quota slot atomically before HTTP so parallel alert workers cannot burst past AiDailyLimit
-            callsToday++;
+            return (null, limitNote);
         }
 
         string provider = settings.AiProvider.ToLowerInvariant();
@@ -188,28 +541,22 @@ public class AiGrader
             string rawResponse = await CallProviderAsync(provider, apiKey, model, settings.AiBaseUrl, prompt, images, maxTokens: 320);
             if (string.IsNullOrWhiteSpace(rawResponse))
             {
-                return null;
+                return foundCache && cached != null ? (cached, "") : (null, "");
             }
 
             succeeded = true;
             AiGradeResult? parsed = ParseGradeJson(rawResponse);
-            if (parsed != null && !string.IsNullOrEmpty(ad.Id))
+            if (parsed != null)
             {
-                lock (cacheLock)
-                {
-                    if (cache.Count >= 5000)
-                    {
-                        cache.Clear();
-                    }
-                    cache[cacheKey] = parsed;
-                }
+                StoreCachedGrade(ad, rule, parsed);
+                return (parsed, "");
             }
-            return parsed;
+            return foundCache && cached != null ? (cached, "") : (null, "");
         }
         catch (Exception ex)
         {
             BotLog.Write($"AI grader ({provider}/{model}) failed for '{ad.Title}': {ex.Message}");
-            return null;
+            return foundCache && cached != null ? (cached, "") : (null, "");
         }
         finally
         {
@@ -217,7 +564,14 @@ public class AiGrader
             {
                 lock (cacheLock)
                 {
-                    if (callsToday > 0) callsToday--;
+                    if (usageDate == reservedDate && callsToday > 0)
+                    {
+                        callsToday--;
+                        if (currentHour == reservedHour && callsThisHour > 0)
+                        {
+                            callsThisHour--;
+                        }
+                    }
                 }
             }
         }
@@ -235,12 +589,13 @@ public class AiGrader
 
         lock (cacheLock)
         {
-            RolloverDayUnlocked();
+            RolloverDayUnlocked(DateTime.Now);
             if (callsToday >= settings.AiDailyLimit)
             {
                 return result;
             }
             callsToday++;
+            callsThisHour++;
         }
 
         string provider = settings.AiProvider.ToLowerInvariant();
@@ -317,6 +672,7 @@ public class AiGrader
                 lock (cacheLock)
                 {
                     if (callsToday > 0) callsToday--;
+                    if (callsThisHour > 0) callsThisHour--;
                 }
             }
         }
@@ -741,13 +1097,20 @@ public class AiGrader
         };
     }
 
-    private void RolloverDayUnlocked()
+    private void RolloverDayUnlocked(DateTime nowLocal)
     {
-        DateOnly today = DateOnly.FromDateTime(DateTime.Now);
+        DateOnly today = DateOnly.FromDateTime(nowLocal);
         if (today != usageDate)
         {
             usageDate = today;
+            currentHour = nowLocal.Hour;
             callsToday = 0;
+            callsThisHour = 0;
+        }
+        else if (nowLocal.Hour != currentHour)
+        {
+            currentHour = nowLocal.Hour;
+            callsThisHour = 0;
         }
     }
 }

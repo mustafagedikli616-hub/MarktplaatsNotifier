@@ -12,7 +12,9 @@ public class SoldRecord
     public int MinutesOnline { get; set; }
     public bool WasAlerted { get; set; }
     public bool Uncapped { get; set; }
+    public bool EligibleForAlert { get; set; }
     public string VariantKey { get; set; } = "";
+    public string ConditionBand { get; set; } = VariantClassifier.ConditionUsed;
     public DateTime SoldAt { get; set; } = DateTime.Now;
 }
 
@@ -32,7 +34,9 @@ public class SoldTracker
         public int CategoryId { get; set; }
         public double Price { get; set; }
         public bool Uncapped { get; set; }
+        public bool EligibleForAlert { get; set; }
         public string VariantKey { get; set; } = "";
+        public string ConditionBand { get; set; } = VariantClassifier.ConditionUsed;
         public DateTime FirstSeen { get; set; }
         public DateTime LastSeen { get; set; }
     }
@@ -82,6 +86,10 @@ public class SoldTracker
                                     : rec.SearchKey;
                                 rec.VariantKey = VariantClassifier.Extract(rec.Title, baseQ)?.Key ?? "";
                             }
+                            if (string.IsNullOrEmpty(rec.ConditionBand))
+                            {
+                                rec.ConditionBand = VariantClassifier.ClassifyConditionBand("", rec.Title);
+                            }
                             soldRecords[rec.Id] = rec;
                         }
                     }
@@ -127,7 +135,8 @@ public class SoldTracker
         Func<Listing, string>? resolveSearchKey = null,
         Func<string, bool>? wasAlertedCheck = null,
         DateTime? nowOverride = null,
-        bool uncapped = false)
+        bool uncapped = false,
+        Func<Listing, string, bool>? isEligibleForAlert = null)
     {
         List<SoldRecord> newlySold = new List<SoldRecord>();
         if (ads.Count < 3)
@@ -217,7 +226,9 @@ public class SoldTracker
                             MinutesOnline = mins,
                             WasAlerted = wasAlertedCheck?.Invoke(tracked.Id) ?? false,
                             Uncapped = tracked.Uncapped,
+                            EligibleForAlert = tracked.EligibleForAlert,
                             VariantKey = tracked.VariantKey,
+                            ConditionBand = tracked.ConditionBand,
                             SoldAt = now
                         };
                         soldRecords[rec.Id] = rec;
@@ -263,6 +274,11 @@ public class SoldTracker
                     {
                         existing.Uncapped = true;
                     }
+                    if (isEligibleForAlert != null)
+                    {
+                        existing.EligibleForAlert = isEligibleForAlert(ad, existing.SearchKey);
+                    }
+                    existing.ConditionBand = VariantClassifier.ClassifyConditionBand(ad.Condition, ad.Title, ad.Description);
                     if (VariantClassifier.IsAmbiguousKey(existing.VariantKey) && !string.IsNullOrEmpty(ad.Description))
                     {
                         string exBase = existing.SearchKey.Contains('|')
@@ -295,7 +311,9 @@ public class SoldTracker
                             CategoryId = ad.CategoryId,
                             Price = ad.Price,
                             Uncapped = uncapped,
+                            EligibleForAlert = isEligibleForAlert?.Invoke(ad, sKey) ?? false,
                             VariantKey = VariantClassifier.Extract(ad.Title, baseQ, ad.Description)?.Key ?? "",
+                            ConditionBand = VariantClassifier.ClassifyConditionBand(ad.Condition, ad.Title, ad.Description),
                             FirstSeen = ad.PostedAt != DateTime.MinValue && (now - ad.PostedAt).TotalMinutes is >= 0 and <= 60
                                 ? ad.PostedAt
                                 : now,
@@ -333,7 +351,8 @@ public class SoldTracker
         int subCategory = 0,
         int days = 30,
         bool uncappedOnly = false,
-        string? variantKey = null)
+        string? variantKey = null,
+        string? conditionBand = null)
     {
         string baseQuery = searchKey.Contains('|')
             ? searchKey.Substring(0, searchKey.IndexOf('|'))
@@ -373,6 +392,15 @@ public class SoldTracker
                     continue;
                 }
 
+                if (!string.IsNullOrEmpty(conditionBand))
+                {
+                    string recBand = string.IsNullOrEmpty(rec.ConditionBand) ? VariantClassifier.ConditionUsed : rec.ConditionBand;
+                    if (!recBand.Equals(conditionBand, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                }
+
                 prices.Add(rec.Price);
             }
 
@@ -387,6 +415,20 @@ public class SoldTracker
         {
             return soldRecords.Values
                 .Where(r => r.SoldAt >= cutoff && r.MinutesOnline <= maxMinutes)
+                .OrderBy(r => r.MinutesOnline)
+                .ToList();
+        }
+    }
+
+    // Returns only fast sales the bot actually SHOULD have alerted (title matched, <= max, no accessory/skip-word/DAGTOPPER)
+    // so weekly missed-deals reports never get drowned by overpriced listings or accessories.
+    public List<SoldRecord> GetMissedEligibleFastSales(int days = 7, int maxMinutes = 60)
+    {
+        DateTime cutoff = DateTime.Now.AddDays(-days);
+        lock (syncLock)
+        {
+            return soldRecords.Values
+                .Where(r => r.SoldAt >= cutoff && r.MinutesOnline <= maxMinutes && r.EligibleForAlert && !r.WasAlerted)
                 .OrderBy(r => r.MinutesOnline)
                 .ToList();
         }

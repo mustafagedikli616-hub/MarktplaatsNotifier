@@ -176,7 +176,10 @@ public class UserSession
         recentSentPath = Path.Combine(dataDir, "recent_sent.json");
 
         Telegram = new Telegram(telegramClient, token, chatId);
-        SearchList = new SearchList(dataDir);
+        SearchList = new SearchList(dataDir)
+        {
+            MaxRules = isOwner ? 0 : BotSettings.DefaultMaxSearchesPerNonOwner
+        };
         bool hadSettingsFile = File.Exists(Path.Combine(dataDir, "settings.json"));
         Settings = BotSettings.Load(dataDir);
         if (!hadSettingsFile && pickupKm > 0)

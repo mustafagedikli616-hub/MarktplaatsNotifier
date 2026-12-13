@@ -29,6 +29,11 @@ public class SearchStats
         new Dictionary<string, SearchStatEntry>(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, List<(DateTime RecordedAtUtc, double DelayMin)>> speedSamplesBySource =
         new Dictionary<string, List<(DateTime, double)>>(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, List<(DateTime RecordedAtUtc, double DelayMin)>> speedSamplesByPath =
+        new Dictionary<string, List<(DateTime, double)>>(StringComparer.OrdinalIgnoreCase);
+    private DateOnly categoryHealthDate = DateOnly.FromDateTime(DateTime.Now);
+    private readonly Dictionary<string, (int Overflows, int Blinds)> categoryHealthToday =
+        new Dictionary<string, (int, int)>(StringComparer.OrdinalIgnoreCase);
     private DateTime lastSaveUtc = DateTime.UtcNow;
 
     public SearchStats(string? dataDir = null)
@@ -205,11 +210,67 @@ public class SearchStats
     // Returns median alert age per source restricted to recent alerts (e.g. last 2 hours for /status).
     public Dictionary<string, (double MedianMin, int Samples)> GetRecentSourceSpeedMedians(TimeSpan window, DateTime? nowUtcOverride = null)
     {
+        return GetRecentSpeedMediansFrom(speedSamplesBySource, window, nowUtcOverride);
+    }
+
+    public void RecordPathSpeed(string foundVia, double delayMinutes, DateTime? recordedAtUtc = null)
+    {
+        if (string.IsNullOrWhiteSpace(foundVia) || delayMinutes < 0 || delayMinutes > 1440)
+        {
+            return;
+        }
+
+        lock (syncLock)
+        {
+            if (!speedSamplesByPath.TryGetValue(foundVia, out var list))
+            {
+                list = new List<(DateTime, double)>();
+                speedSamplesByPath[foundVia] = list;
+            }
+
+            list.Add((recordedAtUtc ?? DateTime.UtcNow, Math.Round(delayMinutes, 1)));
+            if (list.Count > 400)
+            {
+                list.RemoveRange(0, list.Count - 400);
+            }
+        }
+    }
+
+    public Dictionary<string, (double MedianMin, int Samples)> GetPathSpeedMedians()
+    {
+        Dictionary<string, (double, int)> res = new Dictionary<string, (double, int)>(StringComparer.OrdinalIgnoreCase);
+        lock (syncLock)
+        {
+            foreach (var kv in speedSamplesByPath)
+            {
+                if (kv.Value.Count == 0)
+                {
+                    continue;
+                }
+
+                List<double> sorted = kv.Value.Select(s => s.DelayMin).OrderBy(x => x).ToList();
+                res[kv.Key] = (sorted[sorted.Count / 2], sorted.Count);
+            }
+        }
+
+        return res;
+    }
+
+    public Dictionary<string, (double MedianMin, int Samples)> GetRecentPathSpeedMedians(TimeSpan window, DateTime? nowUtcOverride = null)
+    {
+        return GetRecentSpeedMediansFrom(speedSamplesByPath, window, nowUtcOverride);
+    }
+
+    private Dictionary<string, (double MedianMin, int Samples)> GetRecentSpeedMediansFrom(
+        Dictionary<string, List<(DateTime RecordedAtUtc, double DelayMin)>> store,
+        TimeSpan window,
+        DateTime? nowUtcOverride)
+    {
         Dictionary<string, (double, int)> res = new Dictionary<string, (double, int)>(StringComparer.OrdinalIgnoreCase);
         DateTime cutoffUtc = (nowUtcOverride ?? DateTime.UtcNow) - window;
         lock (syncLock)
         {
-            foreach (var kv in speedSamplesBySource)
+            foreach (var kv in store)
             {
                 List<double> recent = kv.Value
                     .Where(s => s.RecordedAtUtc >= cutoffUtc)
@@ -226,6 +287,58 @@ public class SearchStats
         }
 
         return res;
+    }
+
+    private void RolloverCategoryHealthUnlocked(DateTime nowLocal)
+    {
+        DateOnly today = DateOnly.FromDateTime(nowLocal);
+        if (today != categoryHealthDate)
+        {
+            categoryHealthDate = today;
+            categoryHealthToday.Clear();
+        }
+    }
+
+    public void RecordCategoryOverflow(string feedKey, DateTime? nowLocalOverride = null)
+    {
+        if (string.IsNullOrWhiteSpace(feedKey))
+        {
+            return;
+        }
+
+        DateTime nowLocal = nowLocalOverride ?? DateTime.Now;
+        lock (syncLock)
+        {
+            RolloverCategoryHealthUnlocked(nowLocal);
+            (int Overflows, int Blinds) cur = categoryHealthToday.GetValueOrDefault(feedKey);
+            categoryHealthToday[feedKey] = (cur.Overflows + 1, cur.Blinds);
+        }
+    }
+
+    public void RecordCategoryBlind(string feedKey, DateTime? nowLocalOverride = null)
+    {
+        if (string.IsNullOrWhiteSpace(feedKey))
+        {
+            return;
+        }
+
+        DateTime nowLocal = nowLocalOverride ?? DateTime.Now;
+        lock (syncLock)
+        {
+            RolloverCategoryHealthUnlocked(nowLocal);
+            (int Overflows, int Blinds) cur = categoryHealthToday.GetValueOrDefault(feedKey);
+            categoryHealthToday[feedKey] = (cur.Overflows, cur.Blinds + 1);
+        }
+    }
+
+    public Dictionary<string, (int Overflows, int Blinds)> GetTodayCategoryHealth(DateTime? nowLocalOverride = null)
+    {
+        DateTime nowLocal = nowLocalOverride ?? DateTime.Now;
+        lock (syncLock)
+        {
+            RolloverCategoryHealthUnlocked(nowLocal);
+            return new Dictionary<string, (int Overflows, int Blinds)>(categoryHealthToday, StringComparer.OrdinalIgnoreCase);
+        }
     }
 
     // Finds active searches with no Telegram alert in at least silentDays (default 14 days) for /searchstats cleanup.

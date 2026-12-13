@@ -17,6 +17,7 @@ public class HistoryEntry
     public string VariantKey { get; set; } = "";
     public string VariantLabel { get; set; } = "";
     public bool VariantStrict { get; set; } = false;
+    public string ConditionBand { get; set; } = VariantClassifier.ConditionUsed;
     // True only when observed from an uncapped source (uncapped market survey or uncapped category firehose)
     // so auto-pricing MarketMedian can never drift downward from capped search results.
     public bool Uncapped { get; set; } = false;
@@ -138,6 +139,10 @@ public class ListingHistory
                         entry.VariantLabel = fromTitle.Label;
                         entry.VariantStrict = fromTitle.StrictIsolation;
                     }
+                    string savedCondBand = parts.Length > 12 ? parts[12].Trim().ToLowerInvariant() : "";
+                    entry.ConditionBand = savedCondBand is VariantClassifier.ConditionNew or VariantClassifier.ConditionUsed
+                        ? savedCondBand
+                        : VariantClassifier.ClassifyConditionBand("", entry.Title);
                     if (isUncapped && !string.IsNullOrWhiteSpace(entry.Search))
                     {
                         entry.UncappedSearches.Add(entry.Search);
@@ -205,10 +210,15 @@ public class ListingHistory
         DateTime now = DateTime.Now;
         string cleanSearch = Clean(search);
         VariantInfo? adVariant = VariantClassifier.Extract(ad.Title, ExtractBaseQuery(cleanSearch), ad.Description);
+        string adCondBand = VariantClassifier.ClassifyConditionBand(ad.Condition, ad.Title, ad.Description);
         if (entries.TryGetValue(ad.Id, out HistoryEntry? entry))
         {
             entry.LastSeen = now;
             ApplyOrUpgradeVariant(entry, adVariant);
+            if (!string.IsNullOrEmpty(ad.Condition) || adCondBand == VariantClassifier.ConditionNew)
+            {
+                entry.ConditionBand = adCondBand;
+            }
             if (uncapped)
             {
                 entry.Uncapped = true;
@@ -260,6 +270,7 @@ public class ListingHistory
             LastSeen = now,
             Seller = Clean(ad.SellerName),
             Title = Clean(ad.Title),
+            ConditionBand = adCondBand,
             Uncapped = uncapped,
             LastUncappedSeen = uncapped ? now : DateTime.MinValue
         };
@@ -337,8 +348,8 @@ public class ListingHistory
         return TypicalPrice(searchKeyOrQuery, category, out count, extraPrices, listingTitle: null, listingDescription: null, out _);
     }
 
-    // Variant-aware TypicalPrice: splits multi-tier product pools (e.g. MacBook Intel Air vs M1/M2/M3 Pro,
-    // Switch Lite vs OLED, PS5 Digital vs Disc vs Pro, iPhone/GPU/RAM models) so incompatible generations never blend.
+    // Variant- & condition-aware TypicalPrice: splits multi-tier product pools (e.g. MacBook Intel Air vs M1/M2/M3 Pro,
+    // Switch Lite vs OLED, PS5 Digital vs Disc vs Slim vs Pro, iPhone/GPU/RAM models) AND separates new/sealed from used.
     public double TypicalPrice(
         string searchKeyOrQuery,
         int category,
@@ -346,7 +357,8 @@ public class ListingHistory
         IEnumerable<double>? extraPrices,
         string? listingTitle,
         string? listingDescription,
-        out string variantLabel)
+        out string variantLabel,
+        string? listingCondition = null)
     {
         variantLabel = "";
         if (category <= 0)
@@ -363,13 +375,19 @@ public class ListingHistory
             ? VariantClassifier.Extract(listingTitle, baseQuery, listingDescription ?? "")
             : null;
 
+        string targetConditionBand = (!string.IsNullOrWhiteSpace(listingTitle) || !string.IsNullOrWhiteSpace(listingCondition))
+            ? VariantClassifier.ClassifyConditionBand(listingCondition, listingTitle, listingDescription)
+            : (VariantClassifier.QueryWantsNewCondition(baseQuery) ? VariantClassifier.ConditionNew : VariantClassifier.ConditionUsed);
+
         List<double> prices = new List<double>();
         List<double> fallbackAllPrices = new List<double>();
         lock (listLock)
         {
             foreach (HistoryEntry entry in entries.Values)
             {
+                string entryBand = string.IsNullOrEmpty(entry.ConditionBand) ? VariantClassifier.ConditionUsed : entry.ConditionBand;
                 if (entry.Category == category &&
+                    entryBand.Equals(targetConditionBand, StringComparison.OrdinalIgnoreCase) &&
                     EntryMatchesSearch(entry, searchKeyOrQuery, baseQuery, category, includeUncappedSearches: true) &&
                     entry.Price >= 15 &&
                     !Filters.IsNotForSale(entry.Title) &&
@@ -409,13 +427,15 @@ public class ListingHistory
         {
             if (prices.Count >= MinListingsForVariantTypical)
             {
-                variantLabel = targetVariant.Label;
+                variantLabel = targetConditionBand == VariantClassifier.ConditionNew
+                    ? $"{targetVariant.Label} · nieuw/sealed"
+                    : targetVariant.Label;
                 count = prices.Count;
                 prices.Sort();
                 return prices[count / 2];
             }
 
-            // Strict variants (e.g. Intel MacBook Air vs M-series, Switch Lite vs OLED) NEVER fall back to mixed pool!
+            // Strict variants (e.g. Intel MacBook Air vs M-series, Switch Lite vs OLED, PS5 Digital vs Disc/Slim) NEVER fall back to mixed pool!
             if (targetVariant.StrictIsolation)
             {
                 count = prices.Count;
@@ -432,6 +452,10 @@ public class ListingHistory
             return 0;
         }
 
+        if (targetConditionBand == VariantClassifier.ConditionNew)
+        {
+            variantLabel = "nieuw/sealed";
+        }
         prices.Sort();
         return prices[count / 2];
     }
@@ -445,6 +469,18 @@ public class ListingHistory
             ? searchKeyOrQuery.Substring(0, searchKeyOrQuery.IndexOf('|'))
             : searchKeyOrQuery;
 
+        // If the query itself targets a specific concrete variant (e.g. "ps5 digital", "macbook air m1"),
+        // MarketMedian already isolates that exact variant so the pool is not mixed.
+        VariantInfo? queryVariant = VariantClassifier.Extract(baseQuery, baseQuery);
+        if (queryVariant != null && !VariantClassifier.IsAmbiguousKey(queryVariant.Key))
+        {
+            return false;
+        }
+
+        string targetCondition = VariantClassifier.QueryWantsNewCondition(baseQuery)
+            ? VariantClassifier.ConditionNew
+            : VariantClassifier.ConditionUsed;
+
         Dictionary<string, (string Label, List<double> Prices)> byVariant =
             new Dictionary<string, (string, List<double>)>(StringComparer.OrdinalIgnoreCase);
 
@@ -453,6 +489,12 @@ public class ListingHistory
             foreach (HistoryEntry entry in entries.Values)
             {
                 if (!entry.Uncapped || entry.Price < 15)
+                {
+                    continue;
+                }
+
+                string entryBand = string.IsNullOrEmpty(entry.ConditionBand) ? VariantClassifier.ConditionUsed : entry.ConditionBand;
+                if (!entryBand.Equals(targetCondition, StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
@@ -599,12 +641,35 @@ public class ListingHistory
         newestSeen = latest;
     }
 
-    // Computes uncapped market median across all prices for a search (optionally blending confirmed uncapped fast-sold prices)
-    public double MarketMedian(string searchKeyOrQuery, int l2Category, int minSamples, out int count, IEnumerable<double>? extraSoldPrices = null)
+    // Computes uncapped market median across all prices for a search, comparing like with like:
+    // - isolates condition band ("used" by default, or "new" when query explicitly asks for nieuw/sealed/bnib)
+    // - isolates model variant when the search query itself specifies one (e.g. "ps5 digital", "ps5 slim disc")
+    public double MarketMedian(
+        string searchKeyOrQuery,
+        int l2Category,
+        int minSamples,
+        out int count,
+        IEnumerable<double>? extraSoldPrices = null,
+        string? conditionBand = null,
+        string? variantKey = null)
     {
         string baseQuery = searchKeyOrQuery.Contains('|')
             ? searchKeyOrQuery.Substring(0, searchKeyOrQuery.IndexOf('|'))
             : searchKeyOrQuery;
+
+        string targetCondition = !string.IsNullOrWhiteSpace(conditionBand)
+            ? conditionBand
+            : (VariantClassifier.QueryWantsNewCondition(baseQuery) ? VariantClassifier.ConditionNew : VariantClassifier.ConditionUsed);
+
+        string targetVariantKey = variantKey ?? "";
+        if (targetVariantKey == "")
+        {
+            VariantInfo? queryVariant = VariantClassifier.Extract(baseQuery, baseQuery);
+            if (queryVariant != null && !VariantClassifier.IsAmbiguousKey(queryVariant.Key))
+            {
+                targetVariantKey = queryVariant.Key;
+            }
+        }
 
         List<double> prices = new List<double>();
         lock (listLock)
@@ -612,6 +677,18 @@ public class ListingHistory
             foreach (HistoryEntry entry in entries.Values)
             {
                 if (!entry.Uncapped)
+                {
+                    continue;
+                }
+
+                string entryBand = string.IsNullOrEmpty(entry.ConditionBand) ? VariantClassifier.ConditionUsed : entry.ConditionBand;
+                if (!entryBand.Equals(targetCondition, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (targetVariantKey != "" &&
+                    !entry.VariantKey.Equals(targetVariantKey, StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
@@ -925,7 +1002,8 @@ public class ListingHistory
                 entry.LastUncappedSeen != DateTime.MinValue
                     ? entry.LastUncappedSeen.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture)
                     : "",
-                Clean(entry.VariantKey)));
+                Clean(entry.VariantKey),
+                Clean(string.IsNullOrEmpty(entry.ConditionBand) ? VariantClassifier.ConditionUsed : entry.ConditionBand)));
         }
 
         foreach (string id in tooOld)

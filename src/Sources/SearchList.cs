@@ -208,6 +208,9 @@ public class SearchList
         return AddRule(rule!);
     }
 
+    // Optional cap on total rules (0 = unlimited for owner; non-owner users are capped to protect request budget)
+    public int MaxRules { get; set; } = 0;
+
     public string AddRule(SearchRule rule)
     {
         SearchRule copy = rule.Clone();
@@ -223,6 +226,11 @@ public class SearchList
             {
                 string catNote = copy.Category != "" ? $" (cat {copy.Category})" : "";
                 return $"⚠️ \"{copy.Query}\"{catNote} is already in your list.";
+            }
+
+            if (MaxRules > 0 && Rules.Count >= MaxRules)
+            {
+                return $"⚠️ Limit reached: max {MaxRules} searches per user. Delete one first via /list.";
             }
 
             copy.Id = nextRuleId++;

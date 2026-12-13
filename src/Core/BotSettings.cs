@@ -5,6 +5,10 @@ namespace MarktplaatsNotifier;
 
 public class BotSettings
 {
+    public const int DefaultMaxSearchesPerNonOwner = 25;
+    public const int DefaultNonOwnerMaxRequestsPerHour = 120;
+    public const int DefaultNonOwnerSharedAiDailyLimit = 25;
+
     public string Language { get; set; } = "en";
     public int PickupKm { get; set; } = 25;
     public bool QuietNightsEnabled { get; set; } = true;

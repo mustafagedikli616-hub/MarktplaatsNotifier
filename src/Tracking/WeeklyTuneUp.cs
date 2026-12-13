@@ -191,9 +191,11 @@ public class WeeklyTuneUp
         List<SearchRule> rules = user.SearchList.GetRulesSnapshot();
         List<TuneUpSuggestion> newSuggestions = new List<TuneUpSuggestion>();
 
-        // 1. Weekly Report stats (alerts, hit rate, speed per source, missed fast deals, profit)
+        // 1. Weekly Report stats (alerts, hit rate, speed per source & path, feed health, missed fast deals, profit)
         Dictionary<string, int> sentBySource = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, List<double>> delaysBySource = new Dictionary<string, List<double>>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, List<double>> delaysByPath = new Dictionary<string, List<double>>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, (int Overflows, int Blinds)> feedHealthWeek = new Dictionary<string, (int, int)>(StringComparer.OrdinalIgnoreCase);
         int sentTotal = 0;
         int skippedTotal = 0;
         int goodVotes = 0;
@@ -211,7 +213,7 @@ public class WeeklyTuneUp
                 string alertType = EventLog.ReadStr(ev.Data, "alert");
                 double delay = EventLog.ReadDouble(ev.Data, "delayMin");
                 if (!alertType.Equals("PRICE DROP", StringComparison.OrdinalIgnoreCase) &&
-                    delay > 0 && delay < 1440)
+                    delay >= 0 && delay < 1440)
                 {
                     if (!delaysBySource.TryGetValue(src, out List<double>? list))
                     {
@@ -219,6 +221,15 @@ public class WeeklyTuneUp
                         delaysBySource[src] = list;
                     }
                     list.Add(delay);
+
+                    string foundVia = EventLog.ReadStr(ev.Data, "foundVia");
+                    if (foundVia == "") foundVia = src;
+                    if (!delaysByPath.TryGetValue(foundVia, out List<double>? pList))
+                    {
+                        pList = new List<double>();
+                        delaysByPath[foundVia] = pList;
+                    }
+                    pList.Add(delay);
                 }
             }
             else if (ev.Type == "skipped")
@@ -231,11 +242,23 @@ public class WeeklyTuneUp
                 if (vote.Equals("good", StringComparison.OrdinalIgnoreCase)) goodVotes++;
                 else if (vote.Equals("bad", StringComparison.OrdinalIgnoreCase)) badVotes++;
             }
+            else if (ev.Type == "feed_health")
+            {
+                string feed = EventLog.ReadStr(ev.Data, "feed");
+                string kind = EventLog.ReadStr(ev.Data, "kind");
+                if (feed != "")
+                {
+                    (int Overflows, int Blinds) cur = feedHealthWeek.GetValueOrDefault(feed);
+                    if (kind.Equals("overflow", StringComparison.OrdinalIgnoreCase))
+                        feedHealthWeek[feed] = (cur.Overflows + 1, cur.Blinds);
+                    else if (kind.Equals("blind", StringComparison.OrdinalIgnoreCase))
+                        feedHealthWeek[feed] = (cur.Overflows, cur.Blinds + 1);
+                }
+            }
         }
 
         List<SoldRecord> fastSales = user.SoldTracker.GetRecentFastSales(7, 60);
-        int unalertedFastCount = fastSales.Count(s => !s.WasAlerted);
-        List<SoldRecord> missedFast = fastSales.Where(s => !s.WasAlerted).Take(5).ToList();
+        List<SoldRecord> missedEligibleFast = user.SoldTracker.GetMissedEligibleFastSales(7, 60);
 
         DateTime weekAgo = DateTime.Now.AddDays(-7);
         List<FlipItem> soldThisWeek = user.FlipTracker.AllItems
@@ -270,10 +293,30 @@ public class WeeklyTuneUp
             sb.AppendLine($"⚡ <b>Median speed:</b> {Encode(speedLine)}");
         }
 
-        if (fastSales.Count > 0)
+        if (delaysByPath.Count > 0)
         {
-            sb.AppendLine($"💨 <b>Fast sales (&lt;60m):</b> {fastSales.Count} tracked ({unalertedFastCount} unalerted)");
-            foreach (SoldRecord mf in missedFast.Take(2))
+            string pathLine = string.Join(" · ", delaysByPath.OrderBy(kv => kv.Key).Select(kv =>
+            {
+                kv.Value.Sort();
+                double med = kv.Value[kv.Value.Count / 2];
+                return $"{kv.Key} {med:0.0}m ({kv.Value.Count})";
+            }));
+            sb.AppendLine($"🛣️ <b>Delay by path:</b> {Encode(pathLine)}");
+        }
+
+        if (feedHealthWeek.Count > 0)
+        {
+            string healthLine = string.Join(" · ", feedHealthWeek
+                .OrderByDescending(kv => kv.Value.Overflows + kv.Value.Blinds)
+                .Take(6)
+                .Select(kv => $"{kv.Key} ({kv.Value.Overflows} ov / {kv.Value.Blinds} blind)"));
+            sb.AppendLine($"📡 <b>Feed health (7d):</b> {Encode(healthLine)}");
+        }
+
+        if (missedEligibleFast.Count > 0 || fastSales.Count > 0)
+        {
+            sb.AppendLine($"💨 <b>Missed fast deals (&lt;60m):</b> {missedEligibleFast.Count} eligible ({fastSales.Count} market sales tracked)");
+            foreach (SoldRecord mf in missedEligibleFast.Take(3))
             {
                 sb.AppendLine($"   • {Encode(Telegram.SafeTruncate(mf.Title, 38))} — {Listing.FormatEuro(mf.Price)} (gone in {mf.MinutesOnline}m)");
             }
@@ -302,8 +345,20 @@ public class WeeklyTuneUp
                 continue;
             }
 
-            List<double> soldPrices = user.SoldTracker.GetRecentSoldPrices(rule.Key, rule.SubCategory, 30, uncappedOnly: true);
-            double median = user.History.MarketMedian(rule.Key, rule.SubCategory, MinAutoPriceSamples, out int count, soldPrices);
+            string targetConditionBand = VariantClassifier.QueryWantsNewCondition(rule.Query)
+                ? VariantClassifier.ConditionNew
+                : VariantClassifier.ConditionUsed;
+            VariantInfo? queryVariant = VariantClassifier.Extract(rule.Query, rule.Query);
+            string? targetVariantKey = queryVariant != null && !VariantClassifier.IsAmbiguousKey(queryVariant.Key)
+                ? queryVariant.Key
+                : null;
+
+            List<double> soldPrices = user.SoldTracker.GetRecentSoldPrices(
+                rule.Key, rule.SubCategory, 30, uncappedOnly: true,
+                variantKey: targetVariantKey, conditionBand: targetConditionBand);
+            double median = user.History.MarketMedian(
+                rule.Key, rule.SubCategory, MinAutoPriceSamples, out int count, soldPrices,
+                conditionBand: targetConditionBand, variantKey: targetVariantKey);
             if (median <= 0 || count < MinAutoPriceSamples)
             {
                 continue;

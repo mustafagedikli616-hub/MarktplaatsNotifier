@@ -1,6 +1,11 @@
 namespace MarktplaatsNotifier;
 
-public record FirehoseBucket(string FeedKey, string L1Category, int L2SubCategory, bool IsHotSubCategory)
+public record FirehoseBucket(
+    string FeedKey,
+    string L1Category,
+    int L2SubCategory,
+    bool IsHotSubCategory,
+    int MaxRulePriceEuros = int.MaxValue)
 {
     public bool IsValuableOrBusy(bool hasUrgentRule)
     {
@@ -10,9 +15,15 @@ public record FirehoseBucket(string FeedKey, string L1Category, int L2SubCategor
                L1Category.Equals("356", StringComparison.OrdinalIgnoreCase);   // Spelcomputers en Games (Consoles)
     }
 
-    public bool MatchesRule(SearchRule rule, HashSet<string> hotFeedKeys)
+    public bool MatchesRule(SearchRule rule, HashSet<string>? hotFeedKeys, int effectiveMaxPrice = -1)
     {
         if (!rule.Category.Equals(L1Category, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        int ruleMax = effectiveMaxPrice >= 0 ? Math.Max(rule.MaxPrice, effectiveMaxPrice) : rule.MaxPrice;
+        if (MaxRulePriceEuros < int.MaxValue && ruleMax > MaxRulePriceEuros)
         {
             return false;
         }
@@ -22,7 +33,9 @@ public record FirehoseBucket(string FeedKey, string L1Category, int L2SubCategor
             return rule.SubCategory == L2SubCategory;
         }
 
-        return rule.SubCategory == 0 || !hotFeedKeys.Contains($"{rule.Category}/{rule.SubCategory}");
+        return rule.SubCategory == 0 ||
+               hotFeedKeys == null ||
+               !hotFeedKeys.Contains($"{rule.Category}/{rule.SubCategory}");
     }
 }
 
@@ -37,6 +50,221 @@ public record KeywordFetchSlot(
     bool CoveredByFirehose)
 {
     public bool IsGrouped => Rules.Count > 1;
+}
+
+public sealed record FirehosePageOutcome(
+    int PageNumber,
+    int TotalAds,
+    int NormalTotal,
+    int NormalNew,
+    long HighestNumericId,
+    bool SawOldNormalAd);
+
+public sealed record FirehoseCatchUpSummary(
+    long NewWatermark,
+    bool Page1Overflowed,
+    bool CatchUpIncomplete,
+    int Page1TotalAds,
+    int Page1NormalTotal,
+    int Page1NormalNew,
+    int PagesFetched,
+    bool AbortedDueToPause,
+    IReadOnlyList<FirehosePageOutcome> Pages);
+
+public sealed record UserSlotInput(
+    string UserId,
+    bool IsOwner,
+    string Postcode,
+    bool FastCategoryMode,
+    IReadOnlyList<SearchRule> Rules,
+    Func<SearchRule, int>? GetEffectiveMax = null);
+
+public sealed record SharedSlotSubscriber(
+    string UserId,
+    bool IsOwner,
+    string Postcode,
+    string OriginalSlotKey,
+    bool CoveredByFirehose,
+    IReadOnlyList<SearchRule> Rules);
+
+public sealed record SharedKeywordSlot(
+    string SlotKey,
+    string FetchQuery,
+    string Category,
+    int SubCategory,
+    bool Urgent,
+    bool Slow,
+    bool CoveredByFirehose,
+    bool IsGrouped,
+    bool IncludesOwner,
+    string RequestPostcode,
+    int ApiMaxPriceEuros,
+    IReadOnlyList<SharedSlotSubscriber> Subscribers)
+{
+    public bool IsMergedAcrossUsers => Subscribers
+        .Select(s => s.UserId)
+        .Distinct(StringComparer.OrdinalIgnoreCase)
+        .Skip(1)
+        .Any();
+}
+
+public class NonOwnerRequestTracker
+{
+    private readonly object syncLock = new object();
+    private readonly Dictionary<string, Queue<DateTime>> requestsByUser =
+        new Dictionary<string, Queue<DateTime>>(StringComparer.OrdinalIgnoreCase);
+
+    public int MaxRequestsPerHour { get; set; }
+
+    public NonOwnerRequestTracker(int maxRequestsPerHour = 120)
+    {
+        MaxRequestsPerHour = Math.Max(1, maxRequestsPerHour);
+    }
+
+    private void PruneUnlocked(Queue<DateTime> q, DateTime utcNow)
+    {
+        DateTime cutoff = utcNow.AddHours(-1);
+        while (q.Count > 0 && q.Peek() < cutoff)
+        {
+            q.Dequeue();
+        }
+    }
+
+    public int GetHourlyCount(string userId, DateTime? utcNowOverride = null)
+    {
+        DateTime utcNow = utcNowOverride ?? DateTime.UtcNow;
+        lock (syncLock)
+        {
+            if (!requestsByUser.TryGetValue(userId, out Queue<DateTime>? q))
+            {
+                return 0;
+            }
+            PruneUnlocked(q, utcNow);
+            return q.Count;
+        }
+    }
+
+    public bool CanMakeRequest(string userId, DateTime? utcNowOverride = null)
+    {
+        return GetHourlyCount(userId, utcNowOverride) < MaxRequestsPerHour;
+    }
+
+    public void RecordRequest(string userId, DateTime? utcNowOverride = null)
+    {
+        if (string.IsNullOrWhiteSpace(userId))
+        {
+            return;
+        }
+
+        DateTime utcNow = utcNowOverride ?? DateTime.UtcNow;
+        lock (syncLock)
+        {
+            if (!requestsByUser.TryGetValue(userId, out Queue<DateTime>? q))
+            {
+                q = new Queue<DateTime>();
+                requestsByUser[userId] = q;
+            }
+            PruneUnlocked(q, utcNow);
+            q.Enqueue(utcNow);
+        }
+    }
+}
+
+public class OwnerPrioritySlotPicker
+{
+    private const int OwnerTurnsPerNonOwnerTurn = 2;
+
+    private readonly object syncLock = new object();
+    private int ownerStreak;
+    private int nonOwnerTurnOffset;
+
+    // Picks the next due shared slot with 2:1 owner turn priority and per-non-owner hourly request caps.
+    // Within each side (owner vs non-owner), Urgent beats Normal beats Slow, breaking ties by oldest due time.
+    public SharedKeywordSlot? PickNextDue(
+        IReadOnlyList<SharedKeywordSlot> slots,
+        Func<SharedKeywordSlot, DateTime> getEarliestDueUtc,
+        NonOwnerRequestTracker? nonOwnerLimiter = null,
+        DateTime? utcNowOverride = null)
+    {
+        if (slots.Count == 0)
+        {
+            return null;
+        }
+
+        DateTime nowUtc = utcNowOverride ?? DateTime.UtcNow;
+        List<(SharedKeywordSlot Slot, DateTime Due)> ownerDue = new List<(SharedKeywordSlot, DateTime)>();
+        List<(SharedKeywordSlot Slot, DateTime Due)> otherDue = new List<(SharedKeywordSlot, DateTime)>();
+
+        foreach (SharedKeywordSlot slot in slots)
+        {
+            DateTime due = getEarliestDueUtc(slot);
+            if (due > nowUtc)
+            {
+                continue;
+            }
+
+            if (slot.IncludesOwner)
+            {
+                ownerDue.Add((slot, due));
+            }
+            else
+            {
+                if (nonOwnerLimiter != null &&
+                    !slot.Subscribers.Any(sub => nonOwnerLimiter.CanMakeRequest(sub.UserId, nowUtc)))
+                {
+                    continue;
+                }
+                otherDue.Add((slot, due));
+            }
+        }
+
+        if (ownerDue.Count == 0 && otherDue.Count == 0)
+        {
+            return null;
+        }
+
+        static SharedKeywordSlot PickBestByTier(List<(SharedKeywordSlot Slot, DateTime Due)> candidates)
+        {
+            return candidates
+                .OrderBy(c => c.Slot.Urgent ? 0 : (c.Slot.Slow ? 2 : 1))
+                .ThenBy(c => c.Due)
+                .First().Slot;
+        }
+
+        lock (syncLock)
+        {
+            if (ownerDue.Count > 0 && (otherDue.Count == 0 || ownerStreak < OwnerTurnsPerNonOwnerTurn))
+            {
+                if (otherDue.Count > 0)
+                {
+                    ownerStreak++;
+                }
+                return PickBestByTier(ownerDue);
+            }
+
+            if (otherDue.Count > 0)
+            {
+                ownerStreak = 0;
+
+                // Round-robin across non-owner users so one heavy non-owner can't starve other friends
+                List<string> distinctUsers = otherDue
+                    .Select(x => x.Slot.Subscribers[0].UserId)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .OrderBy(id => id, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+
+                string targetUser = distinctUsers[nonOwnerTurnOffset % distinctUsers.Count];
+                nonOwnerTurnOffset = (nonOwnerTurnOffset + 1) % distinctUsers.Count;
+
+                List<(SharedKeywordSlot Slot, DateTime Due)> userSlots = otherDue
+                    .Where(x => x.Slot.Subscribers.Any(s => s.UserId.Equals(targetUser, StringComparison.OrdinalIgnoreCase)))
+                    .ToList();
+                return PickBestByTier(userSlots.Count > 0 ? userSlots : otherDue);
+            }
+
+            return PickBestByTier(ownerDue);
+        }
+    }
 }
 
 public class BlindBucketTracker
@@ -218,6 +446,8 @@ public class SearchScheduler
     private const double NightMinSeconds = 600;        // 10 min
     private const double FirehoseBackupMinSeconds = 3600;       // 1h safety sweep
     private const double FirehoseBackupMaxSeconds = 7200;       // 2h safety sweep
+    private const double OverflowFirehoseBackupMinSeconds = 900;  // 15 min temporary safety sweep after bucket overflow
+    private const double OverflowFirehoseBackupMaxSeconds = 1200; // 20 min temporary safety sweep after bucket overflow
     private const double SlowFirehoseBackupMinSeconds = 10800;  // 3h safety sweep for slow tier
     private const double SlowFirehoseBackupMaxSeconds = 14400;  // 4h safety sweep for slow tier
 
@@ -336,13 +566,24 @@ public class SearchScheduler
         }
     }
 
+    public DateTime GetNextCheckUtc(string slotKey)
+    {
+        lock (syncLock)
+        {
+            return nextCheckUtc.GetValueOrDefault(slotKey, DateTime.MinValue);
+        }
+    }
+
     // Staggers ONLY rules actually covered by a healthy (non-blind) L2 subcategory firehose bucket so startup
     // doesn't burst direct keyword queries for searches already watched by a subcategory feed.
     public void EnsureFirehoseBackupScheduled(
         IEnumerable<SearchRule> rules,
         bool fastCategoryMode,
         int hotSubCategoryThreshold = DefaultHotSubCategoryThreshold,
-        IReadOnlySet<string>? blindFeedKeys = null)
+        IReadOnlySet<string>? blindFeedKeys = null,
+        Func<SearchRule, int>? getEffectiveMax = null,
+        IReadOnlyDictionary<string, FirehoseBucket>? sharedCoveredBuckets = null,
+        IReadOnlySet<string>? recentlyOverflowedFeedKeys = null)
     {
         if (!fastCategoryMode)
         {
@@ -350,7 +591,8 @@ public class SearchScheduler
         }
 
         List<SearchRule> ruleList = rules.ToList();
-        HashSet<string> coveredFeeds = GetCoveredFeedKeys(ruleList, hotSubCategoryThreshold, blindFeedKeys);
+        IReadOnlyDictionary<string, FirehoseBucket> coveredBuckets = sharedCoveredBuckets
+            ?? GetCoveredBuckets(ruleList, hotSubCategoryThreshold, blindFeedKeys, getEffectiveMax);
 
         lock (syncLock)
         {
@@ -359,15 +601,49 @@ public class SearchScheduler
             foreach (SearchRule rule in ruleList)
             {
                 string key = rule.Key;
-                if (!IsCoveredByFirehose(rule, coveredFeeds, fastCategoryMode) || nextCheckUtc.ContainsKey(key))
+                int effMax = EffectiveRuleMax(rule, getEffectiveMax);
+                if (!IsCoveredByFirehose(rule, coveredBuckets, fastCategoryMode, effMax) || nextCheckUtc.ContainsKey(key))
                 {
                     continue;
                 }
 
-                // Spread initial backup checks across ~10 min to ~55 min so startup doesn't hammer Marktplaats
-                double delaySec = ApplyJitter(600 + (idx % 45) * 60);
-                nextCheckUtc[key] = nowUtc.AddSeconds(delaySec);
-                waitSeconds[key] = rule.Slow ? SlowFirehoseBackupMinSeconds : FirehoseBackupMinSeconds;
+                string feedKey = $"{rule.Category}/{rule.SubCategory}";
+                bool overflowedBucket = recentlyOverflowedFeedKeys != null && recentlyOverflowedFeedKeys.Contains(feedKey);
+                if (overflowedBucket && !(rule.Slow && !rule.Urgent))
+                {
+                    double ovDelay = ApplyJitter(OverflowFirehoseBackupMinSeconds + (idx % 6) * 50);
+                    nextCheckUtc[key] = nowUtc.AddSeconds(ovDelay);
+                    waitSeconds[key] = OverflowFirehoseBackupMinSeconds;
+                }
+                else
+                {
+                    // Spread initial backup checks across ~10 min to ~55 min so startup doesn't hammer Marktplaats
+                    double delaySec = ApplyJitter(600 + (idx % 45) * 60);
+                    nextCheckUtc[key] = nowUtc.AddSeconds(delaySec);
+                    waitSeconds[key] = rule.Slow ? SlowFirehoseBackupMinSeconds : FirehoseBackupMinSeconds;
+                }
+                idx++;
+            }
+        }
+    }
+
+    // Temporarily pulls ONLY an overflowing bucket's safety re-check slots down to 15-20 min
+    // without touching any other bucket's rules.
+    public void AccelerateFirehoseBackup(IEnumerable<string> searchKeys, DateTime? utcNowOverride = null)
+    {
+        DateTime nowUtc = utcNowOverride ?? DateTime.UtcNow;
+        lock (syncLock)
+        {
+            int idx = 0;
+            foreach (string key in searchKeys)
+            {
+                double targetSec = ApplyJitter(OverflowFirehoseBackupMinSeconds + (idx % 6) * 50);
+                DateTime capDue = nowUtc.AddSeconds(targetSec);
+                if (!nextCheckUtc.TryGetValue(key, out DateTime currentDue) || currentDue > capDue)
+                {
+                    nextCheckUtc[key] = capDue;
+                }
+                waitSeconds[key] = OverflowFirehoseBackupMinSeconds;
                 idx++;
             }
         }
@@ -416,7 +692,8 @@ public class SearchScheduler
         bool night,
         bool quiet = false,
         bool coveredByFirehose = false,
-        bool slow = false)
+        bool slow = false,
+        bool recentlyOverflowedBucket = false)
     {
         lock (syncLock)
         {
@@ -440,6 +717,18 @@ public class SearchScheduler
                     if (night)
                     {
                         wait = SlowFirehoseBackupMaxSeconds;
+                    }
+                }
+                else if (recentlyOverflowedBucket)
+                {
+                    // Temporary 15-20 min safety sweep ONLY while this specific bucket overflowed within the last hour
+                    double prevOv = waitSeconds.GetValueOrDefault(search, OverflowFirehoseBackupMinSeconds);
+                    wait = foundNew || urgent
+                        ? OverflowFirehoseBackupMinSeconds
+                        : Math.Clamp(prevOv * 1.15, OverflowFirehoseBackupMinSeconds, OverflowFirehoseBackupMaxSeconds);
+                    if (night)
+                    {
+                        wait = OverflowFirehoseBackupMaxSeconds;
                     }
                 }
                 else
@@ -546,41 +835,117 @@ public class SearchScheduler
         return Math.Max(1.0, seconds * factor);
     }
 
-    // Plans Marktplaats L2-only firehose buckets:
-    // - L1-only feeds (e.g. all of Computers en Software) are intentionally skipped because Marktplaats fills them with 100% DAGTOPPERs.
-    // - Any L2 subcategory with >= hotSubCategoryThreshold searches (e.g. 322/353 GPUs, 322/343 CPUs, 322/322 Laptops)
-    //   gets its own dedicated L2 feed ("cat/sub") queried via l2CategoryIds=<subCategory>&limit=30.
-    // - Rules without a qualifying L2 subcategory continue running as normal keyword searches.
-    public static List<FirehoseBucket> PlanFirehoseBuckets(IEnumerable<SearchRule> allRules, int hotSubCategoryThreshold = DefaultHotSubCategoryThreshold)
+    public static int EffectiveRuleMax(SearchRule rule, Func<SearchRule, int>? getEffectiveMax = null)
+    {
+        return getEffectiveMax != null ? Math.Max(rule.MaxPrice, getEffectiveMax(rule)) : rule.MaxPrice;
+    }
+
+    // Computes a cheap-band price cap per L2 bucket so a single expensive rule (e.g. €650 RTX laptop)
+    // does not raise the whole firehose cap to €650 and cause constant overflows.
+    // Uses lower median so outliers cannot inflate the cap; floor is €200.
+    public static int ComputeBucketPriceBandCap(IEnumerable<int> effectiveMaxPrices)
+    {
+        List<int> positive = effectiveMaxPrices.Where(p => p > 0).OrderBy(p => p).ToList();
+        if (positive.Count == 0)
+        {
+            return int.MaxValue;
+        }
+
+        int lowerMedian = positive[(positive.Count - 1) / 2];
+        long doubled = (long)lowerMedian * 2L;
+        return (int)Math.Min(int.MaxValue, Math.Max(200L, doubled));
+    }
+
+    // Plans Marktplaats L2-only firehose buckets with price-band splitting:
+    // - L1-only feeds are intentionally skipped because Marktplaats fills them with 100% DAGTOPPERs.
+    // - For each L2 subcategory, only cheap-band rules (max <= max(€200, 2x lower-median)) stay in the firehose
+    //   bucket; expensive outlier rules drop out into direct keyword slots cleanly.
+    // - A firehose bucket is created only if >= hotSubCategoryThreshold eligible rules remain.
+    public static List<FirehoseBucket> PlanFirehoseBuckets(
+        IEnumerable<SearchRule> allRules,
+        int hotSubCategoryThreshold = DefaultHotSubCategoryThreshold,
+        Func<SearchRule, int>? getEffectiveMax = null)
+    {
+        return PlanFirehoseBuckets(
+            allRules.Select(r => (r, EffectiveRuleMax(r, getEffectiveMax))),
+            hotSubCategoryThreshold);
+    }
+
+    public static List<FirehoseBucket> PlanFirehoseBuckets(
+        IEnumerable<(SearchRule Rule, int EffectiveMax)> allRulesWithMax,
+        int hotSubCategoryThreshold = DefaultHotSubCategoryThreshold)
     {
         int threshold = Math.Max(1, hotSubCategoryThreshold);
-        return allRules
-            .Where(r => r.Category != "" && r.SubCategory > 0)
-            .GroupBy(r => (Cat: r.Category, Sub: r.SubCategory))
-            .Where(g => g.Count() >= threshold)
-            .OrderByDescending(g => g.Count())
-            .ThenBy(g => g.Key.Cat, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(g => g.Key.Sub)
-            .Select(g => new FirehoseBucket($"{g.Key.Cat}/{g.Key.Sub}", g.Key.Cat, g.Key.Sub, IsHotSubCategory: true))
+        List<(FirehoseBucket Bucket, int Count)> built = new List<(FirehoseBucket, int)>();
+
+        foreach (var group in allRulesWithMax
+                     .Where(x => x.Rule.Category != "" && x.Rule.SubCategory > 0)
+                     .GroupBy(x => (Cat: x.Rule.Category, Sub: x.Rule.SubCategory)))
+        {
+            List<(SearchRule Rule, int Max)> withMax = group
+                .Select(x => (x.Rule, Math.Max(x.Rule.MaxPrice, x.EffectiveMax)))
+                .ToList();
+            int priceBandCap = ComputeBucketPriceBandCap(withMax.Select(x => x.Max));
+            int eligibleCount = withMax.Count(x => x.Max <= priceBandCap);
+            if (eligibleCount < threshold)
+            {
+                continue;
+            }
+
+            string feedKey = $"{group.Key.Cat}/{group.Key.Sub}";
+            built.Add((
+                new FirehoseBucket(feedKey, group.Key.Cat, group.Key.Sub, IsHotSubCategory: true, MaxRulePriceEuros: priceBandCap),
+                eligibleCount));
+        }
+
+        return built
+            .OrderByDescending(x => x.Count)
+            .ThenBy(x => x.Bucket.L1Category, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(x => x.Bucket.L2SubCategory)
+            .Select(x => x.Bucket)
             .ToList();
+    }
+
+    // Single source of truth for healthy (non-blind) firehose buckets including each bucket's price-band cap.
+    public static Dictionary<string, FirehoseBucket> GetCoveredBuckets(
+        IEnumerable<SearchRule> allRules,
+        int hotSubCategoryThreshold = DefaultHotSubCategoryThreshold,
+        IReadOnlySet<string>? blindFeedKeys = null,
+        Func<SearchRule, int>? getEffectiveMax = null)
+    {
+        return GetCoveredBuckets(
+            allRules.Select(r => (r, EffectiveRuleMax(r, getEffectiveMax))),
+            hotSubCategoryThreshold,
+            blindFeedKeys);
+    }
+
+    public static Dictionary<string, FirehoseBucket> GetCoveredBuckets(
+        IEnumerable<(SearchRule Rule, int EffectiveMax)> allRulesWithMax,
+        int hotSubCategoryThreshold = DefaultHotSubCategoryThreshold,
+        IReadOnlySet<string>? blindFeedKeys = null)
+    {
+        Dictionary<string, FirehoseBucket> map = new Dictionary<string, FirehoseBucket>(StringComparer.OrdinalIgnoreCase);
+        foreach (FirehoseBucket bucket in PlanFirehoseBuckets(allRulesWithMax, hotSubCategoryThreshold))
+        {
+            if (blindFeedKeys != null && blindFeedKeys.Contains(bucket.FeedKey))
+            {
+                continue;
+            }
+
+            map[bucket.FeedKey] = bucket;
+        }
+        return map;
     }
 
     public static HashSet<string> GetCoveredFeedKeys(
         IEnumerable<SearchRule> allRules,
         int hotSubCategoryThreshold = DefaultHotSubCategoryThreshold,
-        IReadOnlySet<string>? blindFeedKeys = null)
+        IReadOnlySet<string>? blindFeedKeys = null,
+        Func<SearchRule, int>? getEffectiveMax = null)
     {
-        HashSet<string> keys = new HashSet<string>(
-            PlanFirehoseBuckets(allRules, hotSubCategoryThreshold).Select(b => b.FeedKey),
+        return new HashSet<string>(
+            GetCoveredBuckets(allRules, hotSubCategoryThreshold, blindFeedKeys, getEffectiveMax).Keys,
             StringComparer.OrdinalIgnoreCase);
-        if (blindFeedKeys != null && blindFeedKeys.Count > 0)
-        {
-            foreach (string blind in blindFeedKeys)
-            {
-                keys.Remove(blind);
-            }
-        }
-        return keys;
     }
 
     public static bool IsCoveredByFirehose(SearchRule rule, HashSet<string> coveredFeedKeys, bool fastCategoryMode)
@@ -589,6 +954,163 @@ public class SearchScheduler
                rule.Category != "" &&
                rule.SubCategory > 0 &&
                coveredFeedKeys.Contains($"{rule.Category}/{rule.SubCategory}");
+    }
+
+    // Exact price-band-aware coverage check shared by firehose planning and keyword slot planning
+    // so every rule lands in exactly one place (firehose feed OR direct keyword slot).
+    public static bool IsCoveredByFirehose(
+        SearchRule rule,
+        IReadOnlyDictionary<string, FirehoseBucket> coveredBuckets,
+        bool fastCategoryMode,
+        int effectiveMaxPrice = -1)
+    {
+        if (!fastCategoryMode || rule.Category == "" || rule.SubCategory <= 0)
+        {
+            return false;
+        }
+
+        string feedKey = $"{rule.Category}/{rule.SubCategory}";
+        return coveredBuckets.TryGetValue(feedKey, out FirehoseBucket? bucket) &&
+               bucket.MatchesRule(rule, hotFeedKeys: null, effectiveMaxPrice: effectiveMaxPrice);
+    }
+
+    // Executes page 1 and up to maxExtraPages (default 2: offset 30, 60) catch-up pages for a category firehose
+    // using ONE shared per-page processor. Skips DAGTOPPERs on every page, deduplicates ad IDs shifted between
+    // pages during the request gap, stops as soon as an ad <= currentWatermark is seen, and returns the updated
+    // watermark ONLY after all pages have finished.
+    public static async Task<FirehoseCatchUpSummary> RunFirehoseWithCatchUpAsync(
+        Func<int, Task<(List<Listing> Ads, bool SkippedDueToPause)>> fetchPageAsync,
+        long currentWatermark,
+        Func<Listing, int, bool, Task> onNormalAdAsync,
+        Action<List<Listing>, int>? onRawPageFetched = null,
+        int pageSize = 30,
+        int maxExtraPages = 2)
+    {
+        bool quiet = currentWatermark <= 0;
+        long highestAcrossPages = currentWatermark;
+        List<FirehosePageOutcome> outcomes = new List<FirehosePageOutcome>();
+        HashSet<string> handledIdsThisRun = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        async Task<(FirehosePageOutcome Outcome, int RawNormalCount)> ProcessSinglePageAsync(List<Listing> pageAds, int pageNumber)
+        {
+            long pageHighest = 0;
+            int rawNormalCount = 0;
+            int normalTotal = 0;
+            int normalNew = 0;
+            bool sawOldNormalAd = false;
+
+            foreach (Listing ad in pageAds)
+            {
+                // Skip DAGTOPPERs on every page so promoted old listings never pollute watermarks or falsely trigger caught-up
+                if (ad.IsBumped)
+                {
+                    continue;
+                }
+
+                rawNormalCount++;
+
+                // Deduplicate ads that shifted from page 1 onto page 2 during the ~6s gap between requests
+                if (!string.IsNullOrEmpty(ad.Id) && !handledIdsThisRun.Add(ad.Id))
+                {
+                    continue;
+                }
+
+                normalTotal++;
+                long idNumber = 0;
+                bool hasNum = ad.Id.Length > 1 && long.TryParse(ad.Id.AsSpan(1), out idNumber);
+                if (hasNum)
+                {
+                    if (idNumber > pageHighest)
+                    {
+                        pageHighest = idNumber;
+                    }
+                    if (idNumber > highestAcrossPages)
+                    {
+                        highestAcrossPages = idNumber;
+                    }
+                }
+
+                bool isOld = quiet || (hasNum && idNumber <= currentWatermark);
+                if (!quiet && hasNum && idNumber <= currentWatermark)
+                {
+                    sawOldNormalAd = true;
+                }
+
+                if (!isOld)
+                {
+                    normalNew++;
+                }
+
+                await onNormalAdAsync(ad, pageNumber, isOld);
+            }
+
+            return (new FirehosePageOutcome(pageNumber, pageAds.Count, normalTotal, normalNew, pageHighest, sawOldNormalAd), rawNormalCount);
+        }
+
+        var (page1Ads, page1Paused) = await fetchPageAsync(0);
+        if (page1Paused)
+        {
+            return new FirehoseCatchUpSummary(
+                NewWatermark: currentWatermark,
+                Page1Overflowed: false,
+                CatchUpIncomplete: false,
+                Page1TotalAds: 0,
+                Page1NormalTotal: 0,
+                Page1NormalNew: 0,
+                PagesFetched: 0,
+                AbortedDueToPause: true,
+                Pages: outcomes);
+        }
+
+        onRawPageFetched?.Invoke(page1Ads, 1);
+        var (p1, _) = await ProcessSinglePageAsync(page1Ads, pageNumber: 1);
+        outcomes.Add(p1);
+
+        bool page1Overflowed = !quiet && p1.NormalTotal >= 5 && p1.NormalNew >= p1.NormalTotal && !p1.SawOldNormalAd;
+        bool abortedDueToPause = false;
+        bool caughtUp = !page1Overflowed;
+
+        if (page1Overflowed && maxExtraPages > 0)
+        {
+            for (int extra = 1; extra <= maxExtraPages; extra++)
+            {
+                int pageNum = extra + 1;
+                int offset = extra * Math.Max(1, pageSize);
+                var (extraAds, extraPaused) = await fetchPageAsync(offset);
+                if (extraPaused)
+                {
+                    abortedDueToPause = true;
+                    break;
+                }
+
+                onRawPageFetched?.Invoke(extraAds, pageNum);
+                var (outcome, rawNormalCount) = await ProcessSinglePageAsync(extraAds, pageNumber: pageNum);
+                outcomes.Add(outcome);
+
+                if (outcome.SawOldNormalAd || rawNormalCount == 0)
+                {
+                    caughtUp = true;
+                    break;
+                }
+            }
+        }
+
+        // Catch-up is only incomplete when page 1 overflowed AND paging either stopped early due to pause
+        // or exhausted all extra pages without ever reaching an ad <= currentWatermark.
+        bool catchUpIncomplete = page1Overflowed && (!caughtUp || abortedDueToPause);
+
+        // Only advance the watermark after ALL pages have been processed (never between page 1 and page 2)
+        long finalWatermark = abortedDueToPause ? currentWatermark : highestAcrossPages;
+        return new FirehoseCatchUpSummary(
+            NewWatermark: finalWatermark,
+            Page1Overflowed: page1Overflowed,
+            CatchUpIncomplete: catchUpIncomplete,
+            Page1TotalAds: p1.TotalAds,
+            Page1NormalTotal: p1.NormalTotal,
+            Page1NormalNew: p1.NormalNew,
+            PagesFetched: outcomes.Count,
+            AbortedDueToPause: abortedDueToPause,
+            Pages: outcomes);
     }
 
     private static readonly char[] RootWordSeparators = { ' ', '-', '_', '/', ',', '.', '(', ')', '+', '&' };
@@ -624,16 +1146,17 @@ public class SearchScheduler
     }
 
     // Plans Marktplaats keyword fetch slots:
-    // - Rules covered by a healthy L2 firehose bucket remain individual 1-rule backup slots (1-2h / 3-4h slow).
-    // - Uncovered rules (including blind-bucket rules like Monitors/PS5) in the same (Category, SubCategory)
-    //   that share a distinctive root keyword (e.g. "ps5", "monitor", "rtx", "ddr4", "ryzen") are collapsed into
-    //   a single shared keyword fetch slot (same safe limit=30 browser URL, far fewer requests/cycle).
+    // - Rules covered by a healthy L2 firehose bucket (matching both L2 and price-band cap) remain individual 1-rule backup slots.
+    // - Uncovered rules (including expensive outliers dropped by price-band split and blind-bucket rules) in the same
+    //   (Category, SubCategory) that share a distinctive root keyword are collapsed into one shared keyword fetch slot.
     // - If a grouped slot is ever marked blind in blindFeedKeys, it splits back to individual queries automatically.
     public static List<KeywordFetchSlot> PlanKeywordSlots(
         IReadOnlyList<SearchRule> allRules,
         bool fastCategoryMode,
         int hotSubCategoryThreshold = DefaultHotSubCategoryThreshold,
-        IReadOnlySet<string>? blindFeedKeys = null)
+        IReadOnlySet<string>? blindFeedKeys = null,
+        Func<SearchRule, int>? getEffectiveMax = null,
+        IReadOnlyDictionary<string, FirehoseBucket>? sharedCoveredBuckets = null)
     {
         List<KeywordFetchSlot> slots = new List<KeywordFetchSlot>();
         if (allRules.Count == 0)
@@ -641,14 +1164,15 @@ public class SearchScheduler
             return slots;
         }
 
-        HashSet<string> coveredFeeds = fastCategoryMode
-            ? GetCoveredFeedKeys(allRules, hotSubCategoryThreshold, blindFeedKeys)
-            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        IReadOnlyDictionary<string, FirehoseBucket> coveredBuckets = fastCategoryMode
+            ? (sharedCoveredBuckets ?? GetCoveredBuckets(allRules, hotSubCategoryThreshold, blindFeedKeys, getEffectiveMax))
+            : new Dictionary<string, FirehoseBucket>(StringComparer.OrdinalIgnoreCase);
 
         List<SearchRule> uncovered = new List<SearchRule>();
         foreach (SearchRule rule in allRules)
         {
-            if (IsCoveredByFirehose(rule, coveredFeeds, fastCategoryMode))
+            int effMax = EffectiveRuleMax(rule, getEffectiveMax);
+            if (IsCoveredByFirehose(rule, coveredBuckets, fastCategoryMode, effMax))
             {
                 slots.Add(new KeywordFetchSlot(
                     SlotKey: rule.Key,
@@ -743,6 +1267,109 @@ public class SearchScheduler
         }
 
         return slots;
+    }
+
+    public static string BuildSharedSlotKey(string fetchQuery, string? category, int subCategory)
+    {
+        return $"shared:{(fetchQuery ?? "").Trim().ToLowerInvariant()}|{(category ?? "").Trim()}/{subCategory}";
+    }
+
+    // Ensures that when a merged slot splits back into a single user's slot, the user picks up from
+    // the merged watermark instead of falling back to a stale pre-merge watermark.
+    public static long ResolveSplitSafeWatermark(long userWatermark, long mergedWatermark)
+    {
+        return Math.Max(userWatermark, mergedWatermark);
+    }
+
+    // Combines identical Marktplaats keyword fetches across all active users (same FetchQuery + Category + SubCategory)
+    // into ONE shared slot using the highest effective max price, fastest tier (Urgent > Normal > Slow), and owner postcode
+    // when the owner participates. Each user keeps independent filters, seen list, history, and stats.
+    public static List<SharedKeywordSlot> PlanSharedKeywordSlots(
+        IReadOnlyList<UserSlotInput> users,
+        int hotSubCategoryThreshold = DefaultHotSubCategoryThreshold,
+        IReadOnlySet<string>? blindFeedKeys = null,
+        IReadOnlyDictionary<string, FirehoseBucket>? sharedCoveredBuckets = null)
+    {
+        List<SharedKeywordSlot> merged = new List<SharedKeywordSlot>();
+        if (users.Count == 0)
+        {
+            return merged;
+        }
+
+        IReadOnlyDictionary<string, FirehoseBucket> coveredBuckets = sharedCoveredBuckets ?? GetCoveredBuckets(
+            users.Where(u => u.FastCategoryMode)
+                 .SelectMany(u => u.Rules.Select(r => (r, EffectiveRuleMax(r, u.GetEffectiveMax)))),
+            hotSubCategoryThreshold,
+            blindFeedKeys);
+
+        List<(UserSlotInput User, KeywordFetchSlot Slot)> perUserSlots = new List<(UserSlotInput, KeywordFetchSlot)>();
+        foreach (UserSlotInput user in users)
+        {
+            List<KeywordFetchSlot> userSlots = PlanKeywordSlots(
+                user.Rules,
+                user.FastCategoryMode,
+                hotSubCategoryThreshold,
+                blindFeedKeys,
+                user.GetEffectiveMax,
+                coveredBuckets);
+            foreach (KeywordFetchSlot slot in userSlots)
+            {
+                perUserSlots.Add((user, slot));
+            }
+        }
+
+        foreach (var group in perUserSlots.GroupBy(x =>
+                     $"{x.Slot.FetchQuery.Trim().ToLowerInvariant()}|{(x.Slot.Category ?? "").Trim().ToLowerInvariant()}|{x.Slot.SubCategory}",
+                     StringComparer.OrdinalIgnoreCase))
+        {
+            List<(UserSlotInput User, KeywordFetchSlot Slot)> items = group
+                .OrderByDescending(x => x.User.IsOwner)
+                .ThenBy(x => x.User.UserId, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            var first = items[0];
+            bool includesOwner = items.Any(x => x.User.IsOwner);
+            bool anyUrgent = items.Any(x => x.Slot.Urgent);
+            bool allSlow = !anyUrgent && items.All(x => x.Slot.Slow);
+            bool allCovered = items.All(x => x.Slot.CoveredByFirehose);
+            bool isGrouped = items.Any(x => x.Slot.IsGrouped);
+            string requestPostcode = items.FirstOrDefault(x => x.User.IsOwner && !string.IsNullOrWhiteSpace(x.User.Postcode)).User?.Postcode
+                ?? items.FirstOrDefault(x => !string.IsNullOrWhiteSpace(x.User.Postcode)).User?.Postcode
+                ?? "";
+
+            int apiMaxEuros = ComputeApiMaxPriceEuros(
+                items.SelectMany(x => x.Slot.Rules.Select(r => (r, EffectiveRuleMax(r, x.User.GetEffectiveMax)))));
+
+            List<SharedSlotSubscriber> subscribers = items
+                .Select(x => new SharedSlotSubscriber(
+                    UserId: x.User.UserId,
+                    IsOwner: x.User.IsOwner,
+                    Postcode: x.User.Postcode,
+                    OriginalSlotKey: x.Slot.SlotKey,
+                    CoveredByFirehose: x.Slot.CoveredByFirehose,
+                    Rules: x.Slot.Rules))
+                .ToList();
+
+            string slotKey = subscribers.Count == 1
+                ? subscribers[0].OriginalSlotKey
+                : BuildSharedSlotKey(first.Slot.FetchQuery, first.Slot.Category, first.Slot.SubCategory);
+
+            merged.Add(new SharedKeywordSlot(
+                SlotKey: slotKey,
+                FetchQuery: first.Slot.FetchQuery,
+                Category: first.Slot.Category ?? "",
+                SubCategory: first.Slot.SubCategory,
+                Urgent: anyUrgent,
+                Slow: allSlow,
+                CoveredByFirehose: allCovered,
+                IsGrouped: isGrouped,
+                IncludesOwner: includesOwner,
+                RequestPostcode: requestPostcode,
+                ApiMaxPriceEuros: apiMaxEuros,
+                Subscribers: subscribers));
+        }
+
+        return merged;
     }
 
     private static readonly string[] GpuBonusHeadroomMarkers =
@@ -929,7 +1556,8 @@ public class SearchScheduler
         IReadOnlyList<SearchRule> rules,
         bool fastCategoryMode,
         int hotSubCategoryThreshold = DefaultHotSubCategoryThreshold,
-        IReadOnlySet<string>? blindFeedKeys = null)
+        IReadOnlySet<string>? blindFeedKeys = null,
+        Func<SearchRule, int>? getEffectiveMax = null)
     {
         if (rules.Count == 0)
         {
@@ -937,19 +1565,17 @@ public class SearchScheduler
         }
 
         double reqPerHour = 0;
-        HashSet<string> coveredFeeds = fastCategoryMode
-            ? GetCoveredFeedKeys(rules, hotSubCategoryThreshold, blindFeedKeys)
-            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, FirehoseBucket> coveredBuckets = fastCategoryMode
+            ? GetCoveredBuckets(rules, hotSubCategoryThreshold, blindFeedKeys, getEffectiveMax)
+            : new Dictionary<string, FirehoseBucket>(StringComparer.OrdinalIgnoreCase);
 
         if (fastCategoryMode)
         {
-            foreach (FirehoseBucket bucket in PlanFirehoseBuckets(rules, hotSubCategoryThreshold))
+            foreach (FirehoseBucket bucket in coveredBuckets.Values)
             {
-                if (blindFeedKeys != null && blindFeedKeys.Contains(bucket.FeedKey))
-                {
-                    continue;
-                }
-                List<SearchRule> bucketRules = rules.Where(r => bucket.MatchesRule(r, coveredFeeds)).ToList();
+                List<SearchRule> bucketRules = rules
+                    .Where(r => bucket.MatchesRule(r, hotFeedKeys: null, effectiveMaxPrice: EffectiveRuleMax(r, getEffectiveMax)))
+                    .ToList();
                 bool hasUrgent = bucketRules.Any(r => r.Urgent);
                 bool allSlow = bucketRules.Count > 0 && bucketRules.All(r => r.Slow && !r.Urgent);
                 double avgSec = hasUrgent ? 60.0 : (allSlow ? 240.0 : 100.0);
@@ -957,7 +1583,7 @@ public class SearchScheduler
             }
         }
 
-        List<KeywordFetchSlot> keywordSlots = PlanKeywordSlots(rules, fastCategoryMode, hotSubCategoryThreshold, blindFeedKeys);
+        List<KeywordFetchSlot> keywordSlots = PlanKeywordSlots(rules, fastCategoryMode, hotSubCategoryThreshold, blindFeedKeys, getEffectiveMax, coveredBuckets);
         foreach (KeywordFetchSlot slot in keywordSlots)
         {
             if (slot.CoveredByFirehose)

@@ -727,9 +727,9 @@ public class Telegram
         {
             sb.Append($" · {ad.SellerReviewCount} reviews");
         }
-        else if (ad.SellerYears == 0)
+        else if (ad.Source.Equals("Marktplaats", StringComparison.OrdinalIgnoreCase))
         {
-            sb.Append(" · 0 reviews");
+            sb.Append(dutch ? " · beoordelingen onbekend" : " · reviews unknown");
         }
         if (ad.SellerYears >= 0)
         {
@@ -756,7 +756,7 @@ public class Telegram
         else
         {
             double effectivePrice = ad.Price > 0 ? ad.Price : ad.HighestBid;
-            if (ad.SellerYears == 0 && ad.SellerReviewCount <= 0 && !ad.SellerVerified && ad.CanShip && effectivePrice >= 50)
+            if (Filters.IsRiskyNewAccount(ad) && ad.CanShip && effectivePrice >= 50)
             {
                 sb.Append(dutch
                     ? "⚠️ Nieuw ongeverifieerd account (0 jr, 0 reviews) - pas op bij verzenden\n"
@@ -798,6 +798,10 @@ public class Telegram
         else if (aiPending)
         {
             sb.Append(dutch ? "🤖 <i>⚡ AI beoordeelt...</i>\n" : "🤖 <i>⚡ Grading with AI...</i>\n");
+        }
+        else if (ad.AiLimitNote != "")
+        {
+            sb.Append($"🤖 <i>{Encode(ad.AiLimitNote)}</i>\n");
         }
 
         if (!compact && ad.Hint != "")

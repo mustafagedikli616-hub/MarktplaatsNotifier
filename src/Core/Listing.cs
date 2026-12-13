@@ -43,7 +43,18 @@ public class Listing
     public string Condition { get; set; } = "";
     public string Delivery { get; set; } = "";
     public string SellerName { get; set; } = "";
-    public bool SellerVerified { get; set; } = false;
+    private bool sellerVerified = false;
+    public bool SellerVerified
+    {
+        get => sellerVerified;
+        set
+        {
+            sellerVerified = value;
+            SellerVerificationKnown = true;
+        }
+    }
+    public bool SellerVerificationKnown { get; set; } = false;
+    public bool SellerProfileCached { get; set; } = false;
     public int PhotoCount { get; set; } = 0;
     public string MatchedSearch { get; set; } = "";
     public string MatchedSearchKey { get; set; } = "";
@@ -93,6 +104,8 @@ public class Listing
     public string AiMaxBid { get; set; } = "";
     public string AiPlate { get; set; } = "";
     public string AiOpener { get; set; } = "";
+    public string AiLimitNote { get; set; } = "";
+    public string FoundVia { get; set; } = "";
     public bool PageDetailsLoaded { get; set; } = false;
     public bool IsReserved { get; set; } = false;
     public bool IsNotFound { get; set; } = false;

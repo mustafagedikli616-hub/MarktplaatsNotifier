@@ -300,6 +300,9 @@ Filters.LoadCustomAliases(AppFiles.DataDirectory);
 AdaptiveHtmlExtractor.Init(AppFiles.DataDirectory);
 ParserHealthMonitor parserHealth = new ParserHealthMonitor(AppFiles.DataDirectory);
 BlindBucketTracker blindBuckets = new BlindBucketTracker();
+SellerInfoCache sellerCache = new SellerInfoCache();
+NonOwnerRequestTracker nonOwnerReqLimiter = new NonOwnerRequestTracker(BotSettings.DefaultNonOwnerMaxRequestsPerHour);
+OwnerPrioritySlotPicker slotPicker = new OwnerPrioritySlotPicker();
 DomainThrottler domainThrottler = new DomainThrottler();
 domainThrottler.Configure("Marktplaats", minDelayMs: 6000, maxDelayMs: RequestLimiter.MaxDelayMs, initialDelayMs: 6000);
 domainThrottler.Configure("eBay.de", minDelayMs: 12000, maxDelayMs: 120000, initialDelayMs: 16000);
@@ -345,8 +348,31 @@ Dictionary<string, (DateTime FetchedAtUtc, string Json)> searchCache =
     new Dictionary<string, (DateTime, string)>(StringComparer.OrdinalIgnoreCase);
 object watermarkLock = new object();
 Dictionary<string, long> newestIdPerCategory = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+Dictionary<string, long> newestIdPerMergedSlot = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
 ConcurrentDictionary<string, DateTime> nextCategoryCheckUtc = new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
 ConcurrentDictionary<string, double> categoryWaitSeconds = new ConcurrentDictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+ConcurrentDictionary<string, DateTime> lastOverflowUtcByBucket = new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+
+bool IsBucketRecentlyOverflowed(string feedKey)
+{
+    return !string.IsNullOrWhiteSpace(feedKey) &&
+           lastOverflowUtcByBucket.TryGetValue(feedKey, out DateTime lastUtc) &&
+           DateTime.UtcNow - lastUtc <= TimeSpan.FromHours(1);
+}
+
+HashSet<string> GetRecentlyOverflowedFeedKeys()
+{
+    DateTime cutoffUtc = DateTime.UtcNow.AddHours(-1);
+    HashSet<string> recent = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    foreach (var kv in lastOverflowUtcByBucket)
+    {
+        if (kv.Value >= cutoffUtc)
+        {
+            recent.Add(kv.Key);
+        }
+    }
+    return recent;
+}
 
 bool settingsFileExistedBeforeInit = File.Exists(Path.Combine(AppFiles.DataDirectory, "settings.json"));
 
@@ -396,8 +422,9 @@ string BuildStatusText(UserSession user)
     string detailsStatus = IsSkippingDetails()
         ? $"\n⚠️ Extra listing details paused until {GetSkipDetailsUntilLocal():HH:mm}"
         : "";
+    int effectiveAiLimit = user.AiGrader.GetEffectiveDailyLimit(user.Settings, user.IsOwner);
     string aiStatus = user.Settings.AiEnabled
-        ? $"\n🤖 AI: {user.Settings.AiProvider}/{user.Settings.AiModel} ({user.AiGrader.CallsToday}/{user.Settings.AiDailyLimit} today)"
+        ? $"\n🤖 AI: {user.Settings.AiProvider}/{user.Settings.AiModel} ({user.AiGrader.CallsToday}/{effectiveAiLimit} today)"
         : "";
     string budgetStatus = user.Settings.IsBudgetActive
         ? $"\n👛 Budget: {Listing.FormatEuro(user.Settings.BudgetEuros)}"
@@ -414,6 +441,19 @@ string BuildStatusText(UserSession user)
             .OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
             .Select(kv => $"{kv.Key} {(kv.Value.MedianMin < 1.0 ? "<1m" : $"{kv.Value.MedianMin:0.0}m")} ({kv.Value.Samples})"))
         : "\n⏱️ Alert age (last 2h): no timed alerts yet";
+    var pathMedians = user.Stats.GetRecentPathSpeedMedians(TimeSpan.FromHours(2));
+    string pathAgeLine = pathMedians.Count > 0
+        ? "\n🛣️ Delay by path (2h): " + string.Join(" · ", pathMedians
+            .OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(kv => $"{kv.Key} {(kv.Value.MedianMin < 1.0 ? "<1m" : $"{kv.Value.MedianMin:0.0}m")} ({kv.Value.Samples})"))
+        : "";
+    var todayFeedHealth = owner.Stats.GetTodayCategoryHealth();
+    string feedHealthLine = todayFeedHealth.Count > 0
+        ? "\n📡 Feed health today: " + string.Join(" · ", todayFeedHealth
+            .OrderByDescending(kv => kv.Value.Overflows + kv.Value.Blinds)
+            .Take(5)
+            .Select(kv => $"{kv.Key} ({kv.Value.Overflows} ov / {kv.Value.Blinds} blind)"))
+        : "";
     List<string> degradedSources = parserHealth.GetDegradedSources();
     string parserStatus = degradedSources.Count > 0
         ? $"\n🚨 Parser alarm: {string.Join(", ", degradedSources)}"
@@ -427,11 +467,15 @@ string BuildStatusText(UserSession user)
     string throttleStatus = throttleWarnings.Count > 0
         ? $"\n🐢 AutoThrottle: {string.Join(" · ", throttleWarnings)}"
         : "";
+    HashSet<string> statusBlindKeys = blindBuckets.GetBlindFeedKeys();
+    Dictionary<string, FirehoseBucket> statusCovered = BuildSharedCoveredFirehoseBuckets(statusBlindKeys);
     List<KeywordFetchSlot> statusSlots = SearchScheduler.PlanKeywordSlots(
         user.SearchList.GetRulesSnapshot(),
         user.Settings.FastCategoryMode,
         FirehoseBucketThreshold,
-        blindBuckets.GetBlindFeedKeys());
+        statusBlindKeys,
+        r => user.AutoPrices.GetEffectiveMaxPrice(r),
+        statusCovered);
     int directSlots = statusSlots.Count(s => !s.CoveredByFirehose);
     int groupedSlots = statusSlots.Count(s => s.IsGrouped);
     string slotNote = groupedSlots > 0 || user.Settings.FastCategoryMode
@@ -454,6 +498,8 @@ string BuildStatusText(UserSession user)
         $"⚡ {limiter.RequestsPerMinute:0.0} req/min · 🐢 {limiter.DelayMs / 1000.0:0.0}s gap (cap {limiter.CurrentMaxRequestsPerHour}/{limiter.MaxRequestsPerHourCeiling}/h) · 🚫 {limiter.Blocks403Today}x 403 today" +
         breakdownLine +
         alertAgeLine +
+        pathAgeLine +
+        feedHealthLine +
         pauseNote +
         budgetStatus +
         aiStatus +
@@ -466,6 +512,21 @@ string BuildStatusText(UserSession user)
 
 UserManager userManager = null!;
 
+Dictionary<string, FirehoseBucket> BuildSharedCoveredFirehoseBuckets(IReadOnlySet<string>? blindKeys = null)
+{
+    if (userManager == null)
+    {
+        return new Dictionary<string, FirehoseBucket>(StringComparer.OrdinalIgnoreCase);
+    }
+
+    List<(SearchRule Rule, int EffectiveMax)> allFastWithMax = userManager.AllUsers
+        .Where(u => !u.GetPauseState().IsPaused && u.OnboardingComplete && u.Settings.FastCategoryMode)
+        .SelectMany(u => u.SearchList.GetRulesSnapshot().Select(r => (r, u.AutoPrices.GetEffectiveMaxPrice(r))))
+        .ToList();
+
+    return SearchScheduler.GetCoveredBuckets(allFastWithMax, FirehoseBucketThreshold, blindKeys);
+}
+
 void PruneStaleBlindBuckets()
 {
     if (userManager == null)
@@ -474,9 +535,9 @@ void PruneStaleBlindBuckets()
     }
 
     List<UserSession> allUsers = userManager.AllUsers.ToList();
-    List<SearchRule> allFastRules = allUsers
+    List<(SearchRule Rule, int EffectiveMax)> allFastRules = allUsers
         .Where(u => u.Settings.FastCategoryMode)
-        .SelectMany(u => u.SearchList.GetRulesSnapshot())
+        .SelectMany(u => u.SearchList.GetRulesSnapshot().Select(r => (r, u.AutoPrices.GetEffectiveMaxPrice(r))))
         .ToList();
 
     HashSet<string> validKeys = new HashSet<string>(
@@ -486,6 +547,7 @@ void PruneStaleBlindBuckets()
     HashSet<string> blindFirehoseOnly = new HashSet<string>(
         blindBuckets.GetBlindFeedKeys().Where(k => !k.StartsWith("grp:", StringComparison.OrdinalIgnoreCase)),
         StringComparer.OrdinalIgnoreCase);
+    Dictionary<string, FirehoseBucket> coveredMap = SearchScheduler.GetCoveredBuckets(allFastRules, FirehoseBucketThreshold, blindFirehoseOnly);
 
     foreach (UserSession u in allUsers)
     {
@@ -493,7 +555,9 @@ void PruneStaleBlindBuckets()
             u.SearchList.GetRulesSnapshot(),
             u.Settings.FastCategoryMode,
             FirehoseBucketThreshold,
-            blindFirehoseOnly);
+            blindFirehoseOnly,
+            r => u.AutoPrices.GetEffectiveMaxPrice(r),
+            coveredMap);
         foreach (KeywordFetchSlot s in candidateSlots)
         {
             if (s.IsGrouped)
@@ -511,6 +575,7 @@ void PruneStaleBlindBuckets()
         {
             nextCategoryCheckUtc.TryRemove(k, out _);
             categoryWaitSeconds.TryRemove(k, out _);
+            lastOverflowUtcByBucket.TryRemove(k, out _);
         }
     }
 }
@@ -798,6 +863,16 @@ void LoadWatermarks()
                     restoredCats++;
                 }
             }
+            if (data.MergedSlots != null)
+            {
+                foreach (var kv in data.MergedSlots)
+                {
+                    if (kv.Value > 0)
+                    {
+                        newestIdPerMergedSlot[kv.Key] = kv.Value;
+                    }
+                }
+            }
         }
         foreach (UserSession u in userManager.AllUsers)
         {
@@ -847,6 +922,9 @@ void SaveWatermarks(bool force = false)
             data = new WatermarkData
             {
                 Categories = newestIdPerCategory
+                    .Where(kv => kv.Value > 0)
+                    .ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.OrdinalIgnoreCase),
+                MergedSlots = newestIdPerMergedSlot
                     .Where(kv => kv.Value > 0)
                     .ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.OrdinalIgnoreCase)
             };
@@ -1867,6 +1945,16 @@ async Task<(bool Fetched, bool NotFound, bool Reserved)> AddPageDetails(Listing 
             ad.SellerReviewCount = parsedReviews;
         }
 
+        string verifiedStr = FindInText(html, """isVerified":(true|false)""");
+        if (verifiedStr.Equals("true", StringComparison.OrdinalIgnoreCase))
+        {
+            ad.SellerVerified = true;
+        }
+        else if (verifiedStr.Equals("false", StringComparison.OrdinalIgnoreCase))
+        {
+            ad.SellerVerified = false;
+        }
+
         string descriptionText = AdaptiveHtmlExtractor.ExtractDescriptionAdaptive(
             "marktplaats",
             html,
@@ -1907,6 +1995,7 @@ async Task<(bool Fetched, bool NotFound, bool Reserved)> AddPageDetails(Listing 
         ad.IsNotFound = false;
         ad.IsReserved = isReserved;
         ad.PageDetailsLoaded = true;
+        sellerCache.Store(ad);
         return (true, false, isReserved);
     }
     catch (Exception ex)
@@ -2161,6 +2250,7 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
     ad.AiMaxBid = "";
     ad.AiPlate = "";
     ad.AiOpener = "";
+    ad.AiLimitNote = "";
     ad.LikelyBusiness = false;
     ad.EstimatedProfit = null;
     ad.OverBudget = false;
@@ -2383,18 +2473,55 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
     ad.CategoryName = categoryNames.GetValueOrDefault(ad.CategoryId, "");
     if (isMarktplaats)
     {
-        if (isSpeculativeBonusCheck && !ad.PageDetailsLoaded && !limiter.TryConsumeBonusPageBudget(20))
-        {
-            return Skip($"Over max price ({Listing.FormatEuro(ad.Price)} > €{effectiveMax})", "price");
-        }
-        var (_, pageNotFound, pageReserved) = await AddPageDetails(ad);
-        if (pageNotFound)
-        {
-            return Skip("Listing already removed", "other");
-        }
-        if (pageReserved)
+        if (ad.IsReserved)
         {
             return Skip("Already Gereserveerd", "other");
+        }
+
+        // Apply 24h cached seller profile before deciding whether a detail-page fetch is even needed
+        bool sellerCached = sellerCache.TryApply(ad);
+        if (ad.SellerType == "TRADER")
+        {
+            return Skip("Business account (TRADER)", "business", $"Skipped (business, cached): {ad.Title}");
+        }
+
+        // Reject clearly non-broken listings BEFORE detail fetch when the search snippet is already complete
+        if (rule.Defect && !SellerInfoCache.DescriptionLooksTruncated(ad.Description) && Filters.FindFaultWord(ad) == "")
+        {
+            double earlyTypical = 0;
+            int earlyTypCount = 0;
+            if (ad.Price >= 15 && ad.CategoryId > 0)
+            {
+                VariantInfo? earlyVar = VariantClassifier.Extract(ad.Title, rule.Query, ad.Description);
+                string earlyBand = VariantClassifier.ClassifyConditionBand(ad.Condition, ad.Title, ad.Description);
+                List<double> earlySold = user.SoldTracker.GetRecentSoldPrices(
+                    rule.Key, ad.CategoryId, 30, variantKey: earlyVar?.Key, conditionBand: earlyBand);
+                earlyTypical = user.History.TypicalPrice(
+                    rule.Key, ad.CategoryId, out earlyTypCount, earlySold,
+                    ad.Title, ad.Description, out _, listingCondition: ad.Condition);
+            }
+            if (!(ad.Price >= 15 && earlyTypical > 0 && earlyTypCount >= 8 && ad.Price <= earlyTypical * 0.4))
+            {
+                return Skip("Doesn't look broken (defect flag)", "other", $"Skipped (doesn't look broken, pre-detail): {ad.Title}");
+            }
+        }
+
+        bool needDetails = SellerInfoCache.NeedsDetailFetch(ad, rule, sellerCached, isSpeculativeBonusCheck);
+        if (needDetails)
+        {
+            if (isSpeculativeBonusCheck && !ad.PageDetailsLoaded && !limiter.TryConsumeBonusPageBudget(20))
+            {
+                return Skip($"Over max price ({Listing.FormatEuro(ad.Price)} > €{effectiveMax})", "price");
+            }
+            var (_, pageNotFound, pageReserved) = await AddPageDetails(ad);
+            if (pageNotFound)
+            {
+                return Skip("Listing already removed", "other");
+            }
+            if (pageReserved)
+            {
+                return Skip("Already Gereserveerd", "other");
+            }
         }
     }
 
@@ -2522,7 +2649,7 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
         ad.RepairCostSummary = string.Join(" + ", repairParts);
     }
 
-    // TypicalPrice is computed per search + Marktplaats category ID + model/chip variant (so Intel MacBook Air never shares M-series pool)
+    // TypicalPrice is computed per search + Marktplaats category ID + model/chip variant + condition band (new/sealed vs used)
     if (isMarktplaats && ad.Price > 0 && ad.CategoryId > 0)
     {
         VariantInfo? adVariant = VariantClassifier.Extract(ad.Title, rule.Query, ad.Description);
@@ -2530,11 +2657,12 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
         {
             user.History.UpdateVariant(ad.Id, adVariant);
         }
+        string adCondBand = VariantClassifier.ClassifyConditionBand(ad.Condition, ad.Title, ad.Description);
         List<double> soldPrices = user.SoldTracker.GetRecentSoldPrices(
-            rule.Key, ad.CategoryId, 30, variantKey: adVariant?.Key);
+            rule.Key, ad.CategoryId, 30, variantKey: adVariant?.Key, conditionBand: adCondBand);
         ad.TypicalPrice = user.History.TypicalPrice(
             rule.Key, ad.CategoryId, out int count, soldPrices,
-            ad.Title, ad.Description, out string variantLabel);
+            ad.Title, ad.Description, out string variantLabel, listingCondition: ad.Condition);
         ad.TypicalCount = count;
         ad.TypicalVariantLabel = variantLabel;
         ad.LiquidityNote = user.SoldTracker.GetLiquidityNote(rule.Key, ad.CategoryId, count, 30);
@@ -2668,17 +2796,24 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
     }
 
     List<(bool Good, string Title, double Price)> feedbackExamples = EventLog.GetFeedbackExamples(rule.Key, 3, 3, userHash: EventLog.HashUser(user.ChatId));
+    AiPriority aiPriority = AiGrader.ClassifyPriority(rule, alert);
+    bool hasCachedAi = user.AiGrader.TryGetCachedGrade(ad, rule, out _);
+    bool aiReady = user.AiGrader.IsReady(user.Settings);
+    bool canAffordAi = hasCachedAi || user.AiGrader.CanAfford(user.Settings, aiPriority, user.IsOwner, out string earlyAiLimit);
     bool instantUrgentAi = rule.Urgent &&
                            !ad.IsAuction &&
-                           user.AiGrader.IsReady(user.Settings) &&
-                           user.AiGrader.CallsToday < user.Settings.AiDailyLimit &&
+                           aiReady &&
+                           !hasCachedAi &&
+                           canAffordAi &&
                            !user.Settings.AiAutoSkip &&
                            forcedAlert != "PRICE ERROR";
     AiGradeResult? aiGrade = null;
 
     if (!instantUrgentAi)
     {
-        aiGrade = await user.AiGrader.GradeAsync(ad, rule, user.Settings, feedbackExamples);
+        var (graded, aiLimitNote) = await user.AiGrader.GradeWithStatusAsync(
+            ad, rule, user.Settings, feedbackExamples, aiPriority, user.IsOwner);
+        aiGrade = graded;
         if (aiGrade != null)
         {
             if (!aiGrade.Match)
@@ -2714,6 +2849,10 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
             {
                 return Skip($"AI SKIP: {ad.AiReason}", "other", $"Skipped (AI: {ad.AiReason}): {ad.Title}");
             }
+        }
+        else if (aiLimitNote != "")
+        {
+            ad.AiLimitNote = aiLimitNote;
         }
     }
 
@@ -2792,6 +2931,7 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
         userTgGate.Release();
     }
 
+    string foundVia = !string.IsNullOrWhiteSpace(ad.FoundVia) ? ad.FoundVia : ad.Source;
     double delayMin = ad.PostedAtUtc != DateTime.MinValue
         ? Math.Round(Math.Max(0, (DateTime.UtcNow - ad.PostedAtUtc).TotalMinutes), 1)
         : (ad.PostedAt != DateTime.MinValue
@@ -2801,6 +2941,7 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
     if (delayMin >= 0 && delayMin <= 1440 && forcedAlert != "PRICE DROP" && !ad.IsBumped && !ad.IsAuction)
     {
         user.Stats.RecordAlertSpeed(ad.Source, delayMin);
+        user.Stats.RecordPathSpeed(foundVia, delayMin);
     }
 
     user.MarkSeen(ad.Id);
@@ -2817,6 +2958,7 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
         user = EventLog.HashUser(user.ChatId),
         id = ad.Id,
         source = ad.Source,
+        foundVia,
         search = rule.Query,
         searchKey = rule.Key,
         title = ad.Title,
@@ -2833,7 +2975,7 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
     webDashboard.BroadcastUpdate();
     user.Stats.RecordSent(rule.Key, ad.Price);
     user.IncrementListingsSent();
-    BotLog.Write($"Sent ({user.Name} / {rule.Query}): {ad.Title}");
+    BotLog.Write($"Sent ({user.Name} / {rule.Query} via {foundVia}): {ad.Title}");
 
     // Instant urgent alert: grade with AI in the background and edit the sent Telegram message 2-3s later
     if (instantUrgentAi && sentMessageId > 0)
@@ -2842,7 +2984,8 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
         {
             try
             {
-                AiGradeResult? bgGrade = await user.AiGrader.GradeAsync(ad, rule, user.Settings, feedbackExamples);
+                var (bgGrade, bgLimitNote) = await user.AiGrader.GradeWithStatusAsync(
+                    ad, rule, user.Settings, feedbackExamples, aiPriority, user.IsOwner);
                 string editedAlert = alert;
                 if (bgGrade != null)
                 {
@@ -2899,6 +3042,10 @@ async Task<bool> TrySend(UserSession user, Listing ad, string search, string for
                     user.RememberSentMessage(ad, sentMessageId);
                     user.Feed.UpdateSentAi(ad);
                 }
+                else if (bgLimitNote != "")
+                {
+                    ad.AiLimitNote = bgLimitNote;
+                }
 
                 await userTgGate.WaitAsync();
                 try
@@ -2954,62 +3101,134 @@ async Task HandleError(string what, Exception ex)
     }
 }
 
-int userTurnOffset = 0;
-
-(UserSession? User, KeywordFetchSlot? Slot) PickNextDueSlot()
+bool IsListingEligibleForRuleAlert(UserSession u, Listing ad, SearchRule rule)
 {
-    List<UserSession> users = userManager.AllUsers.ToList();
-    if (users.Count == 0)
+    if (ad.IsBumped || ad.IsReserved || ad.Price <= 0)
     {
-        return (null, null);
+        return false;
     }
 
-    HashSet<string> blindKeys = blindBuckets.GetBlindFeedKeys();
-    (UserSession User, KeywordFetchSlot Slot, int OffsetIndex)? fallbackNonUrgent = null;
-
-    for (int i = 0; i < users.Count; i++)
+    int effMax = u.AutoPrices.GetEffectiveMaxPrice(rule);
+    if (effMax <= 0 || ad.Price > effMax)
     {
-        UserSession candidate = users[(userTurnOffset + i) % users.Count];
-        if (candidate.Paused || !candidate.OnboardingComplete)
+        return false;
+    }
+
+    if (rule.MinPrice > 0 && ad.Price < rule.MinPrice)
+    {
+        return false;
+    }
+
+    if (rule.SubCategory != 0 && ad.CategoryId != 0 && ad.CategoryId != rule.SubCategory)
+    {
+        return false;
+    }
+
+    if (u.Blocklist.IsSellerBlocked(ad.SellerName) || Filters.IsNotForSale(ad.Title))
+    {
+        return false;
+    }
+
+    if (!Filters.MatchesTitle(rule.Query, ad.Title))
+    {
+        return false;
+    }
+
+    if (Filters.FindAccessoryWord(ad.Title, rule.Query) != "")
+    {
+        return false;
+    }
+
+    string text = ad.Title + ". " + ad.Description;
+    if (Filters.FindBadFault(text, rule.SkipWords) != "" ||
+        Filters.FindBadFault(text, u.Blocklist.GetGlobalSkipWordsArray()) != "")
+    {
+        return false;
+    }
+
+    if (rule.Defect && Filters.FindFaultWord(ad) == "")
+    {
+        return false;
+    }
+
+    if (Filters.FindOldCpu(ad, rule.Query) != "" || Filters.CheckCarFilters(ad, rule) != "")
+    {
+        return false;
+    }
+
+    return true;
+}
+
+(SharedKeywordSlot? Slot, Dictionary<string, UserSession> UsersById) PickNextDueSharedSlot()
+{
+    Dictionary<string, UserSession> usersById = new Dictionary<string, UserSession>(StringComparer.OrdinalIgnoreCase);
+    List<UserSlotInput> activeInputs = new List<UserSlotInput>();
+    HashSet<string> blindKeys = blindBuckets.GetBlindFeedKeys();
+    Dictionary<string, FirehoseBucket> sharedCovered = BuildSharedCoveredFirehoseBuckets(blindKeys);
+    HashSet<string> recentlyOverflowedFeeds = GetRecentlyOverflowedFeedKeys();
+
+    foreach (UserSession candidate in userManager.AllUsers)
+    {
+        if (candidate.GetPauseState().IsPaused || !candidate.OnboardingComplete)
         {
             continue;
         }
 
         List<SearchRule> rules = candidate.SearchList.GetRulesSnapshot();
-        candidate.Scheduler.EnsureFirehoseBackupScheduled(
-            rules,
-            candidate.Settings.FastCategoryMode,
-            hotSubCategoryThreshold: FirehoseBucketThreshold,
-            blindFeedKeys: blindKeys);
-
-        List<KeywordFetchSlot> slots = SearchScheduler.PlanKeywordSlots(
-            rules,
-            candidate.Settings.FastCategoryMode,
-            hotSubCategoryThreshold: FirehoseBucketThreshold,
-            blindFeedKeys: blindKeys);
-
-        KeywordFetchSlot? due = candidate.Scheduler.NextDueSlot(slots);
-        if (due == null)
+        if (rules.Count == 0)
         {
             continue;
         }
 
-        if (due.Urgent)
-        {
-            userTurnOffset = (userTurnOffset + i + 1) % users.Count;
-            return (candidate, due);
-        }
+        candidate.Scheduler.EnsureFirehoseBackupScheduled(
+            rules,
+            candidate.Settings.FastCategoryMode,
+            hotSubCategoryThreshold: FirehoseBucketThreshold,
+            blindFeedKeys: blindKeys,
+            getEffectiveMax: r => candidate.AutoPrices.GetEffectiveMaxPrice(r),
+            sharedCoveredBuckets: sharedCovered,
+            recentlyOverflowedFeedKeys: recentlyOverflowedFeeds);
 
-        fallbackNonUrgent ??= (candidate, due, i);
+        usersById[candidate.ChatId] = candidate;
+        activeInputs.Add(new UserSlotInput(
+            UserId: candidate.ChatId,
+            IsOwner: candidate.IsOwner,
+            Postcode: candidate.Postcode,
+            FastCategoryMode: candidate.Settings.FastCategoryMode,
+            Rules: rules,
+            GetEffectiveMax: r => candidate.AutoPrices.GetEffectiveMaxPrice(r)));
     }
 
-    if (fallbackNonUrgent.HasValue)
+    if (activeInputs.Count == 0)
     {
-        userTurnOffset = (userTurnOffset + fallbackNonUrgent.Value.OffsetIndex + 1) % users.Count;
-        return (fallbackNonUrgent.Value.User, fallbackNonUrgent.Value.Slot);
+        return (null, usersById);
     }
 
-    return (null, null);
+    List<SharedKeywordSlot> sharedSlots = SearchScheduler.PlanSharedKeywordSlots(
+        activeInputs,
+        hotSubCategoryThreshold: FirehoseBucketThreshold,
+        blindFeedKeys: blindKeys,
+        sharedCoveredBuckets: sharedCovered);
+
+    DateTime GetEarliestDueUtc(SharedKeywordSlot slot)
+    {
+        DateTime earliest = DateTime.MaxValue;
+        foreach (SharedSlotSubscriber sub in slot.Subscribers)
+        {
+            if (usersById.TryGetValue(sub.UserId, out UserSession? subUser))
+            {
+                DateTime due = subUser.Scheduler.GetNextCheckUtc(sub.OriginalSlotKey);
+                if (due < earliest)
+                {
+                    earliest = due;
+                }
+            }
+        }
+        return earliest;
+    }
+
+    SharedKeywordSlot? picked = slotPicker.PickNextDue(sharedSlots, GetEarliestDueUtc, nonOwnerReqLimiter);
+    return (picked, usersById);
 }
 
 // Bounded async alert pipeline so AI grading, thumbnail hashing, RDW lookups, Vinted country checks,
@@ -3107,7 +3326,7 @@ async Task CheckCategoryFirehose()
         .ToList();
 
     List<FirehoseBucket> buckets = SearchScheduler.PlanFirehoseBuckets(
-        userRules.SelectMany(x => x.Rules),
+        userRules.SelectMany(x => x.Rules.Select(r => (r, x.User.AutoPrices.GetEffectiveMaxPrice(r)))),
         hotSubCategoryThreshold: FirehoseBucketThreshold);
 
     HashSet<string> hotFeedKeys = new HashSet<string>(
@@ -3141,7 +3360,9 @@ async Task CheckCategoryFirehose()
         bool allSlow = true;
         foreach (var (u, rules) in userRules)
         {
-            List<SearchRule> matching = rules.Where(r => bucket.MatchesRule(r, hotFeedKeys)).ToList();
+            List<SearchRule> matching = rules
+                .Where(r => bucket.MatchesRule(r, hotFeedKeys, u.AutoPrices.GetEffectiveMaxPrice(r)))
+                .ToList();
             if (matching.Count > 0)
             {
                 if (matching.Any(r => r.Urgent)) hasUrgentRule = true;
@@ -3160,10 +3381,11 @@ async Task CheckCategoryFirehose()
         {
             quiet = !newestIdPerCategory.TryGetValue(feedKey, out newest) || newest <= 0;
         }
-        long highest = newest;
         int normalNewInCat = 0;
         int normalTotalInCat = 0;
         int totalAdsInCat = 0;
+        bool catchUpOverflowed = false;
+        bool catchUpIncomplete = false;
 
         int bucketMaxEuros = SearchScheduler.ComputeApiMaxPriceEuros(
             catUsers.SelectMany(cu => cu.Rules.Select(r => (r, cu.User.AutoPrices.GetEffectiveMaxPrice(r)))));
@@ -3171,38 +3393,17 @@ async Task CheckCategoryFirehose()
 
         try
         {
-            string url =
+            string baseUrl =
                 $"https://www.marktplaats.nl/lrp/api/search?l1CategoryId={bucket.L1Category}&l2CategoryIds={bucket.L2SubCategory}&limit=30&sortBy=SORT_INDEX&sortOrder=DECREASING&postcode={Uri.EscapeDataString(owner.Postcode)}" +
                 SearchScheduler.BuildPriceRangeQueryParam(bucketMaxEuros);
-            var (ads, skippedDueToPause) = await FetchListingsWithStatus(url, $"cat|{feedKey}|{owner.Postcode}|max:{bucketMaxEuros}", bypassCache: true, requestKind: "firehose");
-            if (skippedDueToPause)
+
+            List<Listing> allFetchedAds = new List<Listing>();
+            HashSet<string> seenRawIdsThisRun = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            // Single shared per-ad processor used by page 1 AND catch-up pages (offset 30 / 60); watermark is only updated after ALL pages finish.
+            async Task ProcessFirehoseNormalAdAsync(Listing ad, int pageNumber, bool isOld)
             {
-                return;
-            }
-            totalAdsInCat = ads.Count;
-
-            // Self-check: warn on Telegram if >50% of ads come from another category (API parameter drift)
-            parserHealth.CheckSubcategoryMatch(feedKey, bucket.L2SubCategory, ads);
-
-            foreach (Listing ad in ads)
-            {
-                long idNumber = 0;
-                bool hasNum = ad.Id.Length > 1 && long.TryParse(ad.Id.AsSpan(1), out idNumber);
-                if (hasNum && idNumber > highest)
-                {
-                    highest = idNumber;
-                }
-
-                bool isOld = quiet || (hasNum && idNumber <= newest);
-                if (!ad.IsBumped)
-                {
-                    normalTotalInCat++;
-                    if (!isOld)
-                    {
-                        normalNewInCat++;
-                    }
-                }
-
+                string viaPath = pageNumber == 1 ? "feed" : "catch-up";
                 foreach (var (u, catRules) in catUsers)
                 {
                     List<string>? matchedKeys = null;
@@ -3245,44 +3446,101 @@ async Task CheckCategoryFirehose()
                         matchedKeys.Add(rule.Key);
                     }
 
-                    // Firehose requests use owner.Postcode; clear owner-relative distance for other users with a different postcode
-                    Listing adForUser = ad;
-                    if ((dropKeys != null || matchedKeys != null) &&
-                        !string.Equals(u.Postcode, owner.Postcode, StringComparison.OrdinalIgnoreCase))
+                    if (dropKeys != null || matchedKeys != null)
                     {
-                        adForUser = ad.Clone();
-                        adForUser.DistanceKm = -1;
-                    }
+                        Listing adForUser = ad.Clone();
+                        adForUser.FoundVia = viaPath;
+                        // Firehose requests use owner.Postcode; clear owner-relative distance for other users with a different postcode
+                        if (!string.Equals(u.Postcode, owner.Postcode, StringComparison.OrdinalIgnoreCase))
+                        {
+                            adForUser.DistanceKm = -1;
+                        }
 
-                    if (dropKeys != null)
-                    {
-                        await EnqueueAlert(u, adForUser, dropKeys, "PRICE DROP", markDropCheckedOnSkip: true, oldPrice: dropOldPrice);
-                    }
-                    else if (matchedKeys != null)
-                    {
-                        await EnqueueAlert(u, adForUser, matchedKeys);
+                        if (dropKeys != null)
+                        {
+                            await EnqueueAlert(u, adForUser, dropKeys, "PRICE DROP", markDropCheckedOnSkip: true, oldPrice: dropOldPrice);
+                        }
+                        else if (matchedKeys != null)
+                        {
+                            await EnqueueAlert(u, adForUser, matchedKeys);
+                        }
                     }
                 }
             }
 
-            // Detect listings disappearing within 60 min ("probably sold") across active firehose users
+            FirehoseCatchUpSummary catchUp = await SearchScheduler.RunFirehoseWithCatchUpAsync(
+                fetchPageAsync: offset =>
+                {
+                    string pageUrl = offset > 0 ? $"{baseUrl}&offset={offset}" : baseUrl;
+                    string pageCacheKey = $"cat|{feedKey}|{owner.Postcode}|max:{bucketMaxEuros}|off:{offset}";
+                    return FetchListingsWithStatus(pageUrl, pageCacheKey, bypassCache: true, requestKind: "firehose");
+                },
+                currentWatermark: newest,
+                onNormalAdAsync: ProcessFirehoseNormalAdAsync,
+                onRawPageFetched: (pageAds, pageNum) =>
+                {
+                    if (pageNum == 1)
+                    {
+                        // Self-check: warn on Telegram if >50% of ads come from another category (API parameter drift)
+                        parserHealth.CheckSubcategoryMatch(feedKey, bucket.L2SubCategory, pageAds);
+                    }
+                    foreach (Listing rawAd in pageAds)
+                    {
+                        if (string.IsNullOrEmpty(rawAd.Id) || seenRawIdsThisRun.Add(rawAd.Id))
+                        {
+                            allFetchedAds.Add(rawAd);
+                        }
+                    }
+                },
+                pageSize: 30,
+                maxExtraPages: 2);
+
+            if (catchUp.PagesFetched == 0 && catchUp.AbortedDueToPause)
+            {
+                return;
+            }
+
+            totalAdsInCat = catchUp.Page1TotalAds;
+            normalTotalInCat = catchUp.Page1NormalTotal;
+            normalNewInCat = catchUp.Page1NormalNew;
+            catchUpOverflowed = catchUp.Page1Overflowed;
+            catchUpIncomplete = catchUp.CatchUpIncomplete;
+
+            foreach (FirehosePageOutcome pageOutcome in catchUp.Pages)
+            {
+                if (pageOutcome.PageNumber >= 2)
+                {
+                    BotLog.Write($"Category {feedKey} catch-up page {pageOutcome.PageNumber}: {pageOutcome.NormalNew} new ads");
+                }
+            }
+
+            // Detect listings disappearing within 60 min ("probably sold") across active firehose users.
+            // Passing allFetchedAds (including catch-up pages) ensures ads pushed onto page 2 are not falsely marked sold.
             foreach (var (u, catRules) in catUsers)
             {
+                Dictionary<string, SearchRule> catRuleMap = catRules
+                    .GroupBy(r => r.Key, StringComparer.OrdinalIgnoreCase)
+                    .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
                 u.SoldTracker.ObserveBatch(
                     $"cat:{feedKey}",
-                    ads,
+                    allFetchedAds,
                     resolveSearchKey: item => catRules.FirstOrDefault(r =>
                         (r.SubCategory == 0 || item.CategoryId == 0 || item.CategoryId == r.SubCategory) &&
                         (Filters.MatchesSearch(r.Query, item) || Filters.MatchesTitle(r.Query, item.Title)))?.Key ?? "",
                     wasAlertedCheck: id => u.HasSeen(id),
-                    uncapped: !bucketIsPriceCapped);
+                    uncapped: !bucketIsPriceCapped,
+                    isEligibleForAlert: (item, matchedRuleKey) =>
+                        catRuleMap.TryGetValue(matchedRuleKey, out SearchRule? matchedRule) &&
+                        IsListingEligibleForRuleAlert(u, item, matchedRule));
             }
 
-            if (highest > 0)
+            // Update watermark ONLY after all pages (page 1 + any catch-up pages) have completed
+            if (!catchUp.AbortedDueToPause && catchUp.NewWatermark > 0)
             {
                 lock (watermarkLock)
                 {
-                    newestIdPerCategory[feedKey] = highest;
+                    newestIdPerCategory[feedKey] = catchUp.NewWatermark;
                 }
                 SaveWatermarks();
             }
@@ -3309,6 +3567,14 @@ async Task CheckCategoryFirehose()
             out bool recoveredFromBlind);
         if (newlyMarkedBlind)
         {
+            owner.Stats.RecordCategoryBlind(feedKey);
+            EventLog.Write("feed_health", new
+            {
+                feed = feedKey,
+                kind = "blind",
+                normal = normalTotalInCat,
+                total = totalAdsInCat
+            });
             BotLog.Write($"Category {feedKey} marked BLIND ({normalTotalInCat}/{totalAdsInCat} normal ads, {BlindBucketTracker.BlindThreshold}x in a row — filled with DAGTOPPERs): switching its searches back to normal keyword polling.");
             foreach (var (u, catRules) in catUsers)
             {
@@ -3357,9 +3623,32 @@ async Task CheckCategoryFirehose()
             prevWait,
             out bool overflowed,
             allSlow: allSlow);
-        if (overflowed)
+        if (overflowed || catchUpOverflowed)
         {
-            BotLog.Write($"Category {feedKey} overflowed ({normalNewInCat}/{normalTotalInCat} normal ads new) — checking sooner ({waitSec:0}s).");
+            owner.Stats.RecordCategoryOverflow(feedKey);
+            EventLog.Write("feed_health", new
+            {
+                feed = feedKey,
+                kind = "overflow",
+                normalNew = normalNewInCat,
+                normalTotal = normalTotalInCat,
+                catchUpIncomplete
+            });
+
+            // Only tighten safety re-checks to 15-20 min if catch-up STILL could not reach old ads (or was cut off by a pause)
+            if (catchUpIncomplete)
+            {
+                lastOverflowUtcByBucket[feedKey] = DateTime.UtcNow;
+                foreach (var (u, catRules) in catUsers)
+                {
+                    u.Scheduler.AccelerateFirehoseBackup(catRules.Where(r => !(r.Slow && !r.Urgent)).Select(r => r.Key));
+                }
+                BotLog.Write($"Category {feedKey} overflowed ({normalNewInCat}/{normalTotalInCat} normal ads new) and catch-up did not reach watermark — tightening safety re-checks to 15-20m and checking sooner ({waitSec:0}s).");
+            }
+            else
+            {
+                BotLog.Write($"Category {feedKey} overflowed ({normalNewInCat}/{normalTotalInCat} normal ads new) — caught up via catch-up page, checking sooner ({waitSec:0}s).");
+            }
         }
 
         categoryWaitSeconds[feedKey] = waitSec;
@@ -3858,23 +4147,73 @@ Task marktplaatsLoop = Task.Run(async () =>
             await CheckDailyUncappedSurvey();
             await CheckNextWatchedListing();
 
-            var (activeUser, slot) = PickNextDueSlot();
-            if (activeUser == null || slot == null)
+            var (slot, usersById) = PickNextDueSharedSlot();
+            if (slot == null)
             {
                 await Task.Delay(1000);
                 continue;
             }
 
-            long newest = activeUser.GetWatermark(slot.SlotKey);
+            // Resolve active subscribers for this slot (1 user for normal slots, 2+ users when identical queries are merged)
+            List<(UserSession User, SharedSlotSubscriber Sub)> resolvedSubs = new List<(UserSession, SharedSlotSubscriber)>();
+            foreach (SharedSlotSubscriber sub in slot.Subscribers)
+            {
+                if (usersById.TryGetValue(sub.UserId, out UserSession? subUser))
+                {
+                    resolvedSubs.Add((subUser, sub));
+                }
+            }
+            if (resolvedSubs.Count == 0)
+            {
+                await Task.Delay(500);
+                continue;
+            }
+
+            // ONE watermark per merged slot, synced smoothly on split/merge so a user whose merged slot
+            // splits back to a single-user slot starts from the merged watermark instead of a stale pre-merge one.
+            string sharedSlotKey = SearchScheduler.BuildSharedSlotKey(slot.FetchQuery, slot.Category, slot.SubCategory);
+            long newest;
+            if (slot.Subscribers.Count == 1)
+            {
+                long userWm = resolvedSubs[0].User.GetWatermark(slot.SlotKey);
+                long prevMergedWm;
+                lock (watermarkLock)
+                {
+                    prevMergedWm = newestIdPerMergedSlot.GetValueOrDefault(sharedSlotKey, 0);
+                }
+                newest = SearchScheduler.ResolveSplitSafeWatermark(userWm, prevMergedWm);
+                if (newest > userWm)
+                {
+                    resolvedSubs[0].User.SetWatermark(slot.SlotKey, newest);
+                }
+            }
+            else
+            {
+                long mergedWm;
+                lock (watermarkLock)
+                {
+                    mergedWm = newestIdPerMergedSlot.GetValueOrDefault(slot.SlotKey, 0);
+                }
+                long maxSubWm = 0;
+                foreach (var (subUser, sub) in resolvedSubs)
+                {
+                    long subWm = subUser.GetWatermark(sub.OriginalSlotKey);
+                    if (subWm > maxSubWm)
+                    {
+                        maxSubWm = subWm;
+                    }
+                }
+                newest = SearchScheduler.ResolveSplitSafeWatermark(maxSubWm, mergedWm);
+            }
             bool quiet = newest <= 0;
             bool foundNew = false;
 
             try
             {
-                int slotMaxEuros = SearchScheduler.ComputeApiMaxPriceEuros(
-                    slot.Rules.Select(r => (r, activeUser.AutoPrices.GetEffectiveMaxPrice(r))));
+                int slotMaxEuros = slot.ApiMaxPriceEuros;
+                string reqPostcode = slot.RequestPostcode;
                 string url =
-                    $"https://www.marktplaats.nl/lrp/api/search?query={Uri.EscapeDataString(slot.FetchQuery)}&limit=30&sortBy=SORT_INDEX&sortOrder=DECREASING&postcode={Uri.EscapeDataString(activeUser.Postcode)}";
+                    $"https://www.marktplaats.nl/lrp/api/search?query={Uri.EscapeDataString(slot.FetchQuery)}&limit=30&sortBy=SORT_INDEX&sortOrder=DECREASING&postcode={Uri.EscapeDataString(reqPostcode)}";
                 if (slot.Category != "")
                 {
                     url += $"&l1CategoryId={slot.Category}";
@@ -3885,7 +4224,7 @@ Task marktplaatsLoop = Task.Run(async () =>
                 }
                 url += SearchScheduler.BuildPriceRangeQueryParam(slotMaxEuros);
 
-                string cacheKey = $"{slot.FetchQuery.ToLowerInvariant()}|{slot.Category}|{slot.SubCategory}|{activeUser.Postcode}|max:{slotMaxEuros}";
+                string cacheKey = $"{slot.FetchQuery.ToLowerInvariant()}|{slot.Category}|{slot.SubCategory}|{reqPostcode}|max:{slotMaxEuros}";
                 var (ads, skippedDueToPause) = await FetchListingsWithStatus(url, cacheKey, requestKind: "keyword");
                 if (skippedDueToPause)
                 {
@@ -3893,37 +4232,56 @@ Task marktplaatsLoop = Task.Run(async () =>
                     continue;
                 }
 
-                activeUser.ChecksDone++;
-                activeUser.Digest.RecordCheck();
-                foreach (SearchRule memberRule in slot.Rules)
+                if (!slot.IncludesOwner)
                 {
-                    activeUser.Stats.RecordCheck(memberRule.Key);
+                    foreach (string nonOwnerId in resolvedSubs.Select(x => x.User.ChatId).Distinct(StringComparer.OrdinalIgnoreCase))
+                    {
+                        nonOwnerReqLimiter.RecordRequest(nonOwnerId);
+                    }
                 }
 
-                if (slot.IsGrouped)
+                foreach (var (subUser, sub) in resolvedSubs)
                 {
-                    activeUser.SoldTracker.ObserveBatch(
-                        $"slot:{slot.SlotKey}",
-                        ads,
-                        item => slot.Rules.FirstOrDefault(r =>
-                            (r.SubCategory == 0 || item.CategoryId == 0 || item.CategoryId == r.SubCategory) &&
-                            (Filters.MatchesSearch(r.Query, item) || Filters.MatchesTitle(r.Query, item.Title)))?.Key ?? "",
-                        id => activeUser.HasSeen(id),
-                        uncapped: slotMaxEuros < 0);
-                }
-                else
-                {
-                    SearchRule singleRule = slot.Rules[0];
-                    string singleKey = singleRule.Key;
-                    activeUser.SoldTracker.ObserveBatch(
-                        $"search:{singleKey}",
-                        ads,
-                        item => (singleRule.SubCategory == 0 || item.CategoryId == 0 || item.CategoryId == singleRule.SubCategory) &&
-                                Filters.MatchesTitle(singleRule.Query, item.Title)
-                            ? singleKey
-                            : "",
-                        id => activeUser.HasSeen(id),
-                        uncapped: slotMaxEuros < 0);
+                    subUser.ChecksDone++;
+                    subUser.Digest.RecordCheck();
+                    foreach (SearchRule memberRule in sub.Rules)
+                    {
+                        subUser.Stats.RecordCheck(memberRule.Key);
+                    }
+
+                    Dictionary<string, SearchRule> subRuleMap = sub.Rules
+                        .GroupBy(r => r.Key, StringComparer.OrdinalIgnoreCase)
+                        .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+                    if (sub.Rules.Count > 1)
+                    {
+                        subUser.SoldTracker.ObserveBatch(
+                            $"slot:{sub.OriginalSlotKey}",
+                            ads,
+                            item => sub.Rules.FirstOrDefault(r =>
+                                (r.SubCategory == 0 || item.CategoryId == 0 || item.CategoryId == r.SubCategory) &&
+                                (Filters.MatchesSearch(r.Query, item) || Filters.MatchesTitle(r.Query, item.Title)))?.Key ?? "",
+                            id => subUser.HasSeen(id),
+                            uncapped: slotMaxEuros < 0,
+                            isEligibleForAlert: (item, matchedKey) =>
+                                subRuleMap.TryGetValue(matchedKey, out SearchRule? mr) &&
+                                IsListingEligibleForRuleAlert(subUser, item, mr));
+                    }
+                    else
+                    {
+                        SearchRule singleRule = sub.Rules[0];
+                        string singleKey = singleRule.Key;
+                        subUser.SoldTracker.ObserveBatch(
+                            $"search:{singleKey}",
+                            ads,
+                            item => (singleRule.SubCategory == 0 || item.CategoryId == 0 || item.CategoryId == singleRule.SubCategory) &&
+                                    Filters.MatchesTitle(singleRule.Query, item.Title)
+                                ? singleKey
+                                : "",
+                            id => subUser.HasSeen(id),
+                            uncapped: slotMaxEuros < 0,
+                            isEligibleForAlert: (item, _) => IsListingEligibleForRuleAlert(subUser, item, singleRule));
+                    }
                 }
 
                 long highestThisCheck = newest;
@@ -3943,81 +4301,97 @@ Task marktplaatsLoop = Task.Run(async () =>
                         highestThisCheck = idNumber;
                     }
 
-                    bool isOld = quiet || (hasNumericId ? idNumber <= newest : activeUser.HasSeen(ad.Id));
-
-                    if (!slot.IsGrouped)
+                    foreach (var (subUser, sub) in resolvedSubs)
                     {
-                        SearchRule rule = slot.Rules[0];
-                        bool eligibleForHistory = !ad.IsBumped &&
-                                                  (rule.SubCategory == 0 || ad.CategoryId == 0 || ad.CategoryId == rule.SubCategory) &&
-                                                  !Filters.IsNotForSale(ad.Title) &&
-                                                  Filters.MatchesTitle(rule.Query, ad.Title);
-                        if (eligibleForHistory)
+                        bool isOld = quiet || (hasNumericId ? idNumber <= newest : subUser.HasSeen(ad.Id));
+                        string foundViaTag = sub.CoveredByFirehose ? "safety" : "keyword";
+                        bool diffPostcode = !string.Equals(subUser.Postcode, reqPostcode, StringComparison.OrdinalIgnoreCase);
+
+                        Listing PrepareAdForSubscriber()
                         {
-                            double oldPrice = activeUser.History.Remember(ad, rule.Key);
-                            if (oldPrice > 0 && ad.Price > 0 && ad.Price <= oldPrice * 0.90)
+                            Listing copy = ad.Clone();
+                            copy.FoundVia = foundViaTag;
+                            if (diffPostcode)
                             {
-                                await EnqueueAlert(activeUser, ad, new List<string> { rule.Key }, "PRICE DROP", markDropCheckedOnSkip: true, oldPrice: oldPrice);
-                                continue;
+                                copy.DistanceKm = -1;
                             }
+                            return copy;
                         }
 
-                        if (isOld || activeUser.HasSeen(ad.Id))
+                        if (sub.Rules.Count == 1 && !slot.IsGrouped)
                         {
-                            continue;
-                        }
-
-                        foundNew = true;
-                        activeUser.Stats.RecordNew(rule.Key);
-                        await EnqueueAlert(activeUser, ad, new List<string> { rule.Key });
-                    }
-                    else
-                    {
-                        List<string>? matchedNewKeys = null;
-                        List<string>? dropKeys = null;
-                        double dropOldPrice = 0;
-                        foreach (SearchRule memberRule in slot.Rules)
-                        {
-                            if (memberRule.SubCategory != 0 && ad.CategoryId != 0 && ad.CategoryId != memberRule.SubCategory)
+                            SearchRule rule = sub.Rules[0];
+                            bool eligibleForHistory = !ad.IsBumped &&
+                                                      (rule.SubCategory == 0 || ad.CategoryId == 0 || ad.CategoryId == rule.SubCategory) &&
+                                                      !Filters.IsNotForSale(ad.Title) &&
+                                                      Filters.MatchesTitle(rule.Query, ad.Title);
+                            if (eligibleForHistory)
                             {
-                                continue;
+                                double oldPrice = subUser.History.Remember(ad, rule.Key);
+                                if (oldPrice > 0 && ad.Price > 0 && ad.Price <= oldPrice * 0.90)
+                                {
+                                    await EnqueueAlert(subUser, PrepareAdForSubscriber(), new List<string> { rule.Key }, "PRICE DROP", markDropCheckedOnSkip: true, oldPrice: oldPrice);
+                                    continue;
+                                }
                             }
 
-                            bool matchesMember = Filters.MatchesSearch(memberRule.Query, ad) ||
-                                                 ((memberRule.Defect || !Filters.QueryHasFaultWords(memberRule.Query)) &&
-                                                  Filters.MatchesTitle(memberRule.Query, ad.Title));
-                            if (!matchesMember)
-                            {
-                                continue;
-                            }
-
-                            double oldPrice = activeUser.History.Remember(ad, memberRule.Key);
-                            if (oldPrice > 0 && ad.Price > 0 && ad.Price <= oldPrice * 0.90)
-                            {
-                                dropOldPrice = Math.Max(dropOldPrice, oldPrice);
-                                dropKeys ??= new List<string>();
-                                dropKeys.Add(memberRule.Key);
-                                continue;
-                            }
-
-                            if (isOld || activeUser.HasSeen(ad.Id))
+                            if (isOld || subUser.HasSeen(ad.Id))
                             {
                                 continue;
                             }
 
                             foundNew = true;
-                            activeUser.Stats.RecordNew(memberRule.Key);
-                            matchedNewKeys ??= new List<string>();
-                            matchedNewKeys.Add(memberRule.Key);
+                            subUser.Stats.RecordNew(rule.Key);
+                            await EnqueueAlert(subUser, PrepareAdForSubscriber(), new List<string> { rule.Key });
                         }
+                        else
+                        {
+                            List<string>? matchedNewKeys = null;
+                            List<string>? dropKeys = null;
+                            double dropOldPrice = 0;
+                            foreach (SearchRule memberRule in sub.Rules)
+                            {
+                                if (memberRule.SubCategory != 0 && ad.CategoryId != 0 && ad.CategoryId != memberRule.SubCategory)
+                                {
+                                    continue;
+                                }
 
-                        if (dropKeys != null)
-                        {
-                            await EnqueueAlert(activeUser, ad, dropKeys, "PRICE DROP", markDropCheckedOnSkip: true, oldPrice: dropOldPrice);
-                        }
-                        else if (matchedNewKeys != null)
-                        {
-                            await EnqueueAlert(activeUser, ad, matchedNewKeys);
+                                bool matchesMember = Filters.MatchesSearch(memberRule.Query, ad) ||
+                                                     ((memberRule.Defect || !Filters.QueryHasFaultWords(memberRule.Query)) &&
+                                                      Filters.MatchesTitle(memberRule.Query, ad.Title));
+                                if (!matchesMember)
+                                {
+                                    continue;
+                                }
+
+                                double oldPrice = subUser.History.Remember(ad, memberRule.Key);
+                                if (oldPrice > 0 && ad.Price > 0 && ad.Price <= oldPrice * 0.90)
+                                {
+                                    dropOldPrice = Math.Max(dropOldPrice, oldPrice);
+                                    dropKeys ??= new List<string>();
+                                    dropKeys.Add(memberRule.Key);
+                                    continue;
+                                }
+
+                                if (isOld || subUser.HasSeen(ad.Id))
+                                {
+                                    continue;
+                                }
+
+                                foundNew = true;
+                                subUser.Stats.RecordNew(memberRule.Key);
+                                matchedNewKeys ??= new List<string>();
+                                matchedNewKeys.Add(memberRule.Key);
+                            }
+
+                            if (dropKeys != null)
+                            {
+                                await EnqueueAlert(subUser, PrepareAdForSubscriber(), dropKeys, "PRICE DROP", markDropCheckedOnSkip: true, oldPrice: dropOldPrice);
+                            }
+                            else if (matchedNewKeys != null)
+                            {
+                                await EnqueueAlert(subUser, PrepareAdForSubscriber(), matchedNewKeys);
+                            }
                         }
                     }
                 }
@@ -4027,35 +4401,76 @@ Task marktplaatsLoop = Task.Run(async () =>
                 // and automatically re-tries grouping after the cooldown expires.
                 if (slot.IsGrouped)
                 {
-                    blindBuckets.RecordBatch(
-                        slot.SlotKey,
-                        normalAdsInSlot,
-                        ads.Count,
-                        out bool groupMarkedBlind,
-                        out _,
-                        autoExpireAfter: TimeSpan.FromHours(6));
-                    if (groupMarkedBlind)
+                    foreach (var (subUser, sub) in resolvedSubs)
                     {
-                        BotLog.Write($"Grouped slot '{slot.SlotKey}' marked blind for 6h ({normalAdsInSlot}/{ads.Count} normal) — splitting back to individual searches.");
-                        activeUser.Scheduler.WakeUpSearches(slot.Rules.Select(r => r.Key));
+                        if (!sub.OriginalSlotKey.StartsWith("grp:", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+                        blindBuckets.RecordBatch(
+                            sub.OriginalSlotKey,
+                            normalAdsInSlot,
+                            ads.Count,
+                            out bool groupMarkedBlind,
+                            out _,
+                            autoExpireAfter: TimeSpan.FromHours(6));
+                        if (groupMarkedBlind)
+                        {
+                            BotLog.Write($"Grouped slot '{sub.OriginalSlotKey}' marked blind for 6h ({normalAdsInSlot}/{ads.Count} normal) — splitting back to individual searches.");
+                            subUser.Scheduler.WakeUpSearches(sub.Rules.Select(r => r.Key));
+                        }
                     }
                 }
 
                 if (highestThisCheck > 0)
                 {
-                    activeUser.SetWatermark(slot.SlotKey, highestThisCheck);
+                    if (slot.Subscribers.Count == 1)
+                    {
+                        resolvedSubs[0].User.SetWatermark(slot.SlotKey, highestThisCheck);
+                    }
+                    else
+                    {
+                        lock (watermarkLock)
+                        {
+                            newestIdPerMergedSlot[slot.SlotKey] = highestThisCheck;
+                        }
+                        // Keep every subscriber's own watermark synced so splitting back later never re-scans old ads
+                        foreach (var (subUser, sub) in resolvedSubs)
+                        {
+                            if (highestThisCheck > subUser.GetWatermark(sub.OriginalSlotKey))
+                            {
+                                subUser.SetWatermark(sub.OriginalSlotKey, highestThisCheck);
+                            }
+                        }
+                    }
                     SaveWatermarks();
                 }
 
-                activeUser.History.SaveIfNeeded();
-                activeUser.Stats.SaveIfNeeded();
+                foreach (UserSession u in resolvedSubs.Select(x => x.User).Distinct())
+                {
+                    u.History.SaveIfNeeded();
+                    u.Stats.SaveIfNeeded();
+                }
             }
             catch (Exception ex)
             {
                 await HandleError(slot.FetchQuery, ex);
             }
 
-            activeUser.Scheduler.Done(slot.SlotKey, foundNew, slot.Urgent, Filters.IsNight(activeUser.Settings), quiet, slot.CoveredByFirehose, slow: slot.Slow);
+            string slotFeedKey = slot.Category != "" && slot.SubCategory > 0 ? $"{slot.Category}/{slot.SubCategory}" : "";
+            bool bucketOverflowedRecently = slotFeedKey != "" && IsBucketRecentlyOverflowed(slotFeedKey);
+            foreach (var (subUser, sub) in resolvedSubs)
+            {
+                subUser.Scheduler.Done(
+                    sub.OriginalSlotKey,
+                    foundNew,
+                    slot.Urgent,
+                    Filters.IsNight(subUser.Settings),
+                    quiet,
+                    sub.CoveredByFirehose,
+                    slow: slot.Slow,
+                    recentlyOverflowedBucket: sub.CoveredByFirehose && bucketOverflowedRecently);
+            }
             await Task.Delay(250);
         }
         catch (Exception ex)
