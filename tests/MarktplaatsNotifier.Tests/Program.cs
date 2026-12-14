@@ -1706,20 +1706,23 @@ try
         SellerReviewCount = 0
     }, "⚠️ CHECK SELLER", dutch: false);
     hist.Remember(new Listing { Id = "m8801", Title = "DDR5 32GB", SellerName = "Scam1", CategoryId = 331, Price = 55 }, "ddr5 32gb|322/331");
-    Listing fastShortRepost = new Listing { Id = "m8802", Title = "ddr5  32gb", SellerName = "Scam2", CategoryId = 331, Price = 50 };
+    hist.SetPhotoHash("m8801", "d:1010202030304040");
+    Listing fastShortNoPhoto = new Listing { Id = "m8802", Title = "ddr5  32gb", SellerName = "Scam2", CategoryId = 331, Price = 50 };
+    HistoryEntry? shortNoEvidence = hist.FindRepost(fastShortNoPhoto, out _, out _);
+    Listing fastShortRepost = new Listing { Id = "m8803", Title = "ddr5  32gb", SellerName = "Scam2", CategoryId = 331, Price = 50, PhotoHash = "d:1010202030304040" };
     HistoryEntry? shortRepostMatch = hist.FindRepost(fastShortRepost, out _, out bool shortCross);
     EventLog.Write("sent", new { id = "fast-lookup-1", source = "Vinted", search = "ps5", title = "PS5 Slim", price = 240.0, category = 356 });
     var fastFound = EventLog.FindRecentSent("fast-lookup-1");
     var rateResp = await webClient.PostAsync("/api/settings",
         new StringContent("""{"settings":{"marktplaatsMaxRequestsPerHour":450}}""", Encoding.UTF8, "application/json"));
-    Check("All review fixes verified (RDW boundaries, Vinted RSC JSON + BE-French, CHECK SELLER suppresses Great deal, short repost, fast EventLog, live limiter)",
+    Check("All review fixes verified (RDW boundaries, Vinted RSC JSON + BE-French, CHECK SELLER suppresses Great deal, generic repost requires photo/desc, fast EventLog, live limiter)",
         rdwNokia != "" && rdwBmwOnVw != "" &&
         vintedEscapedCountry == "BE" &&
         !VintedSource.IsDefinitelyNonNlBeLanguage("FR") && VintedSource.IsDefinitelyNonNlBeLanguage("ES") &&
         !checkSellerBody.Contains("Great deal") && !checkSellerBody.Contains("🚨 ⚠️") && checkSellerBody.Contains("0 reviews") &&
         !Filters.IsScamHeavyCategory(new Listing { Title = "LG Monitor 27", CategoryId = 336 }, new SearchRule { Query = "monitor", Category = "322", SubCategory = 336 }) &&
         Filters.IsScamHeavyCategory(new Listing { Title = "DDR5 32GB", CategoryId = 331 }, new SearchRule { Query = "ddr5 32gb", Category = "322", SubCategory = 331 }) &&
-        shortRepostMatch?.Id == "m8801" && shortCross &&
+        shortNoEvidence == null && shortRepostMatch?.Id == "m8801" && shortCross &&
         fastFound != null && fastFound.Value.Title == "PS5 Slim" && fastFound.Value.Search == "ps5" &&
         rateResp.IsSuccessStatusCode && lim.MaxRequestsPerHourCeiling == 450);
 
@@ -2065,12 +2068,12 @@ try
         bFalseGood == -1 && bFalseLimit == -1 && bFalseAfter == -1 &&
         penMac == 50 && penPhone == 30 && penGood == 0);
 
-    // 22.4 #4 Deterministic maxBuy formula & AI verdict guardrails (BUY -> MAYBE/SKIP when over maxBuy)
-    SearchRule macRule = new SearchRule { Query = "macbook", MaxPrice = 400, Category = "322", SubCategory = 325 };
+    // 22.4 #4 Deterministic maxBuy formula & AI verdict guardrails (over line max -> SKIP, under line max -> MAYBE, never SKIP on price under line max)
+    SearchRule macRule = new SearchRule { Query = "macbook", MaxPrice = 320, Category = "322", SubCategory = 325 };
     Listing overpricedMac = new Listing
     {
         Title = "MacBook Air M1 256GB accu 72%",
-        Price = 340,
+        Price = 340, // over line max €320 AND > maxBuy*1.25 (335) -> downgraded to SKIP
         TypicalPrice = 500,
         TypicalCount = 10,
         EstimatedShipping = 6.95,
@@ -2080,9 +2083,9 @@ try
     };
     overpricedMac.ComputedMaxBuy = Filters.ComputeMaxBuy(overpricedMac, macRule); // 500*0.65 - 50 - 6.95 = €268
     overpricedMac.EstimatedProfit = Math.Round(500 * 0.85 - 340 - 6.95 - 50); // +€28
-    Filters.ApplyVerdictGuards(overpricedMac, macRule); // 340 > 268*1.25 (335) -> downgraded to SKIP!
+    Filters.ApplyVerdictGuards(overpricedMac, macRule);
     Listing slightlyOverMac = overpricedMac.Clone();
-    slightlyOverMac.Price = 295; // 295 > 268*1.05 (281.4) and <= 268*1.25 (335), EstProfit = +€73 -> downgraded to MAYBE!
+    slightlyOverMac.Price = 295; // under line max €320, > maxBuy*1.05 (281.4) -> downgraded to MAYBE (never SKIP!)
     slightlyOverMac.EstimatedProfit = Math.Round(500 * 0.85 - 295 - 6.95 - 50);
     slightlyOverMac.AiVerdict = "BUY";
     slightlyOverMac.AiReason = "Looks decent";
@@ -3664,6 +3667,301 @@ try
         emptyAllowDenied && unauthUserDenied &&
         dualOwner.Watchlist.Contains("m99887766") &&
         dualOwner.SearchList.Count == 1 && dualOwner.SearchList.GetRulesSnapshot()[0].Query == "ps5");
+
+    Console.WriteLine("\n=== 28. Bundle Fix, Title-Only Accessories, PS5 Pro/Under-Max AI, Controllers/Games, Repost, Multi-Rule, Deduped Skip, Quiet Discord, Warmup, Sold Detail, Unified Typical & Laptop Keyboard Era ===");
+
+    // 28.1 Bundle bug: German/Dutch/English bundle words (mit/inkl./inklusive/und), past commas, main product before word, and 'HDMI kabel voor PS5' MUST still skip
+    string[] ps5BundleSkips = new[] { "controller", "games", "kabel", "hoes", "barst" };
+    Check("28.1 Bundle bug: mit/inkl./inklusive/und & past-comma bundles pass both accessory & skip words while 'HDMI kabel voor PS5' and standalone accessories still skip",
+        Filters.FindAccessoryWord("HDMI kabel voor PS5", "ps5") == "kabel" &&
+        Filters.FindSkipWord("HDMI kabel voor PS5", "", ps5BundleSkips, "ps5") == "kabel" &&
+        Filters.FindAccessoryWord("Tasche mit HDMI Kabel für PS5", "ps5") == "kabel" &&
+        Filters.FindAccessoryWord("Tasche und HDMI Kabel für PS5", "ps5") == "kabel" &&
+        Filters.FindAccessoryWord("Stevige en mooie houder voor iPhone", "iphone") == "houder" &&
+        Filters.FindAccessoryWord("PS5 mit 2 Controllern, HDMI Kabel, OVP", "ps5") == "" &&
+        Filters.FindSkipWord("PS5 mit 2 Controllern, HDMI Kabel, OVP", "", ps5BundleSkips, "ps5") == "" &&
+        Filters.FindAccessoryWord("PlayStation 5 inkl. Controller, Ladestation, HDMI Kabel", "ps5") == "" &&
+        Filters.FindSkipWord("PlayStation 5 inkl. Controller, Ladestation, HDMI Kabel", "", ps5BundleSkips, "ps5") == "" &&
+        Filters.FindAccessoryWord("Switch OLED inklusive Dock, Tasche, Hülle, Kabel", "switch") == "" &&
+        Filters.FindAccessoryWord("Nintendo Switch und 2 Spiele, Hülle, Kabel", "switch") == "" &&
+        Filters.FindSkipWord("PS5 Disc Edition 1TB, 2 controllers, 3 games, HDMI kabel", "", ps5BundleSkips, "ps5") == "" &&
+        Filters.FindSkipWord("PS5, alleen controller", "", ps5BundleSkips, "ps5") == "controller" &&
+        Filters.FindSkipWord("PS5 Controller los", "", ps5BundleSkips, "ps5") == "controller" &&
+        Filters.FindSkipWord("PS5 met barst in behuizing", "", ps5BundleSkips, "ps5") == "barst" &&
+        ProductCatalog.MatchStrict("PS5 Disc mit 2 Controllern, HDMI Kabel, OVP", "ps5")?.Key == "ps5-disc");
+
+    // 28.2 Accessory skip words checked ONLY in title, never in description (iPad Pro 'hoes' miss) while fault skip words still check description
+    string[] ipadSkips = new[] { "hoes", "hoesje", "pencil", "barst", "icloud" };
+    Check("28.2 Accessory words (hoes/hoesje/pencil) check title only (iPad Pro description 'altijd in een hoes' passes), while fault words (barst/icloud) still catch description",
+        Filters.FindSkipWord("iPad Pro 12.9 M1 256GB", "Altijd in een hoes gezeten, werkt perfect met Apple Pencil.", ipadSkips, "ipad pro") == "" &&
+        Filters.FindSkipWord("Hoesje voor iPad Pro 12.9", "Nette staat", ipadSkips, "ipad pro") == "hoes" &&
+        Filters.FindSkipWord("iPad Pro 12.9 M1 256GB", "Kleine barst in het glas linksonder", ipadSkips, "ipad pro") == "barst" &&
+        Filters.FindSkipWord("iPad Pro 12.9 M1 256GB", "Zit nog een iCloud lock op", ipadSkips, "ipad pro") == "icloud");
+
+    // 28.3 PS5 Pro ~€700 fallback price + AI must not reject (SKIP) purely on price when asking price <= line max
+    ProductCatalog emptyPs5Catalog = new ProductCatalog();
+    ListingHistory emptyPs5Hist = new ListingHistory(Path.Combine(simDir, "empty_ps5_hist"));
+    SoldTracker emptyPs5Sold = new SoldTracker(Path.Combine(simDir, "empty_ps5_sold"));
+    SearchRule ps5ProRule = new SearchRule { Query = "ps5 pro", MaxPrice = 550, Category = "356", SubCategory = 2954 };
+    Listing ps5ProAd = new Listing { Title = "PlayStation 5 Pro 2TB compleet", Price = 520, CategoryId = 2954, Condition = "Gebruikt" };
+    CatalogPriceResolution? ps5ProCat = emptyPs5Catalog.ResolveForListing(ps5ProAd, ps5ProRule, emptyPs5Hist, emptyPs5Sold);
+    string ps5PromptUnderMax = AiGrader.BuildPrompt(ps5ProAd, ps5ProRule);
+
+    Listing aiPriceSkipUnderMax = new Listing
+    {
+        Title = "PS5 Pro 2TB",
+        Price = 520,
+        TypicalPrice = 700,
+        TypicalCount = 10,
+        ComputedMaxBuy = 440,
+        AiVerdict = "SKIP",
+        AiReason = "Overpriced vs €253 max resale margin"
+    };
+    Filters.ApplyVerdictGuards(aiPriceSkipUnderMax, ps5ProRule, effectiveMaxPrice: 550);
+
+    Listing aiBuyOverMaxBuyUnderLineMax = new Listing
+    {
+        Title = "PS5 Pro 2TB",
+        Price = 520,
+        TypicalPrice = 700,
+        TypicalCount = 10,
+        ComputedMaxBuy = 350,
+        EstimatedProfit = 50,
+        AiVerdict = "BUY",
+        AiReason = "Good condition"
+    };
+    Filters.ApplyVerdictGuards(aiBuyOverMaxBuyUnderLineMax, ps5ProRule, effectiveMaxPrice: 550);
+
+    Listing aiRealRedFlagUnderMax = new Listing
+    {
+        Title = "PS5 Pro 2TB",
+        Price = 200,
+        AiVerdict = "SKIP",
+        AiReason = "Empty box only, no console included"
+    };
+    Filters.ApplyVerdictGuards(aiRealRedFlagUnderMax, ps5ProRule, effectiveMaxPrice: 550);
+
+    Check("28.3 PS5 Pro fallback is ~€700, AI prompt enforces under-max no-SKIP rule, price-only SKIP under max lifts to MAYBE, while real non-price red flags (empty box) stay SKIP",
+        ps5ProCat != null && ps5ProCat.NormalPrice == 700 && ps5ProCat.IsFallback &&
+        ps5PromptUnderMax.Contains("NEVER return verdict \"SKIP\" based on price") &&
+        aiPriceSkipUnderMax.AiVerdict == "MAYBE" && aiPriceSkipUnderMax.AiReason.Contains("under line max") &&
+        aiBuyOverMaxBuyUnderLineMax.AiVerdict == "MAYBE" &&
+        aiRealRedFlagUnderMax.AiVerdict == "SKIP");
+
+    // 28.4 & 28.5 Controllers & Games as their own product types (no console scam flag or console checklist) + tailored checklists across product types
+    SearchRule cat356Rule = new SearchRule { Query = "ps5", Category = "356", SubCategory = 2954 };
+    Listing standaloneCtrl = new Listing { Title = "PS5 DualSense Edge controller wit", Price = 40, TypicalPrice = 150, TypicalCount = 12, CategoryId = 356 };
+    Listing standaloneGame = new Listing { Title = "PS5 spel Spider-Man 2 nieuw", Price = 15, TypicalPrice = 50, TypicalCount = 12, CategoryId = 356 };
+    Listing realConsole = new Listing { Title = "PS5 Disc Edition 1TB met 2 controllers", Price = 140, TypicalPrice = 360, TypicalCount = 12, CategoryId = 356 };
+    string clCtrl = Filters.GetRedFlagChecklist(standaloneCtrl, cat356Rule, dutch: false);
+    string clGame = Filters.GetRedFlagChecklist(standaloneGame, cat356Rule, dutch: false);
+    string clConsole = Filters.GetRedFlagChecklist(realConsole, cat356Rule, dutch: false);
+    string clTablet = Filters.GetRedFlagChecklist(new Listing { Title = "iPad Pro 12.9 M2" }, new SearchRule { Query = "ipad pro" }, dutch: false);
+    string clMobo = Filters.GetRedFlagChecklist(new Listing { Title = "ASUS ROG B650E-F moederbord" }, new SearchRule { Query = "b650 moederbord" }, dutch: false);
+    string clMiniPc = Filters.GetRedFlagChecklist(new Listing { Title = "Lenovo ThinkCentre M720q Tiny" }, new SearchRule { Query = "m720q" }, dutch: false);
+    string clSonos = Filters.GetRedFlagChecklist(new Listing { Title = "Sonos Era 100 zwart" }, new SearchRule { Query = "sonos era 100" }, dutch: false);
+    string clMakita = Filters.GetRedFlagChecklist(new Listing { Title = "Makita DDF484 18V boormachine" }, new SearchRule { Query = "makita" }, dutch: false);
+    Check("28.4-28.5 Controllers & games are isolated product types (no console scam flag or HDMI checklist) and all major product types have tailored checklists",
+        Filters.ClassifyProductType(standaloneCtrl, cat356Rule) == Filters.ProductCategoryType.Controller &&
+        Filters.ClassifyProductType(standaloneGame, cat356Rule) == Filters.ProductCategoryType.Game &&
+        Filters.ClassifyProductType(realConsole, cat356Rule) == Filters.ProductCategoryType.Console &&
+        !Filters.IsScamHeavyCategory(standaloneCtrl, cat356Rule) && !Filters.IsTooGoodToBeTrue(standaloneCtrl, cat356Rule) &&
+        !Filters.IsScamHeavyCategory(standaloneGame, cat356Rule) && !Filters.IsTooGoodToBeTrue(standaloneGame, cat356Rule) &&
+        Filters.IsScamHeavyCategory(realConsole, cat356Rule) && Filters.IsTooGoodToBeTrue(realConsole, cat356Rule) &&
+        clCtrl.Contains("drift") && !clCtrl.Contains("HDMI") &&
+        clGame.Contains("scratches") && !clGame.Contains("HDMI") &&
+        clConsole.Contains("HDMI") &&
+        clTablet.Contains("Pencil") &&
+        clMobo.Contains("socket pins") &&
+        clMiniPc.Contains("Computrace") &&
+        clSonos.Contains("S2") &&
+        clMakita.Contains("chuck"));
+
+    // 28.6 Repost false positive on generic titles: reject generic title-only, accept photo match, description match, or long unique title
+    ListingHistory repHist = new ListingHistory(Path.Combine(simDir, "repost_fp_hist"));
+    repHist.Remember(new Listing
+    {
+        Id = "rp-1",
+        Title = "PS5 Slim",
+        Description = "Gewone nette staat",
+        SellerName = "SellerOne",
+        CategoryId = 2954,
+        Price = 340
+    }, "ps5|356/2954");
+    repHist.Remember(new Listing
+    {
+        Id = "rp-2",
+        Title = "PlayStation 5 Disc Edition nieuw in doos",
+        Description = "Op te halen in Utrecht centrum bij het station, factuur van Coolblue uit februari aanwezig.",
+        SellerName = "SellerTwo",
+        CategoryId = 2954,
+        Price = 360
+    }, "ps5|356/2954");
+    repHist.SetPhotoHash("rp-1", "d:abcdef0123456789");
+
+    Listing genericDiffSeller = new Listing { Id = "rp-3", Title = "PS5 Slim", Description = "Hele andere omschrijving van een andere verkoper in Rotterdam", SellerName = "SellerThree", CategoryId = 2954, Price = 350 };
+    Listing genericBoilerplateDiffSeller = new Listing { Id = "rp-4", Title = "PlayStation 5 Disc Edition nieuw in doos", Description = "Andere tekst", SellerName = "SellerFour", CategoryId = 2954, Price = 370 };
+    Listing genericSamePhoto = new Listing { Id = "rp-5", Title = "PS5 Slim", Description = "Korte tekst", SellerName = "SellerFive", CategoryId = 2954, Price = 320, PhotoHash = "d:abcdef0123456789" };
+    Listing genericSameDesc = new Listing { Id = "rp-6", Title = "PlayStation 5 Disc Edition nieuw in doos", Description = "Op te halen in Utrecht centrum bij het station, factuur van Coolblue uit februari aanwezig.", SellerName = "SellerSix", CategoryId = 2954, Price = 310 };
+    Check("28.6 Generic titles ('PS5 Slim', 'PlayStation 5 Disc Edition nieuw in doos') do NOT false-positive as cross-seller reposts unless photo, description, or long unique title matches",
+        repHist.FindRepost(genericDiffSeller, out _, out _) == null &&
+        repHist.FindRepost(genericBoilerplateDiffSeller, out _, out _) == null &&
+        repHist.FindRepost(genericSamePhoto, out bool rpByPhoto, out bool rpCrossPhoto) != null && rpByPhoto && rpCrossPhoto &&
+        repHist.FindRepost(genericSameDesc, out bool rpByDescPhoto, out bool rpCrossDesc) != null && !rpByDescPhoto && rpCrossDesc &&
+        !ListingHistory.IsLongUniqueTitle(ListingHistory.NormalizeTitleForRepost("PS5 Slim")) &&
+        !ListingHistory.IsLongUniqueTitle(ListingHistory.NormalizeTitleForRepost("PlayStation 5 Disc Edition nieuw in doos")) &&
+        ListingHistory.IsLongUniqueTitle(ListingHistory.NormalizeTitleForRepost("Sony PlayStation 5 Disc Edition met 2 controllers!")));
+
+    // 28.7 Multi-rule matching (M1 Air case): 'macbook air m1; 450' wins over 'macbook air; 250' when €390 M1 Air arrives via the €250 rule
+    List<SearchRule> m1UserRules = new List<SearchRule>
+    {
+        new SearchRule { Query = "macbook air", MaxPrice = 250, Category = "322", SubCategory = 325 },
+        new SearchRule { Query = "macbook air m1", MaxPrice = 450, Category = "322", SubCategory = 325 },
+        new SearchRule { Query = "ps5", MaxPrice = 300, Category = "356", SubCategory = 2954 }
+    };
+    Listing m1AirListing = new Listing { Id = "m99001122", Source = "Marktplaats", Title = "Apple MacBook Air M1 256GB 2020", Price = 390, CategoryId = 325 };
+    List<string> orderedM1Candidates = SearchScheduler.OrderCandidateRulesForListing(
+        m1AirListing,
+        m1UserRules,
+        new[] { m1UserRules[0].Key }); // seeded ONLY with the cheaper "macbook air; 250" rule!
+    Check("28.7 Multi-rule matching expands overlapping rules and prioritizes 'macbook air m1; 450' ahead of 'macbook air; 250' for a €390 M1 Air",
+        orderedM1Candidates.Count == 2 &&
+        orderedM1Candidates[0] == m1UserRules[1].Key &&
+        orderedM1Candidates[1] == m1UserRules[0].Key);
+
+    // 28.8 Skip feed dedupes by ad ID (no duplicate rows or double breakdown counts) and clears stale skipped row once sent
+    ActivityFeed dedupeFeed = new ActivityFeed();
+    Listing dupSkipAd = new Listing { Id = "m77711122", Title = "MacBook Air M1", Price = 390, PriceText = "€390" };
+    dedupeFeed.RecordSkipped(dupSkipAd, "macbook air", "Over max price (€390 > €250)", "price");
+    dedupeFeed.RecordSkipped(dupSkipAd, "macbook", "Over max price (€390 > €200)", "price");
+    dedupeFeed.RecordSkipped(dupSkipAd, "laptop", "Over max price (€390 > €300)", "price");
+    int skippedRowsBeforeSend = dedupeFeed.GetRecent("skipped", 50).Count;
+    int priceSkipsCounted = dedupeFeed.GetSkipBreakdown().Price;
+    dedupeFeed.RecordSent(dupSkipAd, "BARGAIN");
+    int skippedRowsAfterSend = dedupeFeed.GetRecent("skipped", 50).Count;
+    int sentRowsAfterSend = dedupeFeed.GetRecent("sent", 50).Count;
+    Check("28.8 ActivityFeed dedupes skipped events and daily SkipBreakdown by ad ID and clears stale skipped row on RecordSent",
+        skippedRowsBeforeSend == 1 && priceSkipsCounted == 1 &&
+        skippedRowsAfterSend == 0 && sentRowsAfterSend == 1);
+
+    // 28.9 Discord reconnect noise kept out of BotLog.RecentLines; alerts only after 3 consecutive failed reconnects and resets on READY/RESUMED
+    List<string> discordConnAlerts = new List<string>();
+    DiscordBotService quietDiscSvc = new DiscordBotService(
+        dualBotCfg,
+        dualBotNotifier,
+        dualDiscordCmd,
+        onConnectionAlert: msg => discordConnAlerts.Add(msg));
+    string uniqueReconnMarker = "test-reconn-token-8821";
+    bool f1Alert = quietDiscSvc.RecordReconnectFailure($"{uniqueReconnMarker}-1");
+    bool f2Alert = quietDiscSvc.RecordReconnectFailure($"{uniqueReconnMarker}-2");
+    bool loggedBeforeThree = BotLog.GetRecentLines(50).Any(l => l.Contains(uniqueReconnMarker, StringComparison.Ordinal));
+    bool f3Alert = quietDiscSvc.RecordReconnectFailure($"{uniqueReconnMarker}-3");
+    bool loggedAtThree = BotLog.GetRecentLines(50).Any(l => l.Contains($"{uniqueReconnMarker}-3", StringComparison.Ordinal));
+    await quietDiscSvc.HandleGatewayDispatchJsonAsync("RESUMED", "{}");
+    int failuresAfterResume = quietDiscSvc.ConsecutiveReconnectFailures;
+    Check("28.9 Routine Discord reconnects stay out of BotLog/Telegram feed; 3rd consecutive failure triggers alert and RESUMED resets failure counter",
+        !f1Alert && !f2Alert && !loggedBeforeThree && discordConnAlerts.Count == 1 &&
+        f3Alert && loggedAtThree && failuresAfterResume == 0);
+
+    // 28.11 Edited searches.txt lines detected for 1-shot silent warm-up pass (unchanged rules unaffected)
+    string warmupDir = Path.Combine(simDir, "warmup_reload_test");
+    Directory.CreateDirectory(warmupDir);
+    string warmupFile = Path.Combine(warmupDir, "searches.txt");
+    File.WriteAllLines(warmupFile, new[]
+    {
+        "rtx 3070; 220; 322/353",
+        "ps5; 300; 356/2954"
+    });
+    SearchList warmupList = new SearchList(warmupDir);
+    warmupList.Load();
+    File.SetLastWriteTimeUtc(warmupFile, DateTime.UtcNow.AddSeconds(-5));
+    warmupList.ReloadIfChanged(out _, out _, out _, out _);
+    // Edit 'ps5' max price from 300 -> 350 and add a new 'ipad pro' line, leaving 'rtx 3070' untouched
+    File.WriteAllLines(warmupFile, new[]
+    {
+        "rtx 3070; 220; 322/353",
+        "ps5; 350; 356/2954",
+        "ipad pro; 320; 322/326"
+    });
+    File.SetLastWriteTimeUtc(warmupFile, DateTime.UtcNow.AddSeconds(5));
+    bool reloadedWarm = warmupList.ReloadIfChanged(out _, out _, out _, out List<SearchRule> addedOrEdited);
+    UserSession warmupUser = new UserSession("991122", true, "WarmOwner", warmupDir, "FAKE", "1011AB", 25, true, dualMockHttp, new HttpClient());
+    foreach (SearchRule cr in addedOrEdited) warmupUser.MarkRuleWarmupNeeded(cr.Key);
+    bool ps5NeedsWarm = warmupUser.HasRuleWarmupNeeded("ps5|356/2954");
+    bool ipadNeedsWarm = warmupUser.HasRuleWarmupNeeded("ipad pro|322/326");
+    bool rtxNeedsWarm = warmupUser.HasRuleWarmupNeeded("rtx 3070|322/353");
+    bool ps5ConsumedOnce = warmupUser.ConsumeRuleWarmupNeeded("ps5|356/2954") && !warmupUser.HasRuleWarmupNeeded("ps5|356/2954");
+    Check("28.11 Edited & newly added searches.txt lines are flagged for a 1-shot silent warm-up pass while unchanged lines keep alerting",
+        reloadedWarm && addedOrEdited.Count == 2 &&
+        ps5NeedsWarm && ipadNeedsWarm && !rtxNeedsWarm && ps5ConsumedOnce);
+
+    // 28.12 HTTP 200 sold/unavailable/expired/reserved detail-page detection
+    bool soldJsonHit = Filters.DetectUnavailableOrSoldDetailPage("""{"listing":{"status":"SOLD","priceCents":15000}}""", out _, out _);
+    bool soldLdHit = Filters.DetectUnavailableOrSoldDetailPage("""<script type="application/ld+json">{"offers":{"availability":"https://schema.org/SoldOut"}}</script>""", out _, out _);
+    bool unavailBannerHit = Filters.DetectUnavailableOrSoldDetailPage("""<html><body><div class="banner">Deze advertentie is niet meer beschikbaar op Marktplaats.</div></body></html>""", out _, out _);
+    bool activeWithDescMention = Filters.DetectUnavailableOrSoldDetailPage("""{"listing":{"status":"ACTIVE","isSold":false},"description":"Ik heb mijn oude monitor verkocht, deze is nog top!"}""", out bool activeRes, out _);
+    bool reservedFlagHit = Filters.DetectUnavailableOrSoldDetailPage("""{"listing":{"status":"ACTIVE","reserved":true}}""", out bool resDetected, out _);
+    Check("28.12 Detail-page check detects HTTP 200 sold/unavailable/expired/reserved listings without false-positiving on active listings mentioning 'verkocht'",
+        soldJsonHit && soldLdHit && unavailBannerHit &&
+        !activeWithDescMention && !activeRes &&
+        !reservedFlagHit && resDetected);
+
+    // 28.13 One typical price per alert (no duplicate disagreeing '📊 Typical' line when DealGrade already shows normal price)
+    Listing unifiedPriceAd = new Listing
+    {
+        Title = "RTX 3070 Gaming OC",
+        Price = 150,
+        PriceText = "€150",
+        CatalogNormalPrice = 300,
+        CatalogProductName = "RTX 3070",
+        CatalogSampleCount = 14,
+        TypicalPrice = 300,
+        TypicalCount = 14,
+        TypicalVariantLabel = "RTX 3070",
+        ComputedMaxBuy = 195,
+        DealGrade = DealGrade.Steal,
+        DealPctUnder = 50,
+        DealSavingEuros = 150,
+        City = "Utrecht"
+    };
+    string unifiedTgBody = Telegram.BuildListingMessageBody(unifiedPriceAd, "STEAL", dutch: false);
+    string unifiedDiscBody = DiscordWebhookNotifier.BuildListingEmbedDescription(unifiedPriceAd, "STEAL", dutch: false);
+    Check("28.13 Alerts with a catalog DealGrade show ONE canonical normal price (no duplicate '📊 Typical' line) while preserving '🎯 Max buy'",
+        unifiedTgBody.Contains("normal €300") && !unifiedTgBody.Contains("📊 Typical") && unifiedTgBody.Contains("🎯 Max buy €195") &&
+        unifiedDiscBody.Contains("normal €300") && !unifiedDiscBody.Contains("📊 Typical") && unifiedDiscBody.Contains("🎯 Max buy €195"));
+
+    // 28.14 Laptop keyboard-photo era detection (Win11 / Copilot => era=new, per-ad cache, daily cap, alert rendering)
+    AiGrader kbGrader = new AiGrader(new HttpClient(), Path.Combine(simDir, "kb_grader"));
+    BotSettings kbSettings = new BotSettings { AiEnabled = true, KeyboardEraDailyLimit = 2 };
+    SearchRule winLaptopRule = new SearchRule { Query = "thinkpad", MaxPrice = 250, Category = "322", SubCategory = 339 };
+    Listing win11Laptop = new Listing { Id = "m-kb-1", Title = "Lenovo ThinkPad T14", Photo = "https://img.example/t14.jpg", CategoryId = 339 };
+    Listing copilotLaptop = new Listing { Id = "m-kb-2", Title = "HP EliteBook 840", Photo = "https://img.example/eb840.jpg", CategoryId = 339 };
+    Listing thirdCapLaptop = new Listing { Id = "m-kb-3", Title = "Dell Latitude 5440", Photo = "https://img.example/lat.jpg", CategoryId = 339 };
+    Listing macNotWin = new Listing { Id = "m-kb-4", Title = "MacBook Air M2", Photo = "https://img.example/mba.jpg", CategoryId = 325 };
+    int kbProviderCalls = 0;
+    var (era1, cue1) = await kbGrader.DetectLaptopKeyboardEraAsync(win11Laptop, winLaptopRule, kbSettings,
+        providerOverride: (_, _) => { kbProviderCalls++; return Task.FromResult("""{"keyboard_key":"win11"}"""); });
+    // Second call on SAME ad must hit per-ad cache (0 extra provider calls!)
+    var (era1Cached, _) = await kbGrader.DetectLaptopKeyboardEraAsync(win11Laptop, winLaptopRule, kbSettings,
+        providerOverride: (_, _) => { kbProviderCalls++; return Task.FromResult("""{"keyboard_key":"win7"}"""); });
+    var (era2, cue2) = await kbGrader.DetectLaptopKeyboardEraAsync(copilotLaptop, winLaptopRule, kbSettings,
+        providerOverride: (_, _) => { kbProviderCalls++; return Task.FromResult("""{"keyboard_key":"copilot"}"""); });
+    // Third distinct laptop exceeds daily cap of 2 -> skipped!
+    var (era3Capped, _) = await kbGrader.DetectLaptopKeyboardEraAsync(thirdCapLaptop, winLaptopRule, kbSettings,
+        providerOverride: (_, _) => { kbProviderCalls++; return Task.FromResult("""{"keyboard_key":"win11"}"""); });
+    string kbTgRendered = Telegram.BuildListingMessageBody(win11Laptop, "", dutch: false);
+    string kbDiscRendered = DiscordWebhookNotifier.BuildListingEmbedDescription(copilotLaptop, "", dutch: false);
+    Check("28.14 Keyboard-photo era detection maps Win11 & Copilot keys to era='new', skips MacBooks, caches per ad, enforces daily cap, tracks count for /status, and renders on alerts",
+        AiGrader.IsWindowsLaptopCandidate(win11Laptop, winLaptopRule) &&
+        !AiGrader.IsWindowsLaptopCandidate(macNotWin, new SearchRule { Query = "macbook" }) &&
+        era1 == "new" && cue1 == "Win11 key" &&
+        era1Cached == "new" &&
+        era2 == "new" && cue2 == "Copilot key" &&
+        era3Capped == "" &&
+        kbProviderCalls == 2 &&
+        kbGrader.KeyboardEraChecksToday == 2 &&
+        kbTgRendered.Contains("⌨️ Laptop era: <b>new</b> (Win11 key)") &&
+        kbDiscRendered.Contains("⌨️ Laptop era: **new** (Copilot key)"));
 
     Console.WriteLine($"\n=== RESULT: {passed} passed, {failed} failed ===");
     Environment.Exit(failed == 0 ? 0 : 1);

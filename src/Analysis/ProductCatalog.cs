@@ -329,14 +329,14 @@ public class ProductCatalog
         Add("gpu-arc-b580", "Intel Arc B580", 240, 300, "gpu");
 
         // Consoles & Handhelds
-        Add("ps5-digital", "PS5 Digital", 285, 410, "console");
-        Add("ps5-digital-cfi12", "PS5 Digital CFI-12xx", 295, 415, "console");
-        Add("ps5-disc", "PS5 Disc", 345, 480, "console");
-        Add("ps5-disc-cfi12", "PS5 Disc CFI-12xx", 365, 495, "console");
-        Add("ps5-slim-digital", "PS5 Slim Digital", 330, 430, "console");
-        Add("ps5-slim-disc", "PS5 Slim Disc", 390, 510, "console");
-        Add("ps5-slim", "PS5 Slim", 360, 470, "console");
-        Add("ps5-pro", "PS5 Pro", 650, 790, "console");
+        Add("ps5-digital", "PS5 Digital", 300, 420, "console");
+        Add("ps5-digital-cfi12", "PS5 Digital CFI-12xx", 310, 430, "console");
+        Add("ps5-disc", "PS5 Disc", 360, 490, "console");
+        Add("ps5-disc-cfi12", "PS5 Disc CFI-12xx", 380, 500, "console");
+        Add("ps5-slim-digital", "PS5 Slim Digital", 345, 450, "console");
+        Add("ps5-slim-disc", "PS5 Slim Disc", 410, 530, "console");
+        Add("ps5-slim", "PS5 Slim", 380, 490, "console");
+        Add("ps5-pro", "PS5 Pro", 700, 820, "console");
         Add("ps4-std", "PS4", 95, 160, "console");
         Add("ps4-slim", "PS4 Slim", 115, 180, "console");
         Add("ps4-pro", "PS4 Pro", 155, 230, "console");

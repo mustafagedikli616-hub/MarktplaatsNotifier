@@ -41,9 +41,16 @@ public class ActivityFeed
 
     private DateOnly breakdownDate = DateOnly.FromDateTime(DateTime.Now);
     private SkipBreakdown breakdown = new SkipBreakdown();
+    private readonly HashSet<string> skippedIdsToday = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
     public void RecordSent(Listing ad, string alert)
     {
+        // If this listing was previously recorded as skipped by another overlapping rule, remove that stale skipped row.
+        if (!string.IsNullOrWhiteSpace(ad.Id))
+        {
+            RemoveSkippedByListingId(ad.Id);
+        }
+
         int typicalPct = 0;
         if (ad.Price > 0 && ad.TypicalPrice > 0)
         {
@@ -140,35 +147,92 @@ public class ActivityFeed
 
     public void RecordSkipped(Listing ad, string search, string reason, string category = "other")
     {
+        string listingId = (ad.Id ?? "").Trim();
         lock (feedLock)
         {
             RolloverDayUnlocked();
-            switch (category)
+
+            // Dedupe skipped events by ad ID: if this listing already has a "skipped" entry in the feed
+            // (or was already alerted as "sent"), don't add duplicate skip rows or double-count breakdown stats.
+            if (listingId != "")
             {
-                case "price": breakdown.Price++; break;
-                case "skipWord": breakdown.SkipWord++; break;
-                case "business": breakdown.Business++; break;
-                default: breakdown.Outbid++; break;
+                foreach (FeedEvent existing in events)
+                {
+                    if (existing.ListingId.Equals(listingId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (existing.Kind == "sent")
+                        {
+                            return;
+                        }
+                        if (existing.Kind == "skipped")
+                        {
+                            existing.Timestamp = DateTime.Now;
+                            return;
+                        }
+                    }
+                }
+
+                if (skippedIdsToday.Add(listingId))
+                {
+                    IncrementBreakdownUnlocked(category);
+                }
+            }
+            else
+            {
+                IncrementBreakdownUnlocked(category);
+            }
+
+            events.AddFirst(new FeedEvent
+            {
+                Timestamp = DateTime.Now,
+                Kind = "skipped",
+                ListingId = listingId,
+                Source = ad.Source,
+                Title = ad.Title,
+                PriceText = ad.PriceText,
+                Price = ad.Price,
+                Search = search,
+                Reason = reason,
+                Seller = ad.SellerName,
+                Verified = ad.SellerVerified,
+                City = ad.DistanceKm >= 0 ? $"{ad.City} ({ad.DistanceKm} km)" : ad.City,
+                Photo = ad.Photo,
+                Link = BuildLink(ad.Link)
+            });
+            while (events.Count > MaxEvents)
+            {
+                events.RemoveLast();
             }
         }
+    }
 
-        Add(new FeedEvent
+    private void IncrementBreakdownUnlocked(string category)
+    {
+        switch (category)
         {
-            Timestamp = DateTime.Now,
-            Kind = "skipped",
-            ListingId = ad.Id,
-            Source = ad.Source,
-            Title = ad.Title,
-            PriceText = ad.PriceText,
-            Price = ad.Price,
-            Search = search,
-            Reason = reason,
-            Seller = ad.SellerName,
-            Verified = ad.SellerVerified,
-            City = ad.DistanceKm >= 0 ? $"{ad.City} ({ad.DistanceKm} km)" : ad.City,
-            Photo = ad.Photo,
-            Link = BuildLink(ad.Link)
-        });
+            case "price": breakdown.Price++; break;
+            case "skipWord": breakdown.SkipWord++; break;
+            case "business": breakdown.Business++; break;
+            default: breakdown.Outbid++; break;
+        }
+    }
+
+    private void RemoveSkippedByListingId(string listingId)
+    {
+        lock (feedLock)
+        {
+            LinkedListNode<FeedEvent>? node = events.First;
+            while (node != null)
+            {
+                LinkedListNode<FeedEvent>? next = node.Next;
+                if (node.Value.Kind == "skipped" &&
+                    node.Value.ListingId.Equals(listingId, StringComparison.OrdinalIgnoreCase))
+                {
+                    events.Remove(node);
+                }
+                node = next;
+            }
+        }
     }
 
     public SkipBreakdown GetSkipBreakdown()
@@ -219,6 +283,7 @@ public class ActivityFeed
         {
             breakdownDate = today;
             breakdown = new SkipBreakdown();
+            skippedIdsToday.Clear();
         }
     }
 

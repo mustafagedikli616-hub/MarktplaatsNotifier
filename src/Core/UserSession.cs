@@ -82,6 +82,32 @@ public class UserSession
     private readonly object channelsLock = new object();
     private readonly object pauseLock = new object();
     private readonly object budgetLock = new object();
+    private readonly object warmupLock = new object();
+    private readonly HashSet<string> pendingWarmupRules = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+    public void MarkRuleWarmupNeeded(string ruleKey)
+    {
+        if (string.IsNullOrWhiteSpace(ruleKey)) return;
+        lock (warmupLock) { pendingWarmupRules.Add(ruleKey.Trim()); }
+    }
+
+    public bool HasRuleWarmupNeeded(string ruleKey)
+    {
+        if (string.IsNullOrWhiteSpace(ruleKey)) return false;
+        lock (warmupLock) { return pendingWarmupRules.Contains(ruleKey.Trim()); }
+    }
+
+    public bool ConsumeRuleWarmupNeeded(string ruleKey)
+    {
+        if (string.IsNullOrWhiteSpace(ruleKey)) return false;
+        lock (warmupLock) { return pendingWarmupRules.Remove(ruleKey.Trim()); }
+    }
+
+    public void ClearRuleWarmupNeeded(string ruleKey)
+    {
+        if (string.IsNullOrWhiteSpace(ruleKey)) return;
+        lock (warmupLock) { pendingWarmupRules.Remove(ruleKey.Trim()); }
+    }
     private IAlertNotifier notifier = null!;
     private DiscordWebhookNotifier? discordNotifier;
     private DiscordBotNotifier? discordBotNotifier;

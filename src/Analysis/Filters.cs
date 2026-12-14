@@ -9,11 +9,78 @@ public static class Filters
 {
     private static readonly char[] ClauseSeparators = { '.', ',', '!', '?', '\n', '\r', ';', ':' };
 
-    // Matches a whole-word negation right before a fault word, e.g.:
-    // "geen barst", "zonder waterschade", "niet gebarsten", "nooit gevallen", "geen enkele strepen", "geen krassen of barsten".
+    // Matches a whole-word negation right before a fault/accessory word (Dutch, German & English), e.g.:
+    // "geen barst", "zonder waterschade", "niet gebarsten", "nooit gevallen", "ohne Kabel", "without charger".
     private static readonly Regex NegationBeforeWord = new Regex(
-        @"\b(?:geen|zonder|niet|nooit)\s+(?:(?:enkele|enige|zichtbare|grote|diepe)\s+|[\p{L}\d]+\s+of\s+)?$",
-        RegexOptions.Compiled);
+        @"\b(?:geen|zonder|niet|nooit|ohne|without|no)\s+(?:(?:enkele|enige|zichtbare|grote|diepe)\s+|[\p{L}\d]+\s+of\s+)?$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    // Words in skip lists that represent accessories/extras rather than faults or wrong device types.
+    // Checked ONLY in ad.Title (never ad.Description) and exempted when part of a main-product bundle.
+    private static readonly HashSet<string> ExactAccessorySkipWords = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "kabel", "kabels", "cable", "cables", "ladekabel", "stroomkabel", "voedingskabel", "hdmikabel", "hdmi",
+        "adapter", "adapters", "oplader", "opladers", "lader", "laders", "charger", "netzteil", "voeding",
+        "hoes", "hoesje", "hoesjes", "case", "cases", "cover", "covers", "sleeve", "hülle", "hulle", "schutzhülle",
+        "tas", "tasje", "tasche", "draagtas", "reistas", "opbergtas", "koffer", "faceplate", "faceplates", "platen",
+        "screenprotector", "protector", "beschermglas", "glasplaatje", "folie", "bumper", "skin", "sticker", "stickers",
+        "beugel", "muurbeugel", "wandbeugel", "houder", "standaard", "stand", "vloerstandaard", "dock", "docking",
+        "laadstation", "ladestation", "charging", "voet", "poot", "statief", "tripod",
+        "controller", "controllers", "dualsense", "dualshock", "joycon", "joy-con", "gamepad",
+        "game", "games", "spel", "spellen", "spiel", "spiele", "amiibo", "cartridge",
+        "stylus", "pencil", "apple pencil", "toetsenbord", "keyboard", "magic keyboard", "muis", "mouse", "trackpad", "muismat",
+        "headset", "koptelefoon", "oortjes", "oortelefoon", "earbuds", "microfoon",
+        "bandje", "bandjes", "strap", "polsband", "horlogeband", "armband",
+        "afstandsbediening", "remote", "boekje", "boekjes", "handleiding", "manual", "brochure",
+        "accessoire", "accessoires", "accessory", "accessories", "zubehör", "zubehor",
+        "filter", "filters", "lensdop", "zonnekap",
+        "waterblock", "waterblok", "backplate", "riser", "bracket", "koeler", "ventilator",
+        "accu", "batterij", "battery", "acculader"
+    };
+
+    private static readonly string[] AccessorySkipSuffixes =
+    {
+        "hoes", "hoesje", "hoesjes", "kabel", "kabels", "oplader", "lader", "adapter",
+        "beugel", "houder", "tasje", "tasche", "hülle", "hulle", "standaard", "controller",
+        "controllers", "laadstation", "ladestation", "protector", "bandje", "boekje"
+    };
+
+    public static bool IsAccessorySkipWord(string rawWord)
+    {
+        string w = (rawWord ?? "").Trim().ToLowerInvariant();
+        if (w == "")
+        {
+            return false;
+        }
+
+        if (ExactAccessorySkipWords.Contains(w))
+        {
+            return true;
+        }
+
+        if (w.Contains(' '))
+        {
+            return false;
+        }
+
+        // Reject compound words containing fault/box indicators
+        if (w.Contains("defect", StringComparison.Ordinal) || w.Contains("kapot", StringComparison.Ordinal) ||
+            w.Contains("barst", StringComparison.Ordinal) || w.Contains("schade", StringComparison.Ordinal) ||
+            w.Contains("doos", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        foreach (string suffix in AccessorySkipSuffixes)
+        {
+            if (w.Length > suffix.Length + 1 && w.EndsWith(suffix, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     private static readonly Regex[] AskingPricePatterns =
     {
@@ -28,6 +95,51 @@ public static class Filters
         "nieuwprijs", "winkelprijs", "kost nieuw", "nieuw kost", "adviesprijs", "nieuwwaarde", "betaald",
         "verzendkosten", "verzenden", "verzending", "porto", "postnl", "dhl", "bezorgkosten"
     };
+
+    // Checks user/global skip words against title & description:
+    // - Accessory skip words (hoes, hoesje, kabel, controller, games, etc.) are checked ONLY in the title (never description)
+    //   and are exempted when part of a main-product bundle (after met/mit/incl./inkl./inklusive/with/+/&/en/und, even past commas).
+    // - Fault/damage/wrong-item skip words (barst, defect, laptop, lege doos, icloud, etc.) are checked in both title & description.
+    public static string FindSkipWord(string title, string description, string[] skipWords, string searchQuery = "")
+    {
+        if (skipWords.Length == 0)
+        {
+            return "";
+        }
+
+        string lowerTitle = (title ?? "").ToLowerInvariant();
+        List<string>? nonAccessoryWords = null;
+
+        foreach (string rawWord in skipWords)
+        {
+            string word = rawWord.Trim().ToLowerInvariant();
+            if (word == "")
+            {
+                continue;
+            }
+
+            if (IsAccessorySkipWord(word))
+            {
+                if (lowerTitle != "" && HasUnbundledTitleWord(lowerTitle, word, searchQuery))
+                {
+                    return word;
+                }
+            }
+            else
+            {
+                nonAccessoryWords ??= new List<string>();
+                nonAccessoryWords.Add(word);
+            }
+        }
+
+        if (nonAccessoryWords != null && nonAccessoryWords.Count > 0)
+        {
+            string combined = string.IsNullOrWhiteSpace(description) ? (title ?? "") : $"{title}. {description}";
+            return FindBadFault(combined, nonAccessoryWords.ToArray());
+        }
+
+        return "";
+    }
 
     public static string FindBadFault(string text, string[] skipWords)
     {
@@ -195,8 +307,270 @@ public static class Filters
                !ad.SellerVerified;
     }
 
+    public enum ProductCategoryType
+    {
+        Generic,
+        Car,
+        AirPods,
+        MacBook,
+        WindowsLaptop,
+        Phone,
+        Tablet,
+        Controller,
+        Game,
+        Console,
+        Ssd,
+        Gpu,
+        Monitor,
+        Cpu,
+        Motherboard,
+        Ram,
+        GamingPc,
+        MiniPc,
+        AudioSpeaker,
+        PowerTool
+    }
+
+    private static readonly string[] ControllerMarkerWords =
+    {
+        "controller", "controllers", "dualsense", "dualshock", "joycon", "joy-con",
+        "gamepad", "elite series", "scuf", "pro controller", "victrix"
+    };
+
+    private static readonly string[] GameMarkerWords =
+    {
+        "game", "games", "spel", "spellen", "spiel", "spiele", "cartridge",
+        "fifa", "ea fc", "fc 24", "fc 25", "fc 26", "zelda", "mario", "pokemon", "pokémon",
+        "call of duty", "elden ring", "spider-man", "spiderman", "god of war",
+        "gran turismo", "cyberpunk", "astro bot", "hogwarts legacy", "super smash",
+        "splatoon", "animal crossing", "metroid", "ghost of tsushima", "the last of us",
+        "horizon forbidden", "ratchet", "returnal", "resident evil", "assassin's creed"
+    };
+
+    private static readonly string[] ConsoleHardwareWords =
+    {
+        "console", "disc edition", "digital edition", "slim", "oled", "lite",
+        "825gb", "1tb", "2tb", "500gb", "cfi-", "bundel", "bundle", "systeem"
+    };
+
+    private static readonly Regex MotherboardChipsetRegex = new Regex(
+        @"\b(?:b450|b550|b650|b850|x570|x670|x870|z690|z790|z890|b660|b760|a620|h610)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    public static ProductCategoryType ClassifyProductType(Listing ad, SearchRule? rule = null)
+    {
+        string qLower = (rule?.Query ?? "").ToLowerInvariant();
+        string tLower = (ad.Title ?? "").ToLowerInvariant();
+        string text = (tLower + " " + qLower).Trim();
+
+        // 1. Cars
+        if (rule?.IsCarRule == true || ad.CategoryId == 91)
+        {
+            return ProductCategoryType.Car;
+        }
+
+        // 2. AirPods / wireless earbuds
+        if (text.Contains("airpods", StringComparison.Ordinal) ||
+            text.Contains("galaxy buds", StringComparison.Ordinal) ||
+            text.Contains("sony wf-", StringComparison.Ordinal))
+        {
+            return ProductCategoryType.AirPods;
+        }
+
+        // 3. Standalone controllers / Joy-Con (must check BEFORE Console so controllers never inherit console scam/checklist flags)
+        bool queryWantsController = ControllerMarkerWords.Any(m => m.Contains(' ')
+            ? qLower.Contains(m, StringComparison.Ordinal)
+            : HasWholeWord(qLower, m));
+        bool mentionsConsole = HasWholeWord(text, "ps5") || HasWholeWord(text, "ps4") || text.Contains("playstation", StringComparison.Ordinal) ||
+                               HasWholeWord(text, "xbox") || HasWholeWord(text, "switch") || text.Contains("steam deck", StringComparison.Ordinal) ||
+                               text.Contains("rog ally", StringComparison.Ordinal) || text.Contains("legion go", StringComparison.Ordinal);
+
+        if (queryWantsController)
+        {
+            return ProductCategoryType.Controller;
+        }
+
+        if (tLower != "")
+        {
+            foreach (string ctrl in ControllerMarkerWords)
+            {
+                int idx = FindWordIndex(tLower, ctrl, strictBoundary: !ctrl.Contains(' '));
+                if (idx >= 0 && (!mentionsConsole || !IsBundledInTitle(tLower, idx, qLower)))
+                {
+                    return ProductCategoryType.Controller;
+                }
+            }
+        }
+
+        // 4. Standalone games (must check BEFORE Console so games never inherit console scam/checklist flags)
+        bool queryWantsGame = GameMarkerWords.Any(m => m.Contains(' ')
+            ? qLower.Contains(m, StringComparison.Ordinal)
+            : HasWholeWord(qLower, m));
+        if (queryWantsGame && !ConsoleHardwareWords.Any(h => qLower.Contains(h, StringComparison.Ordinal)))
+        {
+            return ProductCategoryType.Game;
+        }
+
+        if (tLower != "")
+        {
+            bool titleHasConsoleHardware = ConsoleHardwareWords.Any(h => tLower.Contains(h, StringComparison.Ordinal));
+            foreach (string gm in GameMarkerWords)
+            {
+                int idx = FindWordIndex(tLower, gm, strictBoundary: !gm.Contains(' '));
+                if (idx >= 0)
+                {
+                    bool bundled = IsBundledInTitle(tLower, idx, qLower);
+                    if (!bundled && (!mentionsConsole || !titleHasConsoleHardware))
+                    {
+                        return ProductCategoryType.Game;
+                    }
+                }
+            }
+        }
+
+        // 5. MacBook (BEFORE WindowsLaptop & SSD so "MacBook Pro 512GB SSD" gets MacBook checks)
+        if (text.Contains("macbook", StringComparison.Ordinal) || rule?.SubCategory == 325)
+        {
+            return ProductCategoryType.MacBook;
+        }
+
+        // 6. Tablet / iPad (BEFORE Phone & WindowsLaptop so "iPad Pro" gets tablet-specific checks)
+        if (HasWholeWord(text, "ipad") || text.Contains("galaxy tab", StringComparison.Ordinal) ||
+            HasWholeWord(text, "tablet") || text.Contains("surface pro", StringComparison.Ordinal) ||
+            text.Contains("surface go", StringComparison.Ordinal) || rule?.SubCategory == 326)
+        {
+            return ProductCategoryType.Tablet;
+        }
+
+        // 7. Windows Laptop / Chromebook
+        if (HasWholeWord(text, "laptop") || HasWholeWord(text, "notebook") ||
+            text.Contains("thinkpad", StringComparison.Ordinal) || text.Contains("elitebook", StringComparison.Ordinal) ||
+            text.Contains("probook", StringComparison.Ordinal) || text.Contains("latitude", StringComparison.Ordinal) ||
+            text.Contains("zenbook", StringComparison.Ordinal) || text.Contains("ideapad", StringComparison.Ordinal) ||
+            text.Contains("legion", StringComparison.Ordinal) || text.Contains("zephyrus", StringComparison.Ordinal) ||
+            text.Contains("chromebook", StringComparison.Ordinal) || HasWholeWord(text, "surface") ||
+            rule?.SubCategory == 339 || ad.CategoryId == 339)
+        {
+            return ProductCategoryType.WindowsLaptop;
+        }
+
+        // 8. Phone
+        if (text.Contains("iphone", StringComparison.Ordinal) || text.Contains("galaxy s", StringComparison.Ordinal) ||
+            text.Contains("galaxy a", StringComparison.Ordinal) || text.Contains("galaxy z", StringComparison.Ordinal) ||
+            HasWholeWord(text, "pixel") || text.Contains("oneplus", StringComparison.Ordinal) ||
+            text.Contains("xiaomi", StringComparison.Ordinal) || rule?.Category == "820" || ad.CategoryId == 820)
+        {
+            return ProductCategoryType.Phone;
+        }
+
+        // 9. Console
+        if (mentionsConsole || rule?.Category == "356" || ad.CategoryId == 356)
+        {
+            return ProductCategoryType.Console;
+        }
+
+        // 10. Mini PC
+        if (text.Contains("mini pc", StringComparison.Ordinal) || text.Contains("minipc", StringComparison.Ordinal) ||
+            text.Contains("optiplex", StringComparison.Ordinal) || text.Contains("elitedesk", StringComparison.Ordinal) ||
+            text.Contains("prodesk", StringComparison.Ordinal) || HasWholeWord(text, "tiny") ||
+            HasWholeWord(text, "micro") || HasWholeWord(text, "nuc") || text.Contains("mac mini", StringComparison.Ordinal) ||
+            text.Contains("m720q", StringComparison.Ordinal) || text.Contains("m920q", StringComparison.Ordinal) ||
+            text.Contains("m710q", StringComparison.Ordinal))
+        {
+            return ProductCategoryType.MiniPc;
+        }
+
+        // 11. Whole Gaming PC / Desktop
+        bool isWholePc = (qLower != "" && IsWholeComputerQuery(qLower) && !qLower.Contains("laptop", StringComparison.Ordinal) && !qLower.Contains("macbook", StringComparison.Ordinal)) ||
+                         HasWholeWord(text, "gamepc") || text.Contains("game pc", StringComparison.Ordinal) ||
+                         text.Contains("gaming pc", StringComparison.Ordinal) || HasWholeWord(text, "desktop") ||
+                         rule?.SubCategory == 328 || ad.CategoryId == 328;
+        if (isWholePc)
+        {
+            return ProductCategoryType.GamingPc;
+        }
+
+        // 12. Standalone NVMe / SSD / MicroSD
+        if (HasWholeWord(text, "nvme") || HasWholeWord(text, "ssd") || text.Contains("microsd", StringComparison.Ordinal) ||
+            text.Contains("sd kaart", StringComparison.Ordinal) || text.Contains("sd-kaart", StringComparison.Ordinal) ||
+            text.Contains("980 pro", StringComparison.Ordinal) || text.Contains("990 pro", StringComparison.Ordinal) ||
+            text.Contains("sn850", StringComparison.Ordinal) || text.Contains("kc3000", StringComparison.Ordinal))
+        {
+            return ProductCategoryType.Ssd;
+        }
+
+        // 13. GPU / Graphics Card
+        if (HasWholeWord(text, "rtx") || HasWholeWord(text, "gtx") || text.Contains("rx 5", StringComparison.Ordinal) ||
+            text.Contains("rx 6", StringComparison.Ordinal) || text.Contains("rx 7", StringComparison.Ordinal) ||
+            text.Contains("rx 9", StringComparison.Ordinal) || HasWholeWord(text, "radeon") ||
+            HasWholeWord(text, "geforce") || HasWholeWord(text, "videokaart") || HasWholeWord(text, "gpu") ||
+            text.Contains("arc a7", StringComparison.Ordinal) || text.Contains("arc b5", StringComparison.Ordinal) ||
+            rule?.SubCategory == 353 || ad.CategoryId == 353)
+        {
+            return ProductCategoryType.Gpu;
+        }
+
+        // 14. Monitor / TV
+        if (HasWholeWord(text, "monitor") || text.Contains("odyssey", StringComparison.Ordinal) ||
+            text.Contains("ultragear", StringComparison.Ordinal) || text.Contains("ultrawide", StringComparison.Ordinal) ||
+            HasWholeWord(text, "oled") || HasWholeWord(text, "tv") ||
+            rule?.SubCategory == 336 || ad.CategoryId == 336)
+        {
+            return ProductCategoryType.Monitor;
+        }
+
+        // 15. Motherboard (before CPU so "AM5 moederbord" classifies as Motherboard)
+        if (HasWholeWord(text, "moederbord") || HasWholeWord(text, "motherboard") ||
+            HasWholeWord(text, "mainboard") || MotherboardChipsetRegex.IsMatch(text))
+        {
+            return ProductCategoryType.Motherboard;
+        }
+
+        // 16. CPU
+        if (HasWholeWord(text, "ryzen") || text.Contains("core i", StringComparison.Ordinal) ||
+            text.Contains("core ultra", StringComparison.Ordinal) || HasWholeWord(text, "processor") ||
+            HasWholeWord(text, "cpu") || rule?.SubCategory == 343 || ad.CategoryId == 343)
+        {
+            return ProductCategoryType.Cpu;
+        }
+
+        // 17. RAM
+        if (HasWholeWord(text, "ddr4") || HasWholeWord(text, "ddr5") || HasWholeWord(text, "ddr3") ||
+            HasWholeWord(text, "sodimm") || HasWholeWord(text, "werkgeheugen") || HasWholeWord(text, "ram") ||
+            rule?.SubCategory is 344 or 331 || ad.CategoryId is 344 or 331)
+        {
+            return ProductCategoryType.Ram;
+        }
+
+        // 18. Audio / Speaker
+        if (text.Contains("sonos", StringComparison.Ordinal) || text.Contains("bose", StringComparison.Ordinal) ||
+            text.Contains("jbl", StringComparison.Ordinal) || text.Contains("homepod", StringComparison.Ordinal) ||
+            text.Contains("soundbar", StringComparison.Ordinal) || HasWholeWord(text, "speaker"))
+        {
+            return ProductCategoryType.AudioSpeaker;
+        }
+
+        // 19. Power Tools
+        if (text.Contains("makita", StringComparison.Ordinal) || text.Contains("dewalt", StringComparison.Ordinal) ||
+            text.Contains("milwaukee", StringComparison.Ordinal) || text.Contains("bosch", StringComparison.Ordinal) ||
+            text.Contains("festool", StringComparison.Ordinal) || text.Contains("boormachine", StringComparison.Ordinal) ||
+            text.Contains("slijptol", StringComparison.Ordinal))
+        {
+            return ProductCategoryType.PowerTool;
+        }
+
+        return ProductCategoryType.Generic;
+    }
+
     public static bool IsScamHeavyCategory(Listing ad, SearchRule? rule = null)
     {
+        // Standalone controllers & games are their own product type — never apply the console scam flag to them.
+        ProductCategoryType ptype = ClassifyProductType(ad, rule);
+        if (ptype is ProductCategoryType.Controller or ProductCategoryType.Game)
+        {
+            return false;
+        }
+
         if (rule != null)
         {
             if (rule.SubCategory > 0 && ScamHeavyCategoryIds.Contains(rule.SubCategory.ToString(CultureInfo.InvariantCulture)))
@@ -410,15 +784,48 @@ public static class Filters
         return Math.Max(0, Math.Round(maxBuy));
     }
 
+    private static readonly Regex NonPriceSkipReasonRegex = new Regex(
+        @"\b(?:scam|oplicht|fraud|fake|namaak|replica|counterfeit|phish|whatsapp|tikkie|stolen|gestolen|" +
+        @"wrong\s+(?:item|product|model)|verkeerd|not\s+a\s+|geen\s+(?:console|laptop|gpu|macbook|ps5|iphone|ipad)|" +
+        @"accessory|accessoire|cable|kabel|case|hoes|cover|charger|oplader|adapter|controller\s+only|alleen\s+controller|" +
+        @"empty\s+box|box\s+only|lege\s+doos|alleen\s+doos|manual|boekje|ovp\s+ohne|" +
+        @"broken|defect|kapot|damaged|beschadigd|crack|barst|water|waterschade|dead|parts\s+only|for\s+parts|onderdelen|not\s+working|werkt\s+niet|smashed|shattered|burn[\s-]?in|inbrand|" +
+        @"icloud|mdm|activation\s+lock|bios\s+lock|bitlocker|frp|banned|blacklist|locked|vergrendeld|" +
+        @"wanted|gezocht|reparatie\s+dienst|repair\s+service|mismatch|different\s+product|anders\s+dan|" +
+        @"unfixable|onrepareerbaar|too\s+old|te\s+oud|ancient|obsolete|pentium|celeron|core\s*2)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex PriceSkipReasonRegex = new Regex(
+        @"(?:€|\b(?:price|priced|overpriced|expensive|duur|te\s+duur|margin|marge|profit|winst|resale|doorverkoop|" +
+        @"market|markt|worth|waard|value|waarde|max\s*buy|max\s*€|budget|asking|vraagprijs|retail|nieuwprijs|typical|normaal|no\s+room|thin\s+margin|break[\s-]?even|loss|verlies)\b)",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
     // Code-level guardrails applied AFTER AI grading (both synchronous & background urgent AI):
     // 1. eBay auctions NEVER get BUY (opening bid != final price).
     // 2. Stock/catalog photos NEVER get BUY (condition unseen).
-    // 3. Prices over deterministic maxBuy downgrade BUY -> MAYBE/SKIP so the AI cannot override math.
-    public static void ApplyVerdictGuards(Listing ad, SearchRule rule)
+    // 3. When the price is at or below the user's line max, NEVER reject (SKIP) on price alone:
+    //    cap over-maxBuy BUY -> MAYBE, and lift price-only AI SKIP -> MAYBE.
+    // 4. When over the line max (e.g. bonus-boosted) or uncapped, over-maxBuy BUY/MAYBE can downgrade to SKIP.
+    public static void ApplyVerdictGuards(Listing ad, SearchRule rule, double effectiveMaxPrice = 0)
     {
         if (string.IsNullOrEmpty(ad.AiVerdict))
         {
             return;
+        }
+
+        double lineMax = effectiveMaxPrice > 0 ? effectiveMaxPrice : rule.MaxPrice;
+        bool underLineMax = ad.Price > 0 && lineMax > 0 && ad.Price <= lineMax;
+
+        // AI must never reject purely on price when asking price is already within the line's configured max.
+        if (underLineMax && ad.AiVerdict.Equals("SKIP", StringComparison.OrdinalIgnoreCase))
+        {
+            string reason = ad.AiReason ?? "";
+            bool hasNonPriceRedFlag = NonPriceSkipReasonRegex.IsMatch(reason);
+            if (!hasNonPriceRedFlag && (string.IsNullOrWhiteSpace(reason) || PriceSkipReasonRegex.IsMatch(reason)))
+            {
+                ad.AiVerdict = "MAYBE";
+                AppendReasonNote(ad, "under line max");
+            }
         }
 
         if (ad.IsAuction && ad.AiVerdict.Equals("BUY", StringComparison.OrdinalIgnoreCase))
@@ -437,7 +844,7 @@ public static class Filters
         {
             if (ad.AiVerdict.Equals("BUY", StringComparison.OrdinalIgnoreCase) && ad.Price > ad.ComputedMaxBuy * 1.05)
             {
-                if (ad.Price > ad.ComputedMaxBuy * 1.25 || (ad.EstimatedProfit.HasValue && ad.EstimatedProfit.Value < 0))
+                if (!underLineMax && (ad.Price > ad.ComputedMaxBuy * 1.25 || (ad.EstimatedProfit.HasValue && ad.EstimatedProfit.Value < 0)))
                 {
                     ad.AiVerdict = "SKIP";
                 }
@@ -447,7 +854,8 @@ public static class Filters
                 }
                 AppendReasonNote(ad, $"over maxBuy {Listing.FormatEuro(ad.ComputedMaxBuy)}");
             }
-            else if (ad.AiVerdict.Equals("MAYBE", StringComparison.OrdinalIgnoreCase) &&
+            else if (!underLineMax &&
+                     ad.AiVerdict.Equals("MAYBE", StringComparison.OrdinalIgnoreCase) &&
                      ad.EstimatedProfit.HasValue && ad.EstimatedProfit.Value <= -15 &&
                      ad.Price > ad.ComputedMaxBuy * 1.30)
             {
@@ -464,123 +872,89 @@ public static class Filters
         ad.AiReason = string.IsNullOrWhiteSpace(ad.AiReason) ? note : $"{ad.AiReason} ({note})";
     }
 
-    // Concise category/product red-flag checklist shown on alerts so key scam/defect checks aren't forgotten.
+    // Concise product-specific red-flag checklist shown on alerts so key scam/defect checks aren't forgotten.
     public static string GetRedFlagChecklist(Listing ad, SearchRule rule, bool dutch)
     {
-        string qLower = (rule.Query ?? "").ToLowerInvariant();
-        string text = ((ad.Title ?? "") + " " + qLower).ToLowerInvariant();
-
-        // 1. Cars first (dedicated category/flags)
-        if (rule.IsCarRule || ad.CategoryId == 91)
+        return ClassifyProductType(ad, rule) switch
         {
-            return dutch
+            ProductCategoryType.Car => dutch
                 ? "Check RDW/NAP/APK, koude start, distributieriem/ketting & olie/koelvloeistof"
-                : "Verify RDW/NAP/APK, cold-start sound, timing belt/chain & oil/coolant";
-        }
+                : "Verify RDW/NAP/APK, cold-start sound, timing belt/chain & oil/coolant",
 
-        // 2. AirPods / wireless earbuds (very high counterfeit risk)
-        if (text.Contains("airpods", StringComparison.Ordinal) || text.Contains("galaxy buds", StringComparison.Ordinal))
-        {
-            return dutch
+            ProductCategoryType.AirPods => dutch
                 ? "Check serienummer (checkcoverage.apple.com), scharnier/lettertype & ANC (veel namaak)"
-                : "Check serial on checkcoverage.apple.com, hinge/font & ANC (high fake risk)";
-        }
+                : "Check serial on checkcoverage.apple.com, hinge/font & ANC (high fake risk)",
 
-        // 3. MacBook / Laptop (check BEFORE SSD so "MacBook Pro 512GB SSD" gets laptop checks)
-        if (text.Contains("macbook", StringComparison.Ordinal) || HasWholeWord(text, "laptop") ||
-            text.Contains("thinkpad", StringComparison.Ordinal) || HasWholeWord(text, "chromebook") ||
-            HasWholeWord(text, "surface") || rule.SubCategory is 325 or 326)
-        {
-            return dutch
-                ? "Check accucycli/conditie, toetsenbord, iCloud/MDM/BIOS-lock & schermcoating"
-                : "Check battery cycles/health, keyboard, iCloud/MDM/BIOS lock & screen coating";
-        }
+            ProductCategoryType.MacBook => dutch
+                ? "Check accucycli/conditie, toetsenbord/trackpad, iCloud/MDM-lock & schermcoating"
+                : "Check battery cycles/health, keyboard/trackpad, iCloud/MDM lock & screen coating",
 
-        // 4. Phone / iPad / Tablet
-        if (text.Contains("iphone", StringComparison.Ordinal) || text.Contains("galaxy s", StringComparison.Ordinal) ||
-            text.Contains("galaxy a", StringComparison.Ordinal) || HasWholeWord(text, "pixel") ||
-            text.Contains("oneplus", StringComparison.Ordinal) || HasWholeWord(text, "ipad") ||
-            HasWholeWord(text, "tablet") || rule.Category == "820" || ad.CategoryId == 820)
-        {
-            return dutch
+            ProductCategoryType.WindowsLaptop => dutch
+                ? "Check accu %, toetsenbord/scharnieren, BIOS/BitLocker/MDM-lock & originele lader"
+                : "Check battery %, keyboard/hinges, BIOS/BitLocker/MDM lock & original charger",
+
+            ProductCategoryType.Phone => dutch
                 ? "Check IMEI/iCloud/FRP-lock, accu %, FaceID/TouchID & origineel scherm"
-                : "Check IMEI/iCloud/FRP lock, battery %, FaceID/TouchID & genuine screen";
-        }
+                : "Check IMEI/iCloud/FRP lock, battery %, FaceID/TouchID & genuine screen",
 
-        // 5. Standalone controllers / Joy-Con (only when query asks for controller OR title isn't a console bundle like "PS5 met 2 controllers")
-        bool queryWantsController = HasWholeWord(qLower, "controller") || HasWholeWord(qLower, "dualsense") ||
-                                    HasWholeWord(qLower, "dualshock") || qLower.Contains("joycon", StringComparison.Ordinal) ||
-                                    qLower.Contains("joy-con", StringComparison.Ordinal);
-        bool mentionsConsole = HasWholeWord(text, "ps5") || HasWholeWord(text, "ps4") || text.Contains("playstation", StringComparison.Ordinal) ||
-                               HasWholeWord(text, "xbox") || HasWholeWord(text, "switch") || text.Contains("steam deck", StringComparison.Ordinal) ||
-                               text.Contains("rog ally", StringComparison.Ordinal);
-        bool mentionsController = HasWholeWord(text, "controller") || HasWholeWord(text, "dualsense") ||
-                                  HasWholeWord(text, "dualshock") || text.Contains("joycon", StringComparison.Ordinal) ||
-                                  text.Contains("joy-con", StringComparison.Ordinal);
-        if (queryWantsController || (mentionsController && !mentionsConsole))
-        {
-            return dutch
-                ? "Test stickdrift (gamepad-tester.com), triggers/knoppen & USB-C poort"
-                : "Test stick drift (gamepad-tester.com), triggers/bumpers & USB-C port";
-        }
+            ProductCategoryType.Tablet => dutch
+                ? "Check iCloud/FRP-lock, accu %, touch/Pencil-respons & recht frame"
+                : "Check iCloud/FRP lock, battery %, touch/Pencil response & straight frame",
 
-        // 6. Consoles
-        if (mentionsConsole || rule.Category == "356" || ad.CategoryId == 356)
-        {
-            return dutch
+            ProductCategoryType.Controller => dutch
+                ? "Test stickdrift (gamepad-tester.com), triggers/knoppen, USB-C poort & trilmotor"
+                : "Test stick drift (gamepad-tester.com), triggers/bumpers, USB-C port & rumble",
+
+            ProductCategoryType.Game => dutch
+                ? "Check disc-krassen / cartridge-pinnen, regio/taal (PEGI/PAL), doosje & DLC-codes"
+                : "Check disc scratches / cartridge pins, region/language (PEGI/PAL), case & DLC codes",
+
+            ProductCategoryType.Console => dutch
                 ? "Check HDMI-poort, disc-drive/SD-slot, account-ban & fan-geluid"
-                : "Check HDMI port pins, disc drive/SD slot, online ban status & fan noise";
-        }
+                : "Check HDMI port pins, disc drive/SD slot, online ban status & fan noise",
 
-        // 7. Standalone NVMe / SSD / MicroSD (skip whole PCs like "Game PC 1TB SSD")
-        bool isWholePc = IsWholeComputerQuery(qLower) || HasWholeWord(text, "gamepc") || text.Contains("game pc", StringComparison.Ordinal) ||
-                         HasWholeWord(text, "desktop") || HasWholeWord(text, "computer");
-        if (!isWholePc &&
-            (HasWholeWord(text, "nvme") || HasWholeWord(text, "ssd") || text.Contains("microsd", StringComparison.Ordinal) ||
-             text.Contains("sd kaart", StringComparison.Ordinal) || text.Contains("sd-kaart", StringComparison.Ordinal) ||
-             text.Contains("980 pro", StringComparison.Ordinal) || text.Contains("990 pro", StringComparison.Ordinal) ||
-             text.Contains("sn850", StringComparison.Ordinal)))
-        {
-            return dutch
+            ProductCategoryType.Ssd => dutch
                 ? "Test echte capaciteit met f3/H2testw & check SMART-status (CrystalDiskInfo)"
-                : "Test real capacity with f3/H2testw & check SMART health (CrystalDiskInfo)";
-        }
+                : "Test real capacity with f3/H2testw & check SMART health (CrystalDiskInfo)",
 
-        // 8. GPU / Graphics Card
-        if (HasWholeWord(text, "rtx") || HasWholeWord(text, "gtx") || text.Contains("rx 5", StringComparison.Ordinal) ||
-            text.Contains("rx 6", StringComparison.Ordinal) || text.Contains("rx 7", StringComparison.Ordinal) ||
-            text.Contains("rx 9", StringComparison.Ordinal) || HasWholeWord(text, "radeon") ||
-            HasWholeWord(text, "geforce") || HasWholeWord(text, "videokaart") || HasWholeWord(text, "gpu") ||
-            rule.SubCategory == 353 || ad.CategoryId == 353)
-        {
-            return dutch
+            ProductCategoryType.Gpu => dutch
                 ? "Check artifacts onder load (FurMark/3DMark), fan-lagers, PCIe-pinnen & schroefzegel"
-                : "Check artifacting under load (FurMark/3DMark), fan bearings, PCIe pins & seal";
-        }
+                : "Check artifacting under load (FurMark/3DMark), fan bearings, PCIe pins & seal",
 
-        // 9. Monitor
-        if (HasWholeWord(text, "monitor") || text.Contains("odyssey", StringComparison.Ordinal) ||
-            text.Contains("ultragear", StringComparison.Ordinal) || text.Contains("ultrawide", StringComparison.Ordinal) ||
-            rule.SubCategory == 336 || ad.CategoryId == 336)
-        {
-            return dutch
+            ProductCategoryType.Monitor => dutch
                 ? "Check paneel op barstjes/dode pixels, backlight bleed, inbranden (OLED) & voeding"
-                : "Inspect panel for hairlines/dead pixels, backlight bleed, burn-in (OLED) & power brick";
-        }
+                : "Inspect panel for hairlines/dead pixels, backlight bleed, burn-in (OLED) & power brick",
 
-        // 10. CPU / Motherboard / RAM
-        if (HasWholeWord(text, "ryzen") || text.Contains("core i", StringComparison.Ordinal) ||
-            HasWholeWord(text, "processor") || HasWholeWord(text, "cpu") ||
-            HasWholeWord(text, "moederbord") || HasWholeWord(text, "motherboard") ||
-            HasWholeWord(text, "ddr4") || HasWholeWord(text, "ddr5") || HasWholeWord(text, "ram") ||
-            rule.SubCategory is 343 or 344 or 331 || ad.CategoryId is 343 or 344 or 331)
-        {
-            return dutch
-                ? "Check CPU/socket-pinnen, POST/MemTest-bewijs & doos/factuur"
-                : "Inspect CPU/socket pins, check POST/MemTest proof & box/receipt";
-        }
+            ProductCategoryType.Cpu => dutch
+                ? "Check pinnen/pads (AM4 kromme pinnen), POST-bewijs, exact modelnummer & doos/factuur"
+                : "Inspect CPU pins/pads (AM4 bent pins), POST proof, exact marking & box/receipt",
 
-        return "";
+            ProductCategoryType.Motherboard => dutch
+                ? "Check kromme socket-pinnen (LGA), alle RAM-slots, I/O-shield/WiFi-antennes & BIOS POST"
+                : "Check bent socket pins (LGA), all RAM slots, I/O shield/WiFi antennas & BIOS POST",
+
+            ProductCategoryType.Ram => dutch
+                ? "Check matchende kit (DDR4 vs DDR5), XMP/EXPO-profiel & MemTest86-bewijs"
+                : "Verify matching kit (DDR4 vs DDR5), XMP/EXPO profile & MemTest86 proof",
+
+            ProductCategoryType.GamingPc => dutch
+                ? "Check exacte GPU/CPU in Taakbeheer, stress-test temps, voeding-merk & fan-geluid"
+                : "Verify exact GPU/CPU in Task Manager, stress-test temps, PSU brand & fan noise",
+
+            ProductCategoryType.MiniPc => dutch
+                ? "Check BIOS/Computrace-lock, originele voedingsadapter, RAM/SSD aanwezig & fan-geluid"
+                : "Check BIOS/Computrace lock, original power adapter, RAM/SSD present & fan noise",
+
+            ProductCategoryType.AudioSpeaker => dutch
+                ? "Check S2-app compatibiliteit, factory reset/account-ontkoppeling, WiFi & speaker-kraak"
+                : "Check S2 app support, factory reset/account unbind, WiFi pairing & speaker rattle",
+
+            ProductCategoryType.PowerTool => dutch
+                ? "Check boorkop-speling, originele accu/celconditie, koolborstels/motorgeur & lader"
+                : "Check chuck wobble, genuine battery cell health, motor brushes/smell & charger",
+
+            _ => ""
+        };
     }
 
     public static double EstimateShippingCost(Listing ad)
@@ -844,18 +1218,240 @@ public static class Filters
         "stylus", "amiibo", "filter", "accessoires", "boekje", "brochure"
     };
 
-    private static readonly Regex IncludedBefore = new Regex(
-        @"(?:\b(?:met|incl\.?|inclusief|inc\.?|with)\b|\s\+\s|\b(?<!\d\s)plus\b|\s&\s|\ben\b)[^:!?\n]{0,24}$",
-        RegexOptions.Compiled);
-
-    private static readonly Regex NonHoesWordsRegex = new Regex(
-        @"\b(?:shoes|echoes)\b",
+    private static readonly Regex BundleWordRegex = new Regex(
+        @"(?:\b(?:met|incl\.?|inclusief|inc\.?|with|mit|inkl\.?|inklusive|plus|en|und)\b|\+|&)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
-    private static readonly char[] AccessoryClauseSeparators = { ',', '!', '?', '\n', '\r', ';', ':' };
+    private static readonly Regex ModelPlusBeforeRegex = new Regex(
+        @"\b(?:iphone|galaxy|s\d+|ipad|note|pixel|oneplus|xiaomi|evo|p5|pro|tab|watch)\s*(?:\d+[a-z]?|[a-z]+)?\s*$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex ForTargetAfterRegex = new Regex(
+        @"\b(?:voor|for|für|fur)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex StandaloneQualifierRegex = new Regex(
+        @"\b(?:alleen|enkel|los|losse|only|nur)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex AdjectiveEnGuardRegex = new Regex(
+        @"\ben\s+[a-z]+\s+$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly char[] HardTitleSentenceSeparators = { '!', '?', '\n', '\r', ';' };
+
+    private static int FindWordIndex(string lowerText, string word, bool strictBoundary)
+    {
+        int index = lowerText.IndexOf(word, StringComparison.Ordinal);
+        while (index >= 0)
+        {
+            if (!strictBoundary)
+            {
+                return index;
+            }
+            int end = index + word.Length;
+            bool startOk = index == 0 || !char.IsLetterOrDigit(lowerText[index - 1]);
+            bool endOk = end == lowerText.Length || !char.IsLetterOrDigit(lowerText[end]);
+            if (startOk && endOk)
+            {
+                return index;
+            }
+            index = lowerText.IndexOf(word, index + 1, StringComparison.Ordinal);
+        }
+        return -1;
+    }
+
+    // Checks whether at least one core token (or built-in alias) of searchQuery appears in the title prefix.
+    private static bool MainProductPresentIn(string lowerPrefix, string searchQuery)
+    {
+        if (string.IsNullOrWhiteSpace(lowerPrefix) || string.IsNullOrWhiteSpace(searchQuery))
+        {
+            return false;
+        }
+
+        CachedQueryTokens q = GetCachedQuery(searchQuery);
+        if (q.CoreWords.Length == 0)
+        {
+            return false;
+        }
+
+        string[] prefixWords = lowerPrefix.Split(WordSeparators, StringSplitOptions.RemoveEmptyEntries);
+        if (prefixWords.Length == 0)
+        {
+            return false;
+        }
+        string squashedPrefix = string.Concat(prefixWords);
+
+        for (int i = 0; i < q.CoreWords.Length; i++)
+        {
+            string word = q.CoreWords[i];
+            foreach (string pw in prefixWords)
+            {
+                if (pw.StartsWith(word, StringComparison.Ordinal) ||
+                    (HasAnyDigit(pw) && pw.Contains(word, StringComparison.Ordinal)))
+                {
+                    return true;
+                }
+            }
+
+            if ((word.Length >= 5 || q.CoreWordsHasDigit[i]) && squashedPrefix.Contains(word, StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            foreach (string alias in q.CoreBuiltInSquashedAliases[i])
+            {
+                if (alias.Length <= 3
+                    ? prefixWords.Any(pw => pw.Equals(alias, StringComparison.Ordinal))
+                    : squashedPrefix.Contains(alias, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    // Determines whether an accessory/extra word at matchIndex inside lowerTitle is bundled with the main product
+    // (after met/mit/incl./inkl./inklusive/with/+/&/en/und — including past commas — or negated with zonder/geen/ohne).
+    public static bool IsBundledInTitle(string lowerTitle, int matchIndex, string searchQuery = "")
+    {
+        if (string.IsNullOrEmpty(lowerTitle) || matchIndex <= 0 || matchIndex >= lowerTitle.Length)
+        {
+            return false;
+        }
+
+        string beforeFull = lowerTitle.Substring(0, matchIndex);
+        int hardSep = beforeFull.LastIndexOfAny(HardTitleSentenceSeparators);
+        string before = hardSep >= 0 ? beforeFull.Substring(hardSep + 1) : beforeFull;
+
+        // 1. Direct negation in the immediate clause ("zonder adapter", "geen kabel", "ohne Kabel")
+        int lastComma = before.LastIndexOf(',');
+        string immediateClauseBefore = lastComma >= 0 ? before.Substring(lastComma + 1) : before;
+        if (NegationBeforeWord.IsMatch(immediateClauseBefore))
+        {
+            return true;
+        }
+
+        string afterWord = lowerTitle.Substring(matchIndex);
+        bool forTargetAfter = ForTargetAfterRegex.IsMatch(afterWord);
+        bool hasQuery = !string.IsNullOrWhiteSpace(searchQuery);
+
+        // 2. Any genuine bundle word anywhere earlier in the same sentence (also past commas, no 24-char cap)
+        foreach (Match bm in BundleWordRegex.Matches(before))
+        {
+            string tok = bm.Value.TrimEnd('.').ToLowerInvariant();
+            string preToken = before.Substring(0, bm.Index);
+            if (string.IsNullOrWhiteSpace(preToken))
+            {
+                continue;
+            }
+
+            // Reject model names ("iPhone 14 Plus hoesje", "970 Evo Plus") and brand ampersands ("B&O kabel")
+            if (tok == "plus" && ModelPlusBeforeRegex.IsMatch(preToken))
+            {
+                continue;
+            }
+
+            if (tok == "&")
+            {
+                bool letterLeft = bm.Index > 0 && char.IsLetter(before[bm.Index - 1]);
+                bool letterRight = bm.Index + 1 < before.Length && char.IsLetter(before[bm.Index + 1]);
+                if (letterLeft && letterRight)
+                {
+                    continue;
+                }
+            }
+
+            bool isExplicitBundleWord = tok is "met" or "incl" or "inclusief" or "inc" or "with" or "mit" or "inkl" or "inklusive" or "+";
+            bool hasMainBefore = hasQuery && MainProductPresentIn(preToken, searchQuery);
+
+            if (isExplicitBundleWord)
+            {
+                // If "voor/for/für <main product>" comes AFTER the accessory and main product wasn't before the bundle word
+                // (e.g. "Tasche mit HDMI Kabel für PS5"), it's a standalone accessory bundle, not the main product.
+                if (hasQuery && forTargetAfter && !hasMainBefore)
+                {
+                    continue;
+                }
+                return true;
+            }
+
+            // Conjunctions ("en", "und", "&", "plus"): require main product before the conjunction
+            // (so "Stevige en mooie houder voor iPhone" and "Tasche und Kabel für PS5" still skip).
+            if (hasQuery)
+            {
+                if (hasMainBefore)
+                {
+                    return true;
+                }
+                continue;
+            }
+
+            // Query-less fallback (e.g. VariantClassifier standalone check): disallow "voor/for/für" after or adjective conjunction
+            if (!forTargetAfter && !AdjectiveEnGuardRegex.IsMatch(before))
+            {
+                return true;
+            }
+        }
+
+        // 3. Comma-separated bundle extras after the main product ("PS5 Disc Edition 1TB, 2 controllers, HDMI kabel")
+        if (hasQuery && !forTargetAfter && lastComma > 0)
+        {
+            int firstComma = before.IndexOf(',');
+            string head = before.Substring(0, firstComma);
+            int nextComma = afterWord.IndexOf(',');
+            string currentSegment = immediateClauseBefore + (nextComma >= 0 ? afterWord.Substring(0, nextComma) : afterWord);
+            if (MainProductPresentIn(head, searchQuery) && !StandaloneQualifierRegex.IsMatch(currentSegment))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasUnbundledTitleWord(string lowerTitle, string word, string searchQuery)
+    {
+        // "hoes" should also catch Dutch diminutives/compounds ("hoesje", "beschermhoes"), excluding "shoes"/"echoes".
+        bool requireStrictBoundaries = word.Length <= 4 && !word.Contains(' ') && word != "hoes";
+        int index = lowerTitle.IndexOf(word, StringComparison.Ordinal);
+        while (index >= 0)
+        {
+            // Avoid matching English "shoes" / "echoes" on Dutch "hoes"
+            if (word == "hoes" && index > 0 &&
+                (lowerTitle[index - 1] == 's' || (index >= 2 && lowerTitle[index - 2] == 'e' && lowerTitle[index - 1] == 'c')))
+            {
+                index = lowerTitle.IndexOf(word, index + 1, StringComparison.Ordinal);
+                continue;
+            }
+
+            int end = index + word.Length;
+            bool startOk = index == 0 || !char.IsLetterOrDigit(lowerTitle[index - 1]);
+            bool endOk = end == lowerTitle.Length || !char.IsLetterOrDigit(lowerTitle[end]);
+            string after = end < lowerTitle.Length ? lowerTitle.Substring(end) : "";
+            bool isPositiveSuffix = after.StartsWith("vrij", StringComparison.Ordinal) ||
+                                    after.StartsWith("loos", StringComparison.Ordinal) ||
+                                    after.StartsWith("loze", StringComparison.Ordinal);
+
+            if ((!requireStrictBoundaries || (startOk && endOk)) && !isPositiveSuffix)
+            {
+                if (!IsBundledInTitle(lowerTitle, index, searchQuery))
+                {
+                    return true;
+                }
+            }
+
+            index = lowerTitle.IndexOf(word, index + 1, StringComparison.Ordinal);
+        }
+
+        return false;
+    }
 
     // Checks if a listing title is an accessory from the global skip list, unless the search query asks for it,
-    // it is included as part of a bundle ("met oplader", "incl. hoes", "+ kabels"), or negated ("zonder adapter").
+    // it is included as part of a bundle ("met oplader", "mit Controller, Kabel", "inkl. Hülle", "+ kabels"), or negated ("zonder adapter").
+    // Checks ONLY the title (never description).
     public static string FindAccessoryWord(string title, string searchQuery)
     {
         if (string.IsNullOrWhiteSpace(title))
@@ -864,7 +1460,7 @@ public static class Filters
         }
 
         string lower = title.ToLowerInvariant();
-        string qLower = searchQuery.ToLowerInvariant();
+        string qLower = (searchQuery ?? "").ToLowerInvariant();
         foreach (string w in DefaultAccessorySkipWords)
         {
             if (qLower.Contains(w, StringComparison.Ordinal))
@@ -882,21 +1478,7 @@ public static class Filters
                     continue;
                 }
 
-                string before = lower.Substring(0, index);
-                int lastSep = before.LastIndexOfAny(AccessoryClauseSeparators);
-                string sameClauseBefore = lastSep >= 0 ? before.Substring(lastSep + 1) : before;
-
-                // Model names like "iPhone 14 Plus hoesje" or "B&O kabel" or "Stevige en mooie houder voor iPhone" are standalone accessories
-                bool isModelPlus = Regex.IsMatch(sameClauseBefore, @"\b(?:iphone|galaxy|s\d+|ipad|note|pixel|oneplus|xiaomi)\s+\d+[a-z]?\s+plus\s*$", RegexOptions.IgnoreCase);
-                bool isBrandAmp = Regex.IsMatch(sameClauseBefore, @"\b[a-z]&[a-z]\s*$", RegexOptions.IgnoreCase);
-                bool isAdjectiveEn = Regex.IsMatch(sameClauseBefore, @"\ben\s+[a-z]+\s+$", RegexOptions.IgnoreCase) &&
-                                     !Regex.IsMatch(sameClauseBefore, @"\b(?:met|incl\.?|inclusief|inc\.?|with)\b", RegexOptions.IgnoreCase) &&
-                                     !sameClauseBefore.Contains(" + ", StringComparison.Ordinal) &&
-                                     !Regex.IsMatch(sameClauseBefore, @"\b(?:ps[45]|xbox|switch|iphone|ipad|macbook|laptop|pc|monitor|camera)\b", RegexOptions.IgnoreCase);
-
-                bool includedInBundle = !isModelPlus && !isBrandAmp && !isAdjectiveEn &&
-                                        (IncludedBefore.IsMatch(sameClauseBefore) || NegationBeforeWord.IsMatch(sameClauseBefore));
-                if (!includedInBundle)
+                if (!IsBundledInTitle(lower, index, searchQuery ?? ""))
                 {
                     return w;
                 }
@@ -906,6 +1488,88 @@ public static class Filters
         }
 
         return "";
+    }
+
+    // Detects sold, deleted, expired, or unavailable listings on HTTP 200 detail pages (Marktplaats / 2dehands / eBay).
+    private static readonly Regex DetailUnavailableJsonStatusRegex = new Regex(
+        @"""(?:listingStatus|adStatus|itemStatus|status|state)""\s*:\s*""(SOLD|DELETED|REMOVED|EXPIRED|CLOSED|INACTIVE|UNAVAILABLE|WITHDRAWN|PAUSED|RESERVED_SOLD|NOT_FOUND)""",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex DetailUnavailableBoolFlagRegex = new Regex(
+        @"""(?:isSold|sold|isExpired|expired|isDeleted|deleted|isClosed|isRemoved)""\s*:\s*true|""(?:isAvailable|available)""\s*:\s*false",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex DetailUnavailableJsonLdRegex = new Regex(
+        @"""availability""\s*:\s*""[^""]*(?:SoldOut|OutOfStock|Discontinued)""",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex DetailUnavailableBannerRegex = new Regex(
+        @"(?:deze\s+advertentie\s+is\s+(?:niet\s+meer\s+beschikbaar|verwijderd|verlopen|verkocht)|" +
+        @"advertentie\s+is\s+(?:niet\s+meer\s+beschikbaar|verwijderd|verlopen)|" +
+        @"dit\s+(?:artikel|zoekertje)\s+is\s+(?:niet\s+meer\s+beschikbaar|verwijderd|verkocht)|" +
+        @"helaas,\s+deze\s+advertentie|" +
+        @"dieses\s+angebot\s+wurde\s+beendet|" +
+        @"artikel\s+wurde\s+verkauft|" +
+        @"this\s+listing\s+(?:has|was)\s+ended)",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex DetailSoldBadgeRegex = new Regex(
+        @"<(?:span|div|p|strong|h[1-3])[^>]*class=""[^""]*(?:status|badge|pill|label|banner|sold|unavailable|expired)[^""]*""[^>]*>\s*(Verkocht|Niet\s+meer\s+beschikbaar|Verlopen|Verwijderd)\s*</",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex DetailReservedRegex = new Regex(
+        @"""(?:isReserved|reserved)""\s*:\s*true|""(?:listingStatus|adStatus|status)""\s*:\s*""RESERVED""|Gereserveerd\s*</(?:span|div|p|strong)>",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    public static bool DetectUnavailableOrSoldDetailPage(string html, out bool isReserved, out string reason)
+    {
+        isReserved = false;
+        reason = "";
+        if (string.IsNullOrWhiteSpace(html))
+        {
+            return false;
+        }
+
+        Match statusMatch = DetailUnavailableJsonStatusRegex.Match(html);
+        if (statusMatch.Success)
+        {
+            reason = $"status={statusMatch.Groups[1].Value.ToLowerInvariant()}";
+            return true;
+        }
+
+        Match flagMatch = DetailUnavailableBoolFlagRegex.Match(html);
+        if (flagMatch.Success)
+        {
+            reason = "sold/unavailable flag";
+            return true;
+        }
+
+        if (DetailUnavailableJsonLdRegex.IsMatch(html))
+        {
+            reason = "JSON-LD SoldOut/OutOfStock";
+            return true;
+        }
+
+        Match bannerMatch = DetailUnavailableBannerRegex.Match(html);
+        if (bannerMatch.Success)
+        {
+            reason = bannerMatch.Value.Trim();
+            return true;
+        }
+
+        Match badgeMatch = DetailSoldBadgeRegex.Match(html);
+        if (badgeMatch.Success)
+        {
+            reason = badgeMatch.Groups[1].Value.Trim().ToLowerInvariant();
+            return true;
+        }
+
+        if (DetailReservedRegex.IsMatch(html))
+        {
+            isReserved = true;
+        }
+
+        return false;
     }
 
     private static readonly Dictionary<string, string[]> TitleAliases = new(StringComparer.OrdinalIgnoreCase)

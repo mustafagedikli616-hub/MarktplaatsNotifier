@@ -368,7 +368,18 @@ public sealed class DiscordWebhookNotifier : IAlertNotifier
             sb.Append($"📉 Price drop: {Listing.FormatEuro(ad.OldPrice)} → {Listing.FormatEuro(ad.Price)}\n");
         }
 
-        if (ad.TypicalPrice > 0)
+        bool gradeShowedNormalPrice =
+            (ad.DealGrade is DealGrade.Steal or DealGrade.Bargain or DealGrade.Good or DealGrade.Bidding) &&
+            ad.CatalogNormalPrice > 0;
+
+        if (gradeShowedNormalPrice)
+        {
+            if (ad.ComputedMaxBuy > 0)
+            {
+                sb.Append($"🎯 Max buy {Listing.FormatEuro(ad.ComputedMaxBuy)}\n");
+            }
+        }
+        else if (ad.TypicalPrice > 0)
         {
             int difference = (int)Math.Round((ad.Price - ad.TypicalPrice) / ad.TypicalPrice * 100);
             string compared = difference <= 0 ? $"{-difference}% under" : $"{difference}% over";
@@ -377,6 +388,13 @@ public sealed class DiscordWebhookNotifier : IAlertNotifier
                 : $"{ad.TypicalCount} similar listings";
             string maxBuyTag = ad.ComputedMaxBuy > 0 ? $" · 🎯 Max buy {Listing.FormatEuro(ad.ComputedMaxBuy)}" : "";
             sb.Append($"📊 Typical {Listing.FormatEuro(ad.TypicalPrice)} ({poolDesc}) · {compared}{maxBuyTag}\n");
+        }
+
+        if (!string.IsNullOrEmpty(ad.LaptopKeyboardEra) &&
+            !ad.LaptopKeyboardEra.Equals("unknown", StringComparison.OrdinalIgnoreCase))
+        {
+            string cueNote = ad.LaptopKeyboardCue != "" ? $" ({ad.LaptopKeyboardCue})" : "";
+            sb.Append($"⌨️ Laptop era: **{ad.LaptopKeyboardEra}**{cueNote}\n");
         }
 
         if (ad.EstimatedProfit.HasValue)

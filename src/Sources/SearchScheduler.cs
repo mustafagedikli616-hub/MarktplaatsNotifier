@@ -1906,4 +1906,103 @@ public class SearchScheduler
 
         return (int)Math.Round(reqPerHour);
     }
+
+    // Expands and orders all matching rules for a listing across a user's search list so overlapping rules
+    // (e.g. "macbook air; 250" vs "macbook air m1; 450" on a €390 M1 Air) are all tried and the most specific /
+    // accepting rule wins before any skip is recorded.
+    public static List<string> OrderCandidateRulesForListing(
+        Listing ad,
+        IReadOnlyList<SearchRule> userRules,
+        IEnumerable<string> seedRuleKeys,
+        Func<SearchRule, int>? getEffectiveMax = null,
+        Func<string, bool>? isRuleExcluded = null)
+    {
+        if (userRules.Count == 0)
+        {
+            return new List<string>();
+        }
+
+        Dictionary<string, SearchRule> byKey = new Dictionary<string, SearchRule>(StringComparer.OrdinalIgnoreCase);
+        foreach (SearchRule r in userRules)
+        {
+            byKey[r.Key] = r;
+        }
+
+        HashSet<string> candidateKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string seed in seedRuleKeys)
+        {
+            if (byKey.ContainsKey(seed) && (isRuleExcluded == null || !isRuleExcluded(seed)))
+            {
+                candidateKeys.Add(seed);
+            }
+        }
+
+        bool isMarktplaats = ad.Source.Equals("Marktplaats", StringComparison.OrdinalIgnoreCase);
+        bool isEbay = ad.Source.Equals("eBay.de", StringComparison.OrdinalIgnoreCase);
+        bool isVinted = ad.Source.Equals("Vinted", StringComparison.OrdinalIgnoreCase);
+        bool isTweedehands = ad.Source.Equals("2dehands.be", StringComparison.OrdinalIgnoreCase);
+        bool isCoolblue = ad.Source.Equals("Coolblue Tweedekans", StringComparison.OrdinalIgnoreCase);
+
+        foreach (SearchRule r in userRules)
+        {
+            if (candidateKeys.Contains(r.Key))
+            {
+                continue;
+            }
+            if (isRuleExcluded != null && isRuleExcluded(r.Key))
+            {
+                continue;
+            }
+
+            if (isEbay && (!r.Ebay || !EbaySource.MatchesRuleModeAndWindow(ad, r)))
+            {
+                continue;
+            }
+            if (isVinted && !r.Vinted)
+            {
+                continue;
+            }
+            if (isTweedehands && !r.Tweedehands)
+            {
+                continue;
+            }
+            if (isCoolblue && !CoolblueSource.IsPriceErrorDeal(ad, EffectiveRuleMax(r, getEffectiveMax)))
+            {
+                continue;
+            }
+            if (isMarktplaats && r.SubCategory != 0 && ad.CategoryId != 0 && r.SubCategory != ad.CategoryId)
+            {
+                continue;
+            }
+
+            bool matches = isMarktplaats
+                ? Filters.MatchesTitle(r.Query, ad.Title)
+                : Filters.MatchesSearch(r.Query, ad);
+            if (!matches)
+            {
+                continue;
+            }
+
+            candidateKeys.Add(r.Key);
+        }
+
+        static int QueryWordCount(string query) =>
+            string.IsNullOrWhiteSpace(query)
+                ? 0
+                : query.Split(new[] { ' ', '-', '/', ',', '.' }, StringSplitOptions.RemoveEmptyEntries).Length;
+
+        return candidateKeys
+            .Select(k => byKey[k])
+            .OrderByDescending(r =>
+            {
+                int effMax = EffectiveRuleMax(r, getEffectiveMax);
+                return ad.Price <= 0 || effMax <= 0 || ad.Price <= effMax ? 1 : 0;
+            })
+            .ThenByDescending(r => QueryWordCount(r.Query))
+            .ThenByDescending(r => EffectiveRuleMax(r, getEffectiveMax))
+            .ThenByDescending(r => r.Urgent ? 2 : (r.Slow ? 0 : 1))
+            .ThenBy(r => r.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(r => r.Key)
+            .ToList();
+    }
 }

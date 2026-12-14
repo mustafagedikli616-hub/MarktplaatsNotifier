@@ -14,6 +14,7 @@ public class HistoryEntry
     public string Title { get; set; } = "";
     public string Seller { get; set; } = "";
     public string PhotoHash { get; set; } = "";
+    public string DescriptionFingerprint { get; set; } = "";
     public string VariantKey { get; set; } = "";
     public string VariantLabel { get; set; } = "";
     public bool VariantStrict { get; set; } = false;
@@ -143,6 +144,10 @@ public class ListingHistory
                     entry.ConditionBand = savedCondBand is VariantClassifier.ConditionNew or VariantClassifier.ConditionUsed
                         ? savedCondBand
                         : VariantClassifier.ClassifyConditionBand("", entry.Title);
+                    if (parts.Length > 13 && !string.IsNullOrWhiteSpace(parts[13]))
+                    {
+                        entry.DescriptionFingerprint = parts[13].Trim();
+                    }
                     if (isUncapped && !string.IsNullOrWhiteSpace(entry.Search))
                     {
                         entry.UncappedSearches.Add(entry.Search);
@@ -205,16 +210,43 @@ public class ListingHistory
         }
     }
 
+    public void UpdateDescription(string itemId, string description)
+    {
+        if (string.IsNullOrEmpty(itemId) || string.IsNullOrWhiteSpace(description))
+        {
+            return;
+        }
+
+        string fp = ComputeDescriptionFingerprint(description);
+        if (fp == "")
+        {
+            return;
+        }
+
+        lock (listLock)
+        {
+            if (entries.TryGetValue(itemId, out HistoryEntry? entry) && fp.Length > entry.DescriptionFingerprint.Length)
+            {
+                entry.DescriptionFingerprint = fp;
+            }
+        }
+    }
+
     private double RememberUnlocked(Listing ad, string search, bool uncapped)
     {
         DateTime now = DateTime.Now;
         string cleanSearch = Clean(search);
         VariantInfo? adVariant = VariantClassifier.Extract(ad.Title, ExtractBaseQuery(cleanSearch), ad.Description);
         string adCondBand = VariantClassifier.ClassifyConditionBand(ad.Condition, ad.Title, ad.Description);
+        string adDescFp = ComputeDescriptionFingerprint(ad.Description);
         if (entries.TryGetValue(ad.Id, out HistoryEntry? entry))
         {
             entry.LastSeen = now;
             ApplyOrUpgradeVariant(entry, adVariant);
+            if (adDescFp.Length > entry.DescriptionFingerprint.Length)
+            {
+                entry.DescriptionFingerprint = adDescFp;
+            }
             if (!string.IsNullOrEmpty(ad.Condition) || adCondBand == VariantClassifier.ConditionNew)
             {
                 entry.ConditionBand = adCondBand;
@@ -270,6 +302,8 @@ public class ListingHistory
             LastSeen = now,
             Seller = Clean(ad.SellerName),
             Title = Clean(ad.Title),
+            PhotoHash = Clean(ad.PhotoHash),
+            DescriptionFingerprint = adDescFp,
             ConditionBand = adCondBand,
             Uncapped = uncapped,
             LastUncappedSeen = uncapped ? now : DateTime.MinValue
@@ -878,15 +912,126 @@ public class ListingHistory
         return sb.ToString().Trim();
     }
 
+    private static readonly HashSet<string> GenericRepostTitleWords = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "ps5", "ps4", "playstation", "5", "4", "slim", "disc", "disk", "digital", "digitaal", "edition", "pro",
+        "xbox", "series", "x", "s", "nintendo", "switch", "oled", "lite", "v1", "v2",
+        "rtx", "gtx", "rx", "geforce", "radeon", "nvidia", "amd", "intel", "ryzen", "core", "ti", "xt", "super",
+        "macbook", "air", "mini", "imac", "m1", "m2", "m3", "m4", "iphone", "ipad", "airpods", "apple", "samsung", "galaxy",
+        "laptop", "pc", "gaming", "game", "monitor", "ssd", "nvme", "ram", "ddr4", "ddr5", "sonos", "makita",
+        "gb", "tb", "8gb", "16gb", "32gb", "64gb", "128gb", "256gb", "512gb", "1tb", "2tb", "4tb", "inch", "model", "versie",
+        "nieuw", "nieuwe", "gebruikt", "gebruikte", "tweedehands", "zgan", "zo", "goed", "goede", "als", "staat",
+        "te", "koop", "met", "en", "in", "de", "het", "een", "voor", "van", "bij", "op", "aan", "of", "uit", "incl", "inclusief",
+        "zwart", "zwarte", "wit", "witte", "grijs", "grijze", "zilver", "blauw", "rood", "groen", "space", "grey", "gray", "silver", "black", "white",
+        "doos", "ovp", "compleet", "complete", "werkend", "werkende", "prima", "netjes", "nette", "mooie", "super", "top", "zeer", "sealed", "geseald"
+    };
+
+    public static string ComputeDescriptionFingerprint(string description)
+    {
+        if (string.IsNullOrWhiteSpace(description))
+        {
+            return "";
+        }
+
+        string norm = NormalizeTitleForRepost(description);
+        if (norm.Length < 30)
+        {
+            return "";
+        }
+
+        string[] words = norm.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (words.Length < 5)
+        {
+            return "";
+        }
+
+        return norm.Length > 160 ? norm.Substring(0, 160).TrimEnd() : norm;
+    }
+
+    // Cross-seller title-only reposts require a long, unique title (not generic catalog names like "PS5 Slim" or
+    // "PlayStation 5 Disc Edition nieuw in doos") so unrelated sellers listing the same product aren't flagged.
+    public static bool IsLongUniqueTitle(string normalizedTitle)
+    {
+        if (string.IsNullOrWhiteSpace(normalizedTitle) || normalizedTitle.Length < 35)
+        {
+            return false;
+        }
+
+        string[] words = normalizedTitle.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (words.Length < 5)
+        {
+            return false;
+        }
+
+        int uniqueWords = 0;
+        HashSet<string> seenUnique = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string w in words)
+        {
+            if (GenericRepostTitleWords.Contains(w))
+            {
+                continue;
+            }
+            if (seenUnique.Add(w))
+            {
+                uniqueWords++;
+            }
+        }
+
+        return uniqueWords >= 3;
+    }
+
+    public static bool DescriptionsMatchForRepost(string fpA, string fpB, bool sameNormalizedTitle)
+    {
+        if (string.IsNullOrWhiteSpace(fpA) || string.IsNullOrWhiteSpace(fpB))
+        {
+            return false;
+        }
+
+        int minLen = sameNormalizedTitle ? 30 : 45;
+        int minWords = sameNormalizedTitle ? 5 : 7;
+        if (fpA.Length < minLen || fpB.Length < minLen)
+        {
+            return false;
+        }
+
+        if (fpA.Equals(fpB, StringComparison.Ordinal) ||
+            (fpA.Length >= 50 && fpB.StartsWith(fpA, StringComparison.Ordinal)) ||
+            (fpB.Length >= 50 && fpA.StartsWith(fpB, StringComparison.Ordinal)))
+        {
+            return true;
+        }
+
+        HashSet<string> tokensA = new HashSet<string>(
+            fpA.Split(' ', StringSplitOptions.RemoveEmptyEntries).Where(w => w.Length >= 3),
+            StringComparer.Ordinal);
+        HashSet<string> tokensB = new HashSet<string>(
+            fpB.Split(' ', StringSplitOptions.RemoveEmptyEntries).Where(w => w.Length >= 3),
+            StringComparer.Ordinal);
+        if (tokensA.Count < minWords || tokensB.Count < minWords)
+        {
+            return false;
+        }
+
+        int overlap = 0;
+        foreach (string tok in tokensA)
+        {
+            if (tokensB.Contains(tok)) overlap++;
+        }
+
+        int union = tokensA.Count + tokensB.Count - overlap;
+        return union > 0 && (double)overlap / union >= 0.75;
+    }
+
     public HistoryEntry? FindRepost(Listing ad, out bool matchedByPhoto, out bool crossSeller)
     {
         matchedByPhoto = false;
         crossSeller = false;
         string title = Clean(ad.Title).ToLowerInvariant();
         string normTitle = NormalizeTitleForRepost(ad.Title);
-        bool eligibleForCrossSeller = normTitle.Length >= 8 && normTitle.Split(' ').Length >= 2;
+        bool longUniqueTitle = IsLongUniqueTitle(normTitle);
         string seller = Clean(ad.SellerName).ToLowerInvariant();
         string photoHash = ad.PhotoHash;
+        string adDescFp = ComputeDescriptionFingerprint(ad.Description);
 
         HistoryEntry? oldest = null;
         bool oldestByPhoto = false;
@@ -903,6 +1048,7 @@ public class ListingHistory
 
                 double ageHours = (DateTime.Now - entry.FirstSeen).TotalHours;
                 bool sameSeller = seller != "" && entry.Seller.ToLowerInvariant() == seller;
+                bool sameCategory = ad.CategoryId == 0 || entry.Category == 0 || entry.Category == ad.CategoryId;
 
                 bool exactTitleSeller = ageHours >= 24 && title != "" && sameSeller &&
                                         entry.Title.ToLowerInvariant() == title;
@@ -913,24 +1059,29 @@ public class ListingHistory
                 bool photoMatch = !exactTitleSeller && photoAgeOk &&
                                   photoHash != "" &&
                                   entry.PhotoHash != "" &&
-                                  (ad.CategoryId == 0 || entry.Category == 0 || entry.Category == ad.CategoryId) &&
+                                  sameCategory &&
                                   ImageHasher.AreSimilar(photoHash, entry.PhotoHash);
 
-                // Cross-seller normalized title repost within 14 days (catches fast delete-and-repost scammers;
-                // requires !sameSeller so same-seller edits within 24h are never mislabeled as cross-seller reposts)
-                bool crossSellerTitleMatch = !exactTitleSeller && !photoMatch &&
-                                             !sameSeller &&
-                                             eligibleForCrossSeller &&
-                                             ageHours >= -1 && ageHours <= 24 * 14 &&
-                                             (ad.CategoryId == 0 || entry.Category == 0 || entry.Category == ad.CategoryId) &&
-                                             NormalizeTitleForRepost(entry.Title) == normTitle;
+                // Cross-seller reposts within 14 days require a photo match, a copied description match,
+                // OR an exact match on a long, unique title (never generic titles like "PS5 Slim" or "RTX 3070").
+                bool crossAgeOk = !sameSeller && ageHours >= -1 && ageHours <= 24 * 14 && sameCategory;
+                bool sameNormTitle = crossAgeOk && normTitle != "" && NormalizeTitleForRepost(entry.Title) == normTitle;
 
-                if (!exactTitleSeller && !photoMatch && !crossSellerTitleMatch)
+                bool crossSellerDescMatch = !exactTitleSeller && !photoMatch &&
+                                            crossAgeOk &&
+                                            adDescFp != "" &&
+                                            entry.DescriptionFingerprint != "" &&
+                                            DescriptionsMatchForRepost(adDescFp, entry.DescriptionFingerprint, sameNormTitle);
+
+                bool crossSellerTitleMatch = !exactTitleSeller && !photoMatch && !crossSellerDescMatch &&
+                                             sameNormTitle && longUniqueTitle;
+
+                if (!exactTitleSeller && !photoMatch && !crossSellerDescMatch && !crossSellerTitleMatch)
                 {
                     continue;
                 }
 
-                bool isCross = crossSellerTitleMatch || (photoMatch && !sameSeller);
+                bool isCross = crossSellerTitleMatch || crossSellerDescMatch || (photoMatch && !sameSeller);
                 if (oldest == null || entry.FirstSeen < oldest.FirstSeen)
                 {
                     oldest = entry;
@@ -1006,8 +1157,8 @@ public class ListingHistory
 
                 if (Filters.IsNotForSale(entry.Title) ||
                     Filters.FindAccessoryWord(entry.Title, rule.Query) != "" ||
-                    Filters.FindBadFault(entry.Title, rule.SkipWords) != "" ||
-                    Filters.FindBadFault(entry.Title, globalSkip) != "")
+                    Filters.FindSkipWord(entry.Title, "", rule.SkipWords, rule.Query) != "" ||
+                    Filters.FindSkipWord(entry.Title, "", globalSkip, rule.Query) != "")
                 {
                     continue;
                 }
@@ -1072,7 +1223,8 @@ public class ListingHistory
                     ? entry.LastUncappedSeen.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture)
                     : "",
                 Clean(entry.VariantKey),
-                Clean(string.IsNullOrEmpty(entry.ConditionBand) ? VariantClassifier.ConditionUsed : entry.ConditionBand)));
+                Clean(string.IsNullOrEmpty(entry.ConditionBand) ? VariantClassifier.ConditionUsed : entry.ConditionBand),
+                Clean(entry.DescriptionFingerprint)));
         }
 
         foreach (string id in tooOld)

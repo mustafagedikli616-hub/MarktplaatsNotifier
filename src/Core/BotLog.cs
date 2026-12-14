@@ -10,6 +10,13 @@ public static class BotLog
 
     public static event Action? OnWrite;
 
+    // Writes to stdout/journalctl only, keeping routine technical noise (e.g. Discord gateway reconnects)
+    // out of the Telegram /log and dashboard log feed.
+    public static void WriteConsoleOnly(string message)
+    {
+        Console.WriteLine(message);
+    }
+
     public static void Write(string message)
     {
         Console.WriteLine(message);

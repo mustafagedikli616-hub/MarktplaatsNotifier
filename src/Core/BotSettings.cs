@@ -43,6 +43,7 @@ public class BotSettings
     public string AiModel { get; set; } = "gemini-3.5-flash-lite";
     public string AiBaseUrl { get; set; } = "http://localhost:11434";
     public int AiDailyLimit { get; set; } = 300;
+    public int KeyboardEraDailyLimit { get; set; } = 60;
     public bool AiAutoSkip { get; set; } = false;
 
     [JsonIgnore]
@@ -148,6 +149,7 @@ public class BotSettings
                 AiModel = loaded.AiModel;
                 AiBaseUrl = loaded.AiBaseUrl;
                 AiDailyLimit = loaded.AiDailyLimit;
+                KeyboardEraDailyLimit = loaded.KeyboardEraDailyLimit;
                 AiAutoSkip = loaded.AiAutoSkip;
                 Clamp();
             }
@@ -187,6 +189,7 @@ public class BotSettings
         }
         MarktplaatsMaxRequestsPerHour = Math.Clamp(MarktplaatsMaxRequestsPerHour, 60, 1200);
         AiDailyLimit = Math.Clamp(AiDailyLimit, 1, 2000);
+        KeyboardEraDailyLimit = Math.Clamp(KeyboardEraDailyLimit, 0, 500);
         if (string.IsNullOrWhiteSpace(AiProvider))
         {
             AiProvider = "gemini";

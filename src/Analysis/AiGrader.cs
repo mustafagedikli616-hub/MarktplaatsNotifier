@@ -22,6 +22,7 @@ public class AiGradeResult
     public string MaxBid { get; set; } = "";
     public string Plate { get; set; } = "";
     public string Opener { get; set; } = "";
+    public string KeyboardKey { get; set; } = "";
 
     public AiGradeResult Clone() => new AiGradeResult
     {
@@ -33,7 +34,8 @@ public class AiGradeResult
         Resale = Resale,
         MaxBid = MaxBid,
         Plate = Plate,
-        Opener = Opener
+        Opener = Opener,
+        KeyboardKey = KeyboardKey
     };
 }
 
@@ -66,11 +68,14 @@ public class AiGrader
     private readonly object cacheLock = new object();
     private readonly Dictionary<string, (AiGradeResult Result, DateTime CachedAtUtc, double CachedPrice)> cache =
         new Dictionary<string, (AiGradeResult, DateTime, double)>(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (string Era, string Cue, DateTime CachedAtUtc)> keyboardEraCache =
+        new Dictionary<string, (string, string, DateTime)>(StringComparer.OrdinalIgnoreCase);
 
     private DateOnly usageDate = DateOnly.FromDateTime(DateTime.Now);
     private int currentHour = DateTime.Now.Hour;
     private int callsToday = 0;
     private int callsThisHour = 0;
+    private int keyboardEraChecksToday = 0;
 
     public int CallsToday
     {
@@ -92,6 +97,18 @@ public class AiGrader
             {
                 RolloverDayUnlocked(DateTime.Now);
                 return callsThisHour;
+            }
+        }
+    }
+
+    public int KeyboardEraChecksToday
+    {
+        get
+        {
+            lock (cacheLock)
+            {
+                RolloverDayUnlocked(DateTime.Now);
+                return keyboardEraChecksToday;
             }
         }
     }
@@ -551,6 +568,14 @@ public class AiGrader
             if (parsed != null)
             {
                 StoreCachedGrade(ad, rule, parsed);
+                if (!string.IsNullOrWhiteSpace(parsed.KeyboardKey))
+                {
+                    var (kbEra, kbCue) = ClassifyKeyboardKeyToEra(parsed.KeyboardKey);
+                    if (kbEra != "unknown")
+                    {
+                        StoreCachedKeyboardEra(ad, kbEra, kbCue);
+                    }
+                }
                 return (parsed, "");
             }
             return foundCache && cached != null ? (cached, "") : (null, "");
@@ -682,6 +707,313 @@ public class AiGrader
         return result;
     }
 
+    // Determines if a listing is a Windows laptop candidate for keyboard-photo era detection (excludes MacBook & Chromebook).
+    public static bool IsWindowsLaptopCandidate(Listing ad, SearchRule? rule = null)
+    {
+        if (Filters.ClassifyProductType(ad, rule) != Filters.ProductCategoryType.WindowsLaptop)
+        {
+            return false;
+        }
+
+        string text = ((ad.Title ?? "") + " " + (rule?.Query ?? "")).ToLowerInvariant();
+        if (text.Contains("chromebook", StringComparison.Ordinal) ||
+            text.Contains("macbook", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    // Maps observed Windows/Copilot key styling to a laptop era ("new" | "mid" | "old" | "unknown").
+    // Win11 flat 4-square key or dedicated Copilot key => era="new".
+    public static (string Era, string Cue) ClassifyKeyboardKeyToEra(string rawKey)
+    {
+        string k = (rawKey ?? "").Trim().ToLowerInvariant();
+        if (k == "" || k is "none" or "unknown" or "n/a" or "not_visible" or "hidden")
+        {
+            return ("unknown", "");
+        }
+
+        if (k.Contains("copilot", StringComparison.Ordinal))
+        {
+            return ("new", "Copilot key");
+        }
+
+        if (k.Contains("win11", StringComparison.Ordinal) ||
+            k.Contains("windows 11", StringComparison.Ordinal) ||
+            k.Contains("windows11", StringComparison.Ordinal) ||
+            k.Contains("flat", StringComparison.Ordinal) ||
+            k.Contains("square", StringComparison.Ordinal))
+        {
+            return ("new", "Win11 key");
+        }
+
+        if (k.Contains("win10", StringComparison.Ordinal) ||
+            k.Contains("windows 10", StringComparison.Ordinal) ||
+            k.Contains("windows10", StringComparison.Ordinal) ||
+            k.Contains("win8", StringComparison.Ordinal) ||
+            k.Contains("windows 8", StringComparison.Ordinal) ||
+            k.Contains("angled", StringComparison.Ordinal) ||
+            k.Contains("perspective", StringComparison.Ordinal))
+        {
+            return ("mid", "Win10 key");
+        }
+
+        if (k.Contains("win7", StringComparison.Ordinal) ||
+            k.Contains("windows 7", StringComparison.Ordinal) ||
+            k.Contains("vista", StringComparison.Ordinal) ||
+            k.Contains("xp", StringComparison.Ordinal) ||
+            k.Contains("orb", StringComparison.Ordinal) ||
+            k.Contains("round", StringComparison.Ordinal) ||
+            k.Contains("wavy", StringComparison.Ordinal) ||
+            k.Contains("flag", StringComparison.Ordinal))
+        {
+            return ("old", "Win7/old key");
+        }
+
+        return ("unknown", "");
+    }
+
+    private static string BuildKeyboardEraCacheKey(Listing ad)
+    {
+        string id = (ad.Id ?? "").Trim().ToLowerInvariant();
+        if (id != "") return "kb|" + id;
+        string photo = (ad.Photo ?? "").Trim().ToLowerInvariant();
+        return photo != "" ? "kburl|" + photo : "";
+    }
+
+    public bool TryGetCachedKeyboardEra(Listing ad, out string era, out string cue, DateTime? utcNowOverride = null)
+    {
+        era = "";
+        cue = "";
+        string key = BuildKeyboardEraCacheKey(ad);
+        if (key == "")
+        {
+            return false;
+        }
+
+        DateTime utcNow = utcNowOverride ?? DateTime.UtcNow;
+        lock (cacheLock)
+        {
+            if (keyboardEraCache.TryGetValue(key, out var entry))
+            {
+                if (utcNow - entry.CachedAtUtc <= RepostCacheTtl)
+                {
+                    era = entry.Era;
+                    cue = entry.Cue;
+                    return true;
+                }
+                keyboardEraCache.Remove(key);
+            }
+        }
+
+        return false;
+    }
+
+    public void StoreCachedKeyboardEra(Listing ad, string era, string cue, DateTime? utcNowOverride = null)
+    {
+        string key = BuildKeyboardEraCacheKey(ad);
+        if (key == "")
+        {
+            return;
+        }
+
+        DateTime utcNow = utcNowOverride ?? DateTime.UtcNow;
+        lock (cacheLock)
+        {
+            if (keyboardEraCache.Count >= 5000)
+            {
+                DateTime cutoff = utcNow - RepostCacheTtl;
+                foreach (string k in keyboardEraCache.Where(kv => kv.Value.CachedAtUtc < cutoff).Select(kv => kv.Key).ToList())
+                {
+                    keyboardEraCache.Remove(k);
+                }
+                if (keyboardEraCache.Count >= 5000)
+                {
+                    keyboardEraCache.Clear();
+                }
+            }
+            keyboardEraCache[key] = (era, cue, utcNow);
+        }
+    }
+
+    public static string BuildKeyboardEraPrompt(Listing ad)
+    {
+        return
+            "Inspect the attached laptop photo(s) and look at the bottom row of the keyboard (Windows key and right-side Copilot key).\n" +
+            $"Title: {ad.Title}\n" +
+            "Classify the key icon into ONE value:\n" +
+            "- \"copilot\" if a dedicated Microsoft Copilot key icon is visible\n" +
+            "- \"win11\" if the Windows key has the modern flat 4-square grid logo (Windows 11 era, 2021+)\n" +
+            "- \"win10\" if the Windows key has the angled/perspective 4-pane logo (Windows 8/10 era)\n" +
+            "- \"win7\" if the Windows key has the older wavy flag or round orb logo\n" +
+            "- \"none\" if the keyboard or Windows key is not clearly visible\n" +
+            "Respond with ONLY valid JSON: {\"keyboard_key\":\"copilot|win11|win10|win7|none\"}";
+    }
+
+    public static (string Era, string Cue) ParseKeyboardEraJson(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return ("unknown", "");
+        }
+
+        int start = raw.IndexOf('{');
+        int end = raw.LastIndexOf('}');
+        if (start < 0 || end <= start)
+        {
+            return ClassifyKeyboardKeyToEra(raw);
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(raw.Substring(start, end - start + 1));
+            JsonElement root = doc.RootElement;
+            string rawKey = ReadJsonString(root, "keyboard_key");
+            if (rawKey == "")
+            {
+                rawKey = ReadJsonString(root, "key");
+            }
+            if (rawKey != "")
+            {
+                return ClassifyKeyboardKeyToEra(rawKey);
+            }
+
+            string rawEra = ReadJsonString(root, "era").ToLowerInvariant();
+            if (rawEra is "new" or "mid" or "old")
+            {
+                return (rawEra, ReadJsonString(root, "cue"));
+            }
+        }
+        catch (JsonException)
+        {
+        }
+
+        return ("unknown", "");
+    }
+
+    // Detects Windows laptop era from the keyboard photo (Win11 / Copilot key => era="new"),
+    // cached per ad and capped at settings.KeyboardEraDailyLimit per day.
+    public async Task<(string Era, string Cue)> DetectLaptopKeyboardEraAsync(
+        Listing ad,
+        SearchRule rule,
+        BotSettings settings,
+        bool isOwner = true,
+        DateTime? localNowOverride = null,
+        Func<string, List<(string MimeType, string Base64)>, Task<string>>? providerOverride = null)
+    {
+        if (!IsWindowsLaptopCandidate(ad, rule))
+        {
+            return ("", "");
+        }
+
+        if (TryGetCachedKeyboardEra(ad, out string cachedEra, out string cachedCue))
+        {
+            ad.LaptopKeyboardEra = cachedEra;
+            ad.LaptopKeyboardCue = cachedCue;
+            return (cachedEra, cachedCue);
+        }
+
+        bool hasPhotos = ad.PhotoUrls.Count > 0 || !string.IsNullOrWhiteSpace(ad.Photo);
+        if (!hasPhotos && providerOverride == null)
+        {
+            return ("", "");
+        }
+
+        if (providerOverride == null && !IsReady(settings))
+        {
+            return ("", "");
+        }
+
+        DateTime nowLocal = localNowOverride ?? DateTime.Now;
+        DateOnly reservedDate = DateOnly.FromDateTime(nowLocal);
+        int dailyCap = Math.Max(0, settings.KeyboardEraDailyLimit);
+        int effectiveAiLimit = GetEffectiveDailyLimit(settings, isOwner);
+
+        lock (cacheLock)
+        {
+            RolloverDayUnlocked(nowLocal);
+            if (dailyCap <= 0 || keyboardEraChecksToday >= dailyCap)
+            {
+                return ("", "");
+            }
+            if (providerOverride == null && (effectiveAiLimit <= 0 || callsToday >= effectiveAiLimit))
+            {
+                return ("", "");
+            }
+            keyboardEraChecksToday++;
+            if (providerOverride == null)
+            {
+                callsToday++;
+                callsThisHour++;
+            }
+        }
+
+        bool succeeded = false;
+        try
+        {
+            List<(string MimeType, string Base64)> images = providerOverride != null
+                ? new List<(string, string)>()
+                : await DownloadPhotosAsync(ad);
+            if (providerOverride == null && images.Count == 0)
+            {
+                return ("", "");
+            }
+
+            string prompt = BuildKeyboardEraPrompt(ad);
+            string rawResponse;
+            if (providerOverride != null)
+            {
+                rawResponse = await providerOverride(prompt, images);
+            }
+            else
+            {
+                string provider = settings.AiProvider.ToLowerInvariant();
+                string model = string.IsNullOrWhiteSpace(settings.AiModel)
+                    ? DefaultModelFor(provider)
+                    : settings.AiModel.Trim();
+                string apiKey = GetApiKey(provider);
+                rawResponse = await CallProviderAsync(provider, apiKey, model, settings.AiBaseUrl, prompt, images, maxTokens: 80);
+            }
+
+            if (string.IsNullOrWhiteSpace(rawResponse))
+            {
+                return ("", "");
+            }
+
+            succeeded = true;
+            var (era, cue) = ParseKeyboardEraJson(rawResponse);
+            StoreCachedKeyboardEra(ad, era, cue);
+            ad.LaptopKeyboardEra = era;
+            ad.LaptopKeyboardCue = cue;
+            return (era, cue);
+        }
+        catch (Exception ex)
+        {
+            BotLog.WriteConsoleOnly($"Laptop keyboard era check failed for '{ad.Title}': {ex.Message}");
+            return ("", "");
+        }
+        finally
+        {
+            if (!succeeded)
+            {
+                lock (cacheLock)
+                {
+                    if (usageDate == reservedDate)
+                    {
+                        if (keyboardEraChecksToday > 0) keyboardEraChecksToday--;
+                        if (providerOverride == null)
+                        {
+                            if (callsToday > 0) callsToday--;
+                            if (callsThisHour > 0) callsThisHour--;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private Task<string> CallProviderAsync(
         string provider,
         string apiKey,
@@ -804,15 +1136,27 @@ public class AiGrader
             : "";
         string plateSchema = isCar ? ",\"plate\":\"Dutch plate like AB-123-C or empty\"" : "";
 
+        bool isWinLaptop = IsWindowsLaptopCandidate(ad, rule);
+        string keyboardInstruction = isWinLaptop
+            ? "If any photo clearly shows the laptop keyboard's bottom row, identify the Windows/Copilot key icon and set \"keyboard_key\" to \"copilot\" (dedicated Copilot key), \"win11\" (flat 4-square Windows 11 grid), \"win10\" (angled perspective Windows 8/10 panes), \"win7\" (older wavy/round logo), or \"none\".\n"
+            : "";
+        string keyboardSchema = isWinLaptop ? ",\"keyboard_key\":\"copilot|win11|win10|win7|none\"" : "";
+
+        string underBudgetInstruction = ad.Price > 0 && rule.MaxPrice > 0 && ad.Price <= rule.MaxPrice
+            ? $"IMPORTANT PRICE RULE: The asking price ({Listing.FormatEuro(ad.Price)}) is at or under the buyer's configured max budget (€{rule.MaxPrice}). NEVER return verdict \"SKIP\" based on price or resale estimate alone — use \"BUY\" or \"MAYBE\". Only return \"SKIP\" under budget for genuine non-price red flags (scam, wrong product, accessory/empty box, iCloud/BIOS lock, or broken/damaged item on a working search).\n"
+            : "";
+
         return
             "You are grading a Dutch second-hand listing for a repair-and-resell buyer.\n" +
             "First decide if this listing actually matches what the buyer wants (match: true/false). Set match=false for accessories, brackets, cables, empty boxes, games, manuals, wrong products, OR when photos clearly show a different product/model than the title.\n" +
             "Set stock_photo=true if the photos are manufacturer/retailer stock renders, catalog cutouts on white background, or webshop screenshots instead of real seller photos (do NOT give BUY when stock_photo=true).\n" +
             "Also inspect the text AND attached photos for damage (cracked LCD panels, vertical lines, ink bleed, water damage, bent pins, degraded battery <80%, missing parts).\n" +
             "Ground your resale estimate and verdict in the observed Dutch typical market price, formula maxBuy, shipping, and repair reserve below (do not invent inflated retail prices, and do not say BUY if asking price exceeds formula maxBuy).\n" +
+            underBudgetInstruction +
             auctionInstruction +
             stockInstruction +
             carInstruction +
+            keyboardInstruction +
             $"Search: {rule.Query} (buyer max budget: €{rule.MaxPrice})\n" +
             intentLine +
             fbBlock +
@@ -821,7 +1165,7 @@ public class AiGrader
             $"Condition: {ad.Condition}\n" +
             $"Description:\n{desc}\n\n" +
             "Respond with ONLY valid JSON (no markdown fences) with these exact keys:\n" +
-            "{\"match\":true,\"stock_photo\":false,\"type\":\"short item type like monitor|gpu|console|pc|car|accessory|game|part\",\"verdict\":\"BUY|MAYBE|SKIP\",\"reason\":\"max 18 words in English explaining match/damage/value\",\"resale\":\"grounded Dutch resale like €120-150\",\"max_bid\":\"suggested max buy price like €55\",\"opener\":\"1 short natural Dutch message to send seller\"" + plateSchema + "}";
+            "{\"match\":true,\"stock_photo\":false,\"type\":\"short item type like monitor|gpu|console|pc|car|accessory|game|part\",\"verdict\":\"BUY|MAYBE|SKIP\",\"reason\":\"max 18 words in English explaining match/damage/value\",\"resale\":\"grounded Dutch resale like €120-150\",\"max_bid\":\"suggested max buy price like €55\",\"opener\":\"1 short natural Dutch message to send seller\"" + plateSchema + keyboardSchema + "}";
     }
 
     private async Task<string> CallGeminiAsync(
@@ -1075,7 +1419,8 @@ public class AiGrader
                 Resale = ReadJsonString(root, "resale"),
                 MaxBid = ReadJsonString(root, "max_bid"),
                 Plate = ReadJsonString(root, "plate"),
-                Opener = ReadJsonString(root, "opener")
+                Opener = ReadJsonString(root, "opener"),
+                KeyboardKey = ReadJsonString(root, "keyboard_key")
             };
         }
         catch (JsonException)
@@ -1108,6 +1453,7 @@ public class AiGrader
             currentHour = nowLocal.Hour;
             callsToday = 0;
             callsThisHour = 0;
+            keyboardEraChecksToday = 0;
         }
         else if (nowLocal.Hour != currentHour)
         {

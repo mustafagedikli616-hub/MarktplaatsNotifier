@@ -132,16 +132,16 @@ public static class VariantClassifier
         @"\b(1|2|4)\s*tb\b",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
-    private static readonly Regex BundleInclusionBeforeRegex = new Regex(
-        @"(?:\b(?:met|incl\.?|inclusief|inc\.?|with)\b|\+|&|\ben\b)[^:!?\n]{0,24}$",
+    private static readonly Regex Ps5ProInDescRegex = new Regex(
+        @"\b(?:ps5|playstation\s*5)\s+pro\b(?!\s*(?:controller|controllers|dualsense|pad)\b)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly string[] ConsoleAccessoryTerms =
     {
         "controller", "controllers", "dualsense", "dualshock", "joycon", "joy-con",
-        "headset", "laadstation", "charging", "faceplate", "cover", "platen",
-        "standaard", "vertical stand", "tas", "koffer", "case",
-        "spel", "spellen", "game", "games", "lege doos", "alleen doos", "doos zonder"
+        "headset", "laadstation", "ladestation", "charging", "faceplate", "cover", "platen",
+        "standaard", "vertical stand", "tas", "tasche", "koffer", "case", "hülle",
+        "spel", "spellen", "game", "games", "spiel", "spiele", "lege doos", "alleen doos", "doos zonder"
     };
 
     private static readonly string[] HardwarePartAccessoryTerms =
@@ -193,7 +193,7 @@ public static class VariantClassifier
             qLower.Contains("imac", StringComparison.Ordinal) ||
             tLower.Contains("mac studio", StringComparison.Ordinal))
         {
-            if (IsStandaloneAccessoryTitle(title, tLower, AudioAccessoryTerms))
+            if (IsStandaloneAccessoryTitle(title, tLower, AudioAccessoryTerms, qLower))
             {
                 return null;
             }
@@ -204,7 +204,7 @@ public static class VariantClassifier
                                        HasWord(qLower, "dualshock") || qLower.Contains("joycon", StringComparison.Ordinal) ||
                                        qLower.Contains("joy-con", StringComparison.Ordinal) ||
                                        HasWord(qLower, "game") || HasWord(qLower, "games") || HasWord(qLower, "spel");
-        bool titleIsConsoleAccessory = IsStandaloneAccessoryTitle(title, tLower, ConsoleAccessoryTerms);
+        bool titleIsConsoleAccessory = IsStandaloneAccessoryTitle(title, tLower, ConsoleAccessoryTerms, qLower);
 
         // 2. Nintendo Switch (Lite vs Standard v1/v2 vs OLED vs Switch 2)
         if (!queryIsControllerOrGame && !titleIsConsoleAccessory && (HasWord(tLower, "switch") || HasWord(qLower, "switch")))
@@ -240,7 +240,9 @@ public static class VariantClassifier
             (tLower.Contains("ps5", StringComparison.Ordinal) || tLower.Contains("playstation 5", StringComparison.Ordinal) ||
              qLower.Contains("ps5", StringComparison.Ordinal) || qLower.Contains("playstation 5", StringComparison.Ordinal)))
         {
-            if (HasUnnegatedConsolePro(tLower) || Ps5Cfi70Regex.IsMatch(titleAndDesc))
+            if (HasUnnegatedConsolePro(tLower) ||
+                (descShort != "" && Ps5ProInDescRegex.IsMatch(descShort)) ||
+                Ps5Cfi70Regex.IsMatch(titleAndDesc))
             {
                 return new VariantInfo("ps5-pro", "PS5 Pro", "ps5", StrictIsolation: true);
             }
@@ -386,7 +388,7 @@ public static class VariantClassifier
 
         // 9. Discrete GPUs (only when NOT a whole computer search and NOT a standalone GPU part/waterblock/box)
         if (!Filters.IsWholeComputerQuery(qLower) && !IsWholePcTitle(tLower) &&
-            !IsStandaloneAccessoryTitle(title, tLower, HardwarePartAccessoryTerms))
+            !IsStandaloneAccessoryTitle(title, tLower, HardwarePartAccessoryTerms, qLower))
         {
             Match gm = GpuModelRegex.Match(tLower);
             if (gm.Success)
@@ -413,7 +415,7 @@ public static class VariantClassifier
 
         // 9b. Standalone CPUs (AMD Ryzen & Intel Core 12th-14th gen; never on whole PC/laptop)
         if (!Filters.IsWholeComputerQuery(qLower) && !IsWholePcTitle(tLower) &&
-            !IsStandaloneAccessoryTitle(title, tLower, HardwarePartAccessoryTerms))
+            !IsStandaloneAccessoryTitle(title, tLower, HardwarePartAccessoryTerms, qLower))
         {
             Match rzm = RyzenCpuRegex.Match(tLower);
             if (rzm.Success)
@@ -467,7 +469,7 @@ public static class VariantClassifier
 
         // 12. Sonos speakers & soundbars (strict model & gen split, excluding wall mounts/stands/cables)
         if ((HasWord(tLower, "sonos") || HasWord(qLower, "sonos")) &&
-            !IsStandaloneAccessoryTitle(title, tLower, AudioAccessoryTerms))
+            !IsStandaloneAccessoryTitle(title, tLower, AudioAccessoryTerms, qLower))
         {
             VariantInfo? sonos = ClassifySonos(tLower);
             if (sonos != null)
@@ -535,10 +537,10 @@ public static class VariantClassifier
         return null;
     }
 
-    // Detects standalone accessory/game/empty-box listings while keeping real main-device bundles ("PS5 met 2 controllers").
-    private static bool IsStandaloneAccessoryTitle(string originalTitle, string tLower, string[] extraAccessoryTerms)
+    // Detects standalone accessory/game/empty-box listings while keeping real main-device bundles ("PS5 met 2 controllers", "PS5 mit Controller, Kabel").
+    private static bool IsStandaloneAccessoryTitle(string originalTitle, string tLower, string[] extraAccessoryTerms, string qLower = "")
     {
-        if (Filters.FindAccessoryWord(originalTitle, "") != "")
+        if (Filters.FindAccessoryWord(originalTitle, qLower) != "")
         {
             return true;
         }
@@ -553,11 +555,9 @@ public static class VariantClassifier
                 bool endOk = end == tLower.Length || !char.IsLetterOrDigit(tLower[end]);
                 if (startOk && endOk)
                 {
-                    int preStart = Math.Max(0, idx - 26);
-                    string before = tLower.Substring(preStart, idx - preStart);
-                    bool bundled = BundleInclusionBeforeRegex.IsMatch(before);
-                    bool negated = NegatedBeforeRegex.IsMatch(before);
-                    if (!bundled && !negated)
+                    // Empty-box phrases are never bundled extras
+                    bool isEmptyBox = term.Contains("doos", StringComparison.Ordinal);
+                    if (isEmptyBox || !Filters.IsBundledInTitle(tLower, idx, qLower))
                     {
                         return true;
                     }

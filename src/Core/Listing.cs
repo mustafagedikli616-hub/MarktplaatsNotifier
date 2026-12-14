@@ -113,6 +113,8 @@ public class Listing
     public string AiPlate { get; set; } = "";
     public string AiOpener { get; set; } = "";
     public string AiLimitNote { get; set; } = "";
+    public string LaptopKeyboardEra { get; set; } = ""; // "new" | "mid" | "old" | "unknown"
+    public string LaptopKeyboardCue { get; set; } = ""; // e.g. "Copilot key", "Win11 key", "Win10 key"
     public string FoundVia { get; set; } = "";
     public bool IsPushedUp { get; set; } = false;
     public bool PageDetailsLoaded { get; set; } = false;

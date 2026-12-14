@@ -15,10 +15,13 @@ public sealed class DiscordBotService
     private const int IntentGuildMessages = 1 << 9;
     private const int IntentMessageContent = 1 << 15;
 
+    public const int ReconnectAlertThreshold = 3;
+
     private readonly DiscordBotConfig config;
     private readonly DiscordBotNotifier notifier;
     private readonly CommandHandler commands;
     private readonly Action<string, string>? onChannelReady;
+    private readonly Action<string>? onConnectionAlert;
 
     private readonly object stateLock = new object();
     private string applicationId = "";
@@ -31,21 +34,27 @@ public sealed class DiscordBotService
     private bool useMessageContentIntent = true;
     private bool commandsRegistered;
     private bool readyAnnounced;
+    private bool everConnected;
+    private int consecutiveReconnectFailures;
+    private bool sessionConfirmedReady;
 
     public string GuildId { get { lock (stateLock) { return resolvedGuildId; } } }
     public string ChannelId { get { lock (stateLock) { return resolvedChannelId; } } }
     public string ApplicationId { get { lock (stateLock) { return applicationId; } } }
+    public int ConsecutiveReconnectFailures { get { lock (stateLock) { return consecutiveReconnectFailures; } } }
 
     public DiscordBotService(
         DiscordBotConfig config,
         DiscordBotNotifier notifier,
         CommandHandler commands,
-        Action<string, string>? onChannelReady = null)
+        Action<string, string>? onChannelReady = null,
+        Action<string>? onConnectionAlert = null)
     {
         this.config = config;
         this.notifier = notifier;
         this.commands = commands;
         this.onChannelReady = onChannelReady;
+        this.onConnectionAlert = onConnectionAlert;
         if (!string.IsNullOrWhiteSpace(config.ChannelId))
         {
             resolvedChannelId = config.ChannelId;
@@ -55,6 +64,45 @@ public sealed class DiscordBotService
         if (config.AllowedUserIds.Count == 0)
         {
             BotLog.Write("Discord bot: DISCORD_ALLOWED_USER_IDS is empty — nobody is allowed to run commands or buttons (alerts still post). Add DISCORD_ALLOWED_USER_IDS=<your_discord_user_id> to secrets.txt.");
+        }
+    }
+
+    // Records a failed reconnect attempt; writes routine lines to stdout/journalctl only and only logs/alerts
+    // once consecutive failures reach ReconnectAlertThreshold (3) to keep Telegram/dashboard feeds clean.
+    public bool RecordReconnectFailure(string reason)
+    {
+        int failures;
+        lock (stateLock)
+        {
+            consecutiveReconnectFailures++;
+            failures = consecutiveReconnectFailures;
+        }
+
+        BotLog.WriteConsoleOnly($"Discord gateway reconnect failure #{failures}: {reason}");
+        if (failures == ReconnectAlertThreshold || (failures > ReconnectAlertThreshold && failures % 10 == 0))
+        {
+            string alertMsg = $"⚠️ Discord bot failed to reconnect {failures} times in a row: {reason}";
+            BotLog.Write(alertMsg);
+            try { onConnectionAlert?.Invoke(alertMsg); } catch { }
+            return true;
+        }
+
+        return false;
+    }
+
+    public void ResetReconnectFailures()
+    {
+        int previous;
+        lock (stateLock)
+        {
+            previous = consecutiveReconnectFailures;
+            consecutiveReconnectFailures = 0;
+            sessionConfirmedReady = true;
+        }
+
+        if (previous >= ReconnectAlertThreshold)
+        {
+            BotLog.Write($"✅ Discord bot reconnected after {previous} failed attempts.");
         }
     }
 
@@ -212,10 +260,22 @@ public sealed class DiscordBotService
         int backoffSec = 2;
         while (!ct.IsCancellationRequested)
         {
+            lock (stateLock) { sessionConfirmedReady = false; }
             try
             {
                 await ConnectAndListenOnceAsync(ct);
-                backoffSec = 2;
+                bool wasReady;
+                lock (stateLock) { wasReady = sessionConfirmedReady; }
+                if (wasReady)
+                {
+                    backoffSec = 2;
+                }
+                else
+                {
+                    RecordReconnectFailure("gateway closed before READY/RESUMED");
+                    await Task.Delay(TimeSpan.FromSeconds(backoffSec), ct);
+                    backoffSec = Math.Min(30, backoffSec * 2);
+                }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -223,7 +283,7 @@ public sealed class DiscordBotService
             }
             catch (Exception ex)
             {
-                BotLog.Write($"Discord gateway loop error: {ex.Message} (reconnecting in {backoffSec}s)");
+                RecordReconnectFailure($"{ex.Message} (retrying in {backoffSec}s)");
                 try
                 {
                     await Task.Delay(TimeSpan.FromSeconds(backoffSec), ct);
@@ -295,13 +355,13 @@ public sealed class DiscordBotService
                     }
                     else if (closeCode is 4004 or 4010 or 4011 or 4012 or 4013)
                     {
-                        BotLog.Write($"Discord gateway fatal close code {closeCode}: {ws.CloseStatusDescription}");
                         ClearResumeState();
+                        RecordReconnectFailure($"fatal close code {closeCode}: {ws.CloseStatusDescription}");
                         await Task.Delay(TimeSpan.FromSeconds(30), ct);
                     }
                     else
                     {
-                        BotLog.Write($"Discord gateway closed (code {closeCode}: {ws.CloseStatusDescription}), reconnecting...");
+                        BotLog.WriteConsoleOnly($"Discord gateway closed (code {closeCode}: {ws.CloseStatusDescription}), reconnecting...");
                     }
                     return;
                 }
@@ -339,7 +399,7 @@ public sealed class DiscordBotService
                                 {
                                     if (Interlocked.Exchange(ref heartbeatAcked, 0) == 0)
                                     {
-                                        BotLog.Write("Discord gateway missed heartbeat ACK — forcing reconnect.");
+                                        BotLog.WriteConsoleOnly("Discord gateway missed heartbeat ACK — forcing reconnect.");
                                         sessionCts.Cancel();
                                         return;
                                     }
@@ -355,7 +415,7 @@ public sealed class DiscordBotService
                             }
                             catch (Exception ex)
                             {
-                                BotLog.Write($"Discord heartbeat stopped: {ex.Message}");
+                                BotLog.WriteConsoleOnly($"Discord heartbeat stopped: {ex.Message}");
                                 sessionCts.Cancel();
                             }
                         }, sessionCts.Token);
@@ -411,7 +471,7 @@ public sealed class DiscordBotService
                         break;
 
                     case 7: // Reconnect
-                        BotLog.Write("Discord gateway requested reconnect (op 7).");
+                        BotLog.WriteConsoleOnly("Discord gateway requested reconnect (op 7).");
                         return;
 
                     case 9: // Invalid Session
@@ -421,7 +481,7 @@ public sealed class DiscordBotService
                         {
                             ClearResumeState();
                         }
-                        BotLog.Write($"Discord gateway invalid session (resumable={resumable}), reconnecting...");
+                        BotLog.WriteConsoleOnly($"Discord gateway invalid session (resumable={resumable}), reconnecting...");
                         await Task.Delay(TimeSpan.FromSeconds(2), ct);
                         return;
                     }
@@ -470,6 +530,13 @@ public sealed class DiscordBotService
         using JsonDocument doc = JsonDocument.Parse(dataJson);
         JsonElement d = doc.RootElement;
 
+        if (eventName == "RESUMED")
+        {
+            ResetReconnectFailures();
+            BotLog.WriteConsoleOnly("Discord gateway session resumed.");
+            return;
+        }
+
         if (eventName == "READY")
         {
             string sId = ReadString(d, "session_id");
@@ -478,18 +545,30 @@ public sealed class DiscordBotService
             string uId = d.TryGetProperty("user", out JsonElement uEl) ? ReadString(uEl, "id") : "";
             string botTag = d.TryGetProperty("user", out JsonElement uEl2) ? ReadString(uEl2, "username") : "DiscordBot";
 
+            bool isFirstConnect;
             lock (stateLock)
             {
                 if (sId != "") sessionId = sId;
                 if (rUrl != "") resumeGatewayUrl = rUrl;
                 if (appId != "") applicationId = appId;
                 if (uId != "") botUserId = uId;
+                isFirstConnect = !everConnected;
+                everConnected = true;
             }
+            ResetReconnectFailures();
             if (appId != "")
             {
                 notifier.UpdateTarget(ChannelId, appId);
             }
-            BotLog.Write($"Discord bot connected as '{botTag}' (app {appId}) — looking for guild '{config.GuildName}' / #{config.ChannelName}...");
+            string readyMsg = $"Discord bot connected as '{botTag}' (app {appId}) — looking for guild '{config.GuildName}' / #{config.ChannelName}...";
+            if (isFirstConnect)
+            {
+                BotLog.Write(readyMsg);
+            }
+            else
+            {
+                BotLog.WriteConsoleOnly(readyMsg);
+            }
             return;
         }
 
@@ -512,7 +591,15 @@ public sealed class DiscordBotService
                 }
 
                 notifier.UpdateTarget(cId, appId);
-                BotLog.Write($"Discord target resolved: guild '{ReadString(d, "name")}' ({gId}) → #{config.ChannelName} ({cId}).");
+                string resolvedMsg = $"Discord target resolved: guild '{ReadString(d, "name")}' ({gId}) → #{config.ChannelName} ({cId}).";
+                if (shouldAnnounce)
+                {
+                    BotLog.Write(resolvedMsg);
+                }
+                else
+                {
+                    BotLog.WriteConsoleOnly(resolvedMsg);
+                }
                 onChannelReady?.Invoke(gId, cId);
 
                 if (shouldRegister)

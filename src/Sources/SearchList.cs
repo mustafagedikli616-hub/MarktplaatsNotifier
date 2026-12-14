@@ -36,6 +36,38 @@ public class SearchRule
     public string Tier => Urgent ? "urgent" : (Slow ? "slow" : "normal");
     public bool IsCarRule => Category == "91" || MaxMileage > 0 || MinYear > 0 || Fuel != "" || Gearbox != "" || RequireApk || RequireNap;
 
+    // Canonical fingerprint of every filter/behavior field on this rule so edits in searches.txt can be detected reliably.
+    public string ContentSignature()
+    {
+        string skips = SkipWords != null && SkipWords.Length > 0
+            ? string.Join(",", SkipWords.Select(w => w.Trim().ToLowerInvariant()).OrderBy(w => w, StringComparer.Ordinal))
+            : "";
+        return string.Join("|",
+            Key.ToLowerInvariant(),
+            MaxPrice.ToString(CultureInfo.InvariantCulture),
+            MinPrice.ToString(CultureInfo.InvariantCulture),
+            MinSave.ToString(CultureInfo.InvariantCulture),
+            MaxKm.ToString(CultureInfo.InvariantCulture),
+            skips,
+            Urgent ? "1" : "0",
+            Slow ? "1" : "0",
+            Defect ? "1" : "0",
+            Vinted ? "1" : "0",
+            Tweedehands ? "1" : "0",
+            Ebay ? "1" : "0",
+            EbayAuction ? "1" : "0",
+            EbayAuctionHours.ToString(CultureInfo.InvariantCulture),
+            Bieden ? "1" : "0",
+            Locked ? "1" : "0",
+            MaxMileage.ToString(CultureInfo.InvariantCulture),
+            MinYear.ToString(CultureInfo.InvariantCulture),
+            (Fuel ?? "").Trim().ToLowerInvariant(),
+            (Gearbox ?? "").Trim().ToLowerInvariant(),
+            RequireApk ? "1" : "0",
+            RequireNap ? "1" : "0",
+            (Intent ?? "").Trim().ToLowerInvariant());
+    }
+
     public SearchRule Clone()
     {
         return new SearchRule
@@ -455,9 +487,19 @@ public class SearchList
 
     public bool ReloadIfChanged(out string error, out List<string> removedKeys, out List<SearchRule> tierChangedRules)
     {
+        return ReloadIfChanged(out error, out removedKeys, out tierChangedRules, out _);
+    }
+
+    public bool ReloadIfChanged(
+        out string error,
+        out List<string> removedKeys,
+        out List<SearchRule> tierChangedRules,
+        out List<SearchRule> addedOrEditedRules)
+    {
         error = "";
         removedKeys = new List<string>();
         tierChangedRules = new List<SearchRule>();
+        addedOrEditedRules = new List<SearchRule>();
 
         lock (rulesLock)
         {
@@ -524,10 +566,15 @@ public class SearchList
                     {
                         tierChangedRules.Add(rule.Clone());
                     }
+                    if (!string.Equals(prev.ContentSignature(), rule.ContentSignature(), StringComparison.Ordinal))
+                    {
+                        addedOrEditedRules.Add(rule.Clone());
+                    }
                 }
                 else
                 {
                     rule.Id = nextRuleId++;
+                    addedOrEditedRules.Add(rule.Clone());
                 }
 
                 Rules.Add(rule.Key, rule);
