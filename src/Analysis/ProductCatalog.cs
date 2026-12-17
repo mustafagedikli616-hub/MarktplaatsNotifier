@@ -387,38 +387,70 @@ public class ProductCatalog
         Add("iphone-16", "iPhone 16", 680, 869, "phone");
         Add("iphone-16-pro", "iPhone 16 Pro", 890, 1129, "phone");
 
-        // CPUs (strict suffix split: 5600 != 5600X, 5700X != 5700X3D)
+        // CPUs (strict suffix split: 5600 != 5600X, 5700X != 5700X3D, 9950X3D != 9950X3D2, 245K != 245KF, 250K != 250K Plus)
         Add("cpu-ryzen-5600", "Ryzen 5600", 80, 115, "cpu");
         Add("cpu-ryzen-5600x", "Ryzen 5600X", 95, 130, "cpu");
         Add("cpu-ryzen-5700x", "Ryzen 5700X", 125, 165, "cpu");
         Add("cpu-ryzen-5700x3d", "Ryzen 5700X3D", 180, 230, "cpu");
         Add("cpu-ryzen-5800x", "Ryzen 5800X", 135, 180, "cpu");
-        Add("cpu-ryzen-5800x3d", "Ryzen 5800X3D", 230, 310, "cpu");
-        Add("cpu-ryzen-7500f", "Ryzen 7500F", 125, 165, "cpu");
-        Add("cpu-ryzen-7600", "Ryzen 7600", 145, 195, "cpu");
-        Add("cpu-ryzen-7600x", "Ryzen 7600X", 160, 215, "cpu");
-        Add("cpu-ryzen-7700", "Ryzen 7700", 205, 275, "cpu");
-        Add("cpu-ryzen-7700x", "Ryzen 7700X", 220, 295, "cpu");
-        Add("cpu-ryzen-7800x3d", "Ryzen 7800X3D", 320, 420, "cpu");
-        Add("cpu-ryzen-9800x3d", "Ryzen 9800X3D", 440, 540, "cpu");
+        Add("cpu-ryzen-5800x3d", "Ryzen 5800X3D", 275, 350, "cpu");
+        Add("cpu-ryzen-5900x", "Ryzen 5900X", 200, 270, "cpu");
+        Add("cpu-ryzen-5950x", "Ryzen 5950X", 290, 380, "cpu");
+        Add("cpu-ryzen-7500f", "Ryzen 7500F", 95, 115, "cpu");
+        Add("cpu-ryzen-7600", "Ryzen 7600", 135, 190, "cpu");
+        Add("cpu-ryzen-7600x", "Ryzen 7600X", 145, 200, "cpu");
+        Add("cpu-ryzen-7700", "Ryzen 7700", 185, 245, "cpu");
+        Add("cpu-ryzen-7700x", "Ryzen 7700X", 195, 260, "cpu");
+        Add("cpu-ryzen-7800x3d", "Ryzen 7800X3D", 245, 329, "cpu");
+        Add("cpu-ryzen-7900", "Ryzen 7900", 215, 280, "cpu");
+        Add("cpu-ryzen-7900x", "Ryzen 7900X", 230, 300, "cpu");
+        Add("cpu-ryzen-7950x3d", "Ryzen 7950X3D", 430, 560, "cpu");
+        Add("cpu-ryzen-8700f", "Ryzen 8700F", 115, 160, "cpu");
+        Add("cpu-ryzen-9600x", "Ryzen 9600X", 140, 189, "cpu");
+        Add("cpu-ryzen-9700x", "Ryzen 9700X", 200, 290, "cpu");
+        Add("cpu-ryzen-9800x3d", "Ryzen 9800X3D", 365, 430, "cpu");
+        Add("cpu-ryzen-9850x3d", "Ryzen 9850X3D", 400, 470, "cpu");
+        Add("cpu-ryzen-9900x", "Ryzen 9900X", 270, 325, "cpu");
+        Add("cpu-ryzen-9950x", "Ryzen 9950X", 400, 530, "cpu");
+        Add("cpu-ryzen-9950x3d", "Ryzen 9950X3D", 500, 599, "cpu");
+        Add("cpu-ryzen-9950x3d2", "Ryzen 9950X3D2", 680, 820, "cpu");
         Add("cpu-intel-12400f", "Core i5-12400F", 80, 115, "cpu");
         Add("cpu-intel-12600k", "Core i5-12600K", 135, 185, "cpu");
+        Add("cpu-intel-12700k", "Core i7-12700K", 185, 250, "cpu");
+        Add("cpu-intel-13600kf", "Core i5-13600KF", 165, 225, "cpu");
         Add("cpu-intel-13600k", "Core i5-13600K", 180, 245, "cpu");
-        Add("cpu-intel-14600k", "Core i5-14600K", 200, 265, "cpu");
+        Add("cpu-intel-14600k", "Core i5-14600K", 200, 260, "cpu");
         Add("cpu-intel-13700k", "Core i7-13700K", 240, 340, "cpu");
-        Add("cpu-intel-14700k", "Core i7-14700K", 290, 390, "cpu");
+        Add("cpu-intel-14700kf", "Core i7-14700KF", 260, 330, "cpu");
+        Add("cpu-intel-14700k", "Core i7-14700K", 280, 350, "cpu");
+        Add("cpu-intel-ultra-235", "Core Ultra 5 235", 150, 220, "cpu");
+        Add("cpu-intel-ultra-235t", "Core Ultra 5 235T", 120, 200, "cpu");
+        Add("cpu-intel-ultra-245", "Core Ultra 5 245", 140, 210, "cpu");
+        Add("cpu-intel-ultra-245kf", "Core Ultra 5 245KF", 150, 220, "cpu");
+        Add("cpu-intel-ultra-245k", "Core Ultra 5 245K", 175, 249, "cpu");
+        Add("cpu-intel-ultra-250kf-plus", "Core Ultra 5 250KF Plus", 165, 209, "cpu");
+        Add("cpu-intel-ultra-250k-plus", "Core Ultra 5 250K Plus", 180, 224, "cpu");
+        Add("cpu-intel-ultra-265", "Core Ultra 7 265", 225, 305, "cpu");
+        Add("cpu-intel-ultra-265f", "Core Ultra 7 265F", 230, 310, "cpu");
+        Add("cpu-intel-ultra-265kf", "Core Ultra 7 265KF", 240, 320, "cpu");
+        Add("cpu-intel-ultra-265k", "Core Ultra 7 265K", 255, 339, "cpu");
+        Add("cpu-intel-ultra-270k-plus", "Core Ultra 7 270K Plus", 275, 325, "cpu");
+        Add("cpu-intel-ultra-285k", "Core Ultra 9 285K", 380, 480, "cpu");
 
-        // RAM & NVMe SSDs
-        Add("ram-ddr4-16gb", "DDR4 16GB", 28, 42, "ram");
-        Add("ram-ddr4-32gb", "DDR4 32GB", 55, 78, "ram");
-        Add("ram-ddr5-32gb", "DDR5 32GB", 85, 115, "ram");
-        Add("ram-ddr5-64gb", "DDR5 64GB", 165, 220, "ram");
-        Add("ssd-980-pro-1tb", "Samsung 980 Pro 1TB", 65, 95, "ssd");
-        Add("ssd-980-pro-2tb", "Samsung 980 Pro 2TB", 120, 165, "ssd");
-        Add("ssd-990-pro-1tb", "Samsung 990 Pro 1TB", 80, 110, "ssd");
-        Add("ssd-990-pro-2tb", "Samsung 990 Pro 2TB", 135, 180, "ssd");
-        Add("ssd-990-pro-4tb", "Samsung 990 Pro 4TB", 250, 330, "ssd");
-        Add("ssd-sn850x-2tb", "WD SN850X 2TB", 125, 165, "ssd");
+        // RAM & NVMe SSDs (updated Dec 2026 NL market; desktop UDIMM separated from laptop SO-DIMM)
+        Add("ram-ddr4-16gb", "DDR4 16GB", 85, 120, "ram");
+        Add("ram-ddr4-32gb", "DDR4 32GB", 185, 250, "ram");
+        Add("ram-ddr5-16gb", "DDR5 16GB", 220, 280, "ram");
+        Add("ram-ddr5-32gb", "DDR5 32GB", 450, 560, "ram");
+        Add("ram-ddr5-64gb", "DDR5 64GB", 840, 1100, "ram");
+        Add("ram-ddr5-16gb-sodimm", "DDR5 16GB SODIMM", 90, 145, "ram");
+        Add("ram-ddr5-32gb-sodimm", "DDR5 32GB SODIMM", 185, 290, "ram");
+        Add("ssd-980-pro-1tb", "Samsung 980 Pro 1TB", 95, 145, "ssd");
+        Add("ssd-980-pro-2tb", "Samsung 980 Pro 2TB", 175, 260, "ssd");
+        Add("ssd-990-pro-1tb", "Samsung 990 Pro 1TB", 130, 195, "ssd");
+        Add("ssd-990-pro-2tb", "Samsung 990 Pro 2TB", 240, 380, "ssd");
+        Add("ssd-990-pro-4tb", "Samsung 990 Pro 4TB", 450, 730, "ssd");
+        Add("ssd-sn850x-2tb", "WD SN850X 2TB", 160, 210, "ssd");
 
         // Sonos speakers & soundbars
         Add("sonos-play-1", "Sonos Play:1", 75, 120, "audio");

@@ -3963,6 +3963,162 @@ try
         kbTgRendered.Contains("⌨️ Laptop era: <b>new</b> (Win11 key)") &&
         kbDiscRendered.Contains("⌨️ Laptop era: **new** (Copilot key)"));
 
+    // 28.15 Updated Dec 2026 ProductCatalog (Core Ultra 200S/Plus, Ryzen 5000/7000/8000/9000, DDR4/DDR5/SODIMM, NVMe)
+    ProductCatalog dec26Catalog = new ProductCatalog();
+    Check("28.15 VariantClassifier & ProductCatalog support Core Ultra 200S/Plus, Ryzen 8000/9000/X3D2, DDR5/SODIMM isolation, and log-aligned fallbacks",
+        ProductCatalog.MatchStrict("Intel Core Ultra 5 245K Boxed", "ultra 245")?.Key == "cpu-intel-ultra-245k" &&
+        ProductCatalog.MatchStrict("core ultra 5 245kf processor", "ultra 245")?.Key == "cpu-intel-ultra-245kf" &&
+        ProductCatalog.MatchStrict("Intel Core Ultra 5 245 Tray", "ultra 245")?.Key == "cpu-intel-ultra-245" &&
+        ProductCatalog.MatchStrict("Intel Ultra 5 235T Processor lga1851", "ultra 235")?.Key == "cpu-intel-ultra-235t" &&
+        ProductCatalog.MatchStrict("Intel Core Ultra 5 250K Plus", "ultra 250k")?.Key == "cpu-intel-ultra-250k-plus" &&
+        ProductCatalog.MatchStrict("Intel Core Ultra 7 265F", "ultra 265")?.Key == "cpu-intel-ultra-265f" &&
+        ProductCatalog.MatchStrict("Intel Core Ultra 7 270K Plus", "ultra 270k")?.Key == "cpu-intel-ultra-270k-plus" &&
+        ProductCatalog.MatchStrict("Intel Core Ultra 9 285K BOX", "ultra 285k")?.Key == "cpu-intel-ultra-285k" &&
+        ProductCatalog.MatchStrict("Intel Core Ultra 7 265H", "") == null &&
+        ProductCatalog.MatchStrict("Samsung Galaxy S24 Ultra 256GB", "") == null &&
+        ProductCatalog.MatchStrict("AMD Ryzen 7 8700F AM5 Processor", "")?.Key == "cpu-ryzen-8700f" &&
+        ProductCatalog.MatchStrict("AMD Ryzen 9 9950X3D Boxed", "")?.Key == "cpu-ryzen-9950x3d" &&
+        ProductCatalog.MatchStrict("AMD Ryzen 9 9950X3D2 Dual Edition", "")?.Key == "cpu-ryzen-9950x3d2" &&
+        ProductCatalog.MatchStrict("Crucial 32GB 2x16GB DDR5-6400 UDIMM", "ddr5 32gb")?.Key == "ram-ddr5-32gb" &&
+        ProductCatalog.MatchStrict("Crucial 32GB DDR5 SO-DIMM 5600", "ddr5 32gb")?.Key == "ram-ddr5-32gb-sodimm" &&
+        ProductCatalog.MatchStrict("RAM Notebook SK hynix 32GB DDR5 4800MHz soddim", "ddr5 32gb")?.Key == "ram-ddr5-32gb-sodimm" &&
+        dec26Catalog.GetEntry("cpu-ryzen-5800x3d")?.FallbackUsedPrice == 275 &&
+        dec26Catalog.GetEntry("cpu-ryzen-5900x")?.FallbackUsedPrice == 200 &&
+        dec26Catalog.GetEntry("cpu-ryzen-5950x")?.FallbackUsedPrice == 290 &&
+        dec26Catalog.GetEntry("cpu-ryzen-7800x3d")?.FallbackUsedPrice == 245 &&
+        dec26Catalog.GetEntry("cpu-ryzen-7900x")?.FallbackUsedPrice == 230 &&
+        dec26Catalog.GetEntry("cpu-ryzen-8700f")?.FallbackUsedPrice == 115 &&
+        dec26Catalog.GetEntry("cpu-ryzen-9600x")?.FallbackUsedPrice == 140 &&
+        dec26Catalog.GetEntry("cpu-ryzen-9800x3d")?.FallbackUsedPrice == 365 &&
+        dec26Catalog.GetEntry("cpu-ryzen-9850x3d")?.FallbackNewPrice == 470 &&
+        dec26Catalog.GetEntry("cpu-ryzen-9900x")?.FallbackUsedPrice == 270 &&
+        dec26Catalog.GetEntry("cpu-ryzen-9950x3d2")?.FallbackUsedPrice == 680 &&
+        dec26Catalog.GetEntry("cpu-intel-12700k")?.FallbackUsedPrice == 185 &&
+        dec26Catalog.GetEntry("cpu-intel-13600kf")?.FallbackUsedPrice == 165 &&
+        dec26Catalog.GetEntry("cpu-intel-14700kf")?.FallbackUsedPrice == 260 &&
+        dec26Catalog.GetEntry("cpu-intel-ultra-245")?.FallbackUsedPrice == 140 &&
+        dec26Catalog.GetEntry("cpu-intel-ultra-245kf")?.FallbackUsedPrice == 150 &&
+        dec26Catalog.GetEntry("cpu-intel-ultra-265")?.FallbackUsedPrice == 225 &&
+        dec26Catalog.GetEntry("cpu-intel-ultra-270k-plus")?.FallbackUsedPrice == 275 &&
+        dec26Catalog.GetEntry("ram-ddr4-16gb")?.FallbackUsedPrice == 85 &&
+        dec26Catalog.GetEntry("ram-ddr4-32gb")?.FallbackUsedPrice == 185 &&
+        dec26Catalog.GetEntry("ram-ddr5-16gb")?.FallbackUsedPrice == 220 &&
+        dec26Catalog.GetEntry("ram-ddr5-32gb")?.FallbackUsedPrice == 450 &&
+        dec26Catalog.GetEntry("ram-ddr5-32gb-sodimm")?.FallbackUsedPrice == 185 &&
+        dec26Catalog.GetEntry("ram-ddr5-64gb")?.FallbackUsedPrice == 840 &&
+        dec26Catalog.GetEntry("ssd-990-pro-2tb")?.FallbackUsedPrice == 240);
+
+    // 28.16 Tailored 16 slow new-gen CPU/motherboard lines (no duplicates with existing searches.txt, stays in 322/343 €360 bucket, passes min-saving)
+    string[] newGenLines =
+    {
+        "9600x;100;322/343;waterschade,defect,kapot,gezocht,onderdelen,lege doos,alleen doos,laptop,notebook;slow,min=40,intent=a working standalone AMD Ryzen 5 9600X CPU (bundles with motherboard or RAM are welcome)",
+        "9700x;150;322/343;waterschade,defect,kapot,gezocht,onderdelen,lege doos,alleen doos,laptop,notebook;slow,min=60,intent=a working standalone AMD Ryzen 7 9700X CPU (bundles with motherboard or RAM are welcome)",
+        "9800x3d;280;322/343;waterschade,defect,kapot,gezocht,onderdelen,lege doos,alleen doos,laptop,notebook;slow,min=110,intent=a working standalone AMD Ryzen 7 9800X3D CPU (bundles with motherboard or RAM are welcome)",
+        "9850x3d;310;322/343;waterschade,defect,kapot,gezocht,onderdelen,lege doos,alleen doos,laptop,notebook;slow,min=120,intent=a working standalone AMD Ryzen 7 9850X3D CPU (bundles with motherboard or RAM are welcome)",
+        "9900x;210;322/343;waterschade,defect,kapot,gezocht,onderdelen,lege doos,alleen doos,laptop,notebook;slow,min=80,intent=a working standalone AMD Ryzen 9 9900X CPU (bundles with motherboard or RAM are welcome)",
+        "9950x;310;322/343;waterschade,defect,kapot,gezocht,onderdelen,lege doos,alleen doos,laptop,notebook;slow,min=120,intent=a working standalone AMD Ryzen 9 9950X or 9950X3D CPU (bundles with motherboard or RAM are welcome)",
+        "ultra 245;105;322/343;waterschade,defect,kapot,gezocht,onderdelen,lege doos,alleen doos,laptop,notebook,mini pc,245h,245u,245v;slow,min=40,intent=a working standalone Intel Core Ultra 5 245, 245K or 245KF desktop CPU",
+        "ultra 250k;125;322/343;waterschade,defect,kapot,gezocht,onderdelen,lege doos,alleen doos,laptop,notebook,mini pc;slow,min=45,intent=a working standalone Intel Core Ultra 5 250K Plus or 250KF Plus desktop CPU",
+        "ultra 265;180;322/343;waterschade,defect,kapot,gezocht,onderdelen,lege doos,alleen doos,laptop,notebook,mini pc,265h,265u,265v;slow,min=70,intent=a working standalone Intel Core Ultra 7 265, 265F, 265K or 265KF desktop CPU",
+        "ultra 270k;210;322/343;waterschade,defect,kapot,gezocht,onderdelen,lege doos,alleen doos,laptop,notebook,mini pc;slow,min=80,intent=a working standalone Intel Core Ultra 7 270K Plus desktop CPU",
+        "ultra 285k;280;322/343;waterschade,defect,kapot,gezocht,onderdelen,lege doos,alleen doos,laptop,notebook,mini pc;slow,min=110,intent=a working standalone Intel Core Ultra 9 285K desktop CPU",
+        "b650;80;322;waterschade,defect,kapot,kromme pin,gebogen pin,bent pin,gezocht,onderdelen,lege doos,alleen doos,laptop,notebook;slow,min=30,intent=a working AM5 B650/B650M/B650E motherboard with no bent socket pins (bundles with CPU or RAM are welcome)",
+        "b850;100;322;waterschade,defect,kapot,kromme pin,gebogen pin,bent pin,gezocht,onderdelen,lege doos,alleen doos,laptop,notebook;slow,min=35,intent=a working AM5 B850/B850M/B850I motherboard with no bent socket pins (bundles with CPU or RAM are welcome)",
+        "x870;145;322;waterschade,defect,kapot,kromme pin,gebogen pin,bent pin,gezocht,onderdelen,lege doos,alleen doos,laptop,notebook;slow,min=50,intent=a working AM5 X870/X870E motherboard with no bent socket pins (bundles with CPU or RAM are welcome)",
+        "b860;90;322;waterschade,defect,kapot,kromme pin,gebogen pin,bent pin,gezocht,onderdelen,lege doos,alleen doos,laptop,notebook;slow,min=30,intent=a working LGA 1851 B860/B860M/B860I motherboard with no bent socket pins (bundles with CPU or RAM are welcome)",
+        "z890;150;322;waterschade,defect,kapot,kromme pin,gebogen pin,bent pin,gezocht,onderdelen,lege doos,alleen doos,laptop,notebook;slow,min=50,intent=a working LGA 1851 Z890/Z890M/Z890I motherboard with no bent socket pins (bundles with CPU or RAM are welcome)"
+    };
+    string existingOverlapCheck = string.Join("\n", new[]
+    {
+        "7800x3d;200;322/343;waterschade,defekt;slow",
+        "ddr5 32gb;350;322/331;waterschade,server,ecc,registered,sodimm,so-dimm,laptop,defekt",
+        "ddr5 16gb;150;322/331;waterschade,server,ecc,registered,sodimm,so-dimm,laptop",
+        "moederbord;100;322;kapot;slow"
+    }.Concat(newGenLines));
+    string newGenValErr = SearchList.ValidateContent(existingOverlapCheck);
+    int combinedCpuCap = SearchScheduler.ComputeBucketPriceBandCap(
+        new[] { 100, 100, 120, 130, 160, 160, 180, 180, 200, 200, 210, 400, 400 }
+            .Concat(new[] { 100, 105, 125, 150, 180, 210, 210, 280, 280, 310, 310 }));
+    (string Key, int Max)[] cpuMinSaveChecks =
+    {
+        ("cpu-ryzen-9600x", 100), ("cpu-ryzen-9700x", 150), ("cpu-ryzen-9800x3d", 280),
+        ("cpu-ryzen-9850x3d", 310), ("cpu-ryzen-9900x", 210), ("cpu-ryzen-9950x", 310),
+        ("cpu-intel-ultra-245", 105), ("cpu-intel-ultra-245kf", 105), ("cpu-intel-ultra-245k", 105),
+        ("cpu-intel-ultra-250kf-plus", 125), ("cpu-intel-ultra-250k-plus", 125),
+        ("cpu-intel-ultra-265", 180), ("cpu-intel-ultra-265f", 180), ("cpu-intel-ultra-265k", 180),
+        ("cpu-intel-ultra-270k-plus", 210), ("cpu-intel-ultra-285k", 280)
+    };
+    bool allCpuMaxPassMinSave = cpuMinSaveChecks.All(c =>
+        DealGrader.PassesMinimumSaving(
+            new Listing { Price = c.Max, PriceType = "FIXED" },
+            new SearchRule { Query = c.Key, MaxPrice = c.Max, Category = "322", SubCategory = 343 },
+            dec26Catalog.GetEntry(c.Key)!.FallbackUsedPrice,
+            40,
+            out _));
+    Check("28.16 Tailored 16 slow searches validate with no duplicates, keep 322/343 cap at €360, pass min-saving at max price, and match real titles",
+        newGenValErr == "" &&
+        combinedCpuCap == 360 &&
+        allCpuMaxPassMinSave &&
+        Filters.MatchesTitle("9600x", "AMD Ryzen 5 9600X Processor") &&
+        Filters.MatchesTitle("b850", "MSI B850 Gaming Plus WIFI6E – AM5 DDR5") &&
+        Filters.MatchesTitle("b850", "ASRock B850M Pro-A | AM5 DDR5 moederbord") &&
+        Filters.MatchesTitle("x870", "Gigabyte X870E AORUS ELITE WIFI7 Moederbord") &&
+        Filters.MatchesTitle("ultra 245", "core ultra 5 245kf processor met artic mx-7") &&
+        Filters.MatchesTitle("ultra 265", "Intel Core Ultra 7 265F LGA1851") &&
+        Filters.MatchesTitle("ultra 270k", "Intel Core Ultra 7 270K Plus") &&
+        Filters.FindSkipWord("MSI B850", "Geen kromme pinnen, werkt top", new[] { "kromme pin", "gebogen pin" }, "b850") == "" &&
+        Filters.FindSkipWord("Gigabyte X870", "1 kromme pin in socket", new[] { "kromme pin", "gebogen pin" }, "x870") == "kromme pin");
+
+    // 28.17 New-gen motherboard classification, bonus headroom, and Non-ECC / on-die ECC skip-word protection
+    string[] eccSkip = { "ecc" };
+    Check("28.17 Filters classify B850M/B860/X870E/Z890M/cat-335 as Motherboard, skip real ECC only, and allow Non-ECC / on-die ECC",
+        Filters.ClassifyProductType(new Listing { Title = "ASRock B850M Pro-A" }) == Filters.ProductCategoryType.Motherboard &&
+        Filters.ClassifyProductType(new Listing { Title = "MSI MAG B860 Tomahawk WiFi" }) == Filters.ProductCategoryType.Motherboard &&
+        Filters.ClassifyProductType(new Listing { Title = "Gigabyte X870E Aorus Elite" }) == Filters.ProductCategoryType.Motherboard &&
+        Filters.ClassifyProductType(new Listing { Title = "ASUS ROG Z890M-Plus" }) == Filters.ProductCategoryType.Motherboard &&
+        Filters.ClassifyProductType(new Listing { Title = "Onbekend bord", CategoryId = 335 }) == Filters.ProductCategoryType.Motherboard &&
+        SearchScheduler.UsesHardwareBonusHeadroom(new SearchRule { Query = "b860", Category = "322" }) &&
+        SearchScheduler.UsesHardwareBonusHeadroom(new SearchRule { Query = "z890", Category = "322" }) &&
+        SearchScheduler.UsesHardwareBonusHeadroom(new SearchRule { Query = "ultra 265", Category = "322", SubCategory = 343 }) &&
+        Filters.FindSkipWord("SK hynix 32GB DDR5-4800 UDIMM Non-ECC RAM", "", eccSkip, "ddr5 32gb") == "" &&
+        Filters.FindSkipWord("Kingston FURY Beast DDR5 32GB", "Met on-die ECC en EXPO", eccSkip, "ddr5 32gb") == "" &&
+        Filters.FindSkipWord("Crucial 32GB DDR5", "Niet-ECC desktop geheugen", eccSkip, "ddr5 32gb") == "" &&
+        Filters.FindSkipWord("SK Hynix 16GB DDR4 ECC udimm 2666 MT/s", "", eccSkip, "ddr4 16gb") == "ecc" &&
+        Filters.FindSkipWord("16GB PC4-2666V DDR4 Registered ECC", "", eccSkip, "ddr4 16gb") == "ecc" &&
+        Filters.FindSkipWord("2x 8GB Innodisk DDR4 ECC SODIMM", "", eccSkip, "ram partij") == "ecc");
+
+    // 28.18 False-overflow guard: 1 stray new ad at the bottom of 24 already-seen ads is still processed,
+    // without triggering Page1Overflowed or fetching wasted catch-up pages.
+    int strayPagesFetched = 0;
+    List<string> strayNewIds = new List<string>();
+    FirehoseCatchUpSummary straySummary = await SearchScheduler.RunFirehoseWithCatchUpAsync(
+        fetchPageAsync: offset =>
+        {
+            strayPagesFetched++;
+            List<Listing> page = Enumerable.Range(0, 24)
+                .Select(i => new Listing { Id = $"m{8999 - i}", Title = $"Old {i}", Price = 200 })
+                .ToList();
+            page.Add(new Listing { Id = "m9050", Title = "Stray bottom new GPU", Price = 200 });
+            return Task.FromResult((page, false));
+        },
+        currentWatermark: 9000,
+        onNormalAdAsync: (ad, _, isOld) =>
+        {
+            if (!isOld)
+            {
+                strayNewIds.Add(ad.Id);
+            }
+            return Task.CompletedTask;
+        },
+        pageSize: 30,
+        maxExtraPages: 2);
+    Check("28.18 Single stray new ad at bottom of 24 old ads is still alerted without triggering false overflow or catch-up page fetches",
+        !straySummary.Page1Overflowed &&
+        strayPagesFetched == 1 &&
+        straySummary.PagesFetched == 1 &&
+        strayNewIds.SequenceEqual(new[] { "m9050" }) &&
+        straySummary.NewWatermark == 9050);
+
     Console.WriteLine($"\n=== RESULT: {passed} passed, {failed} failed ===");
     Environment.Exit(failed == 0 ? 0 : 1);
 }

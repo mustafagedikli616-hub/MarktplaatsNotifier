@@ -1248,9 +1248,15 @@ public class SearchScheduler
         var (p1, _) = await ProcessSinglePageAsync(page1Ads, pageNumber: 1);
         outcomes.Add(p1);
 
-        // Page 1 overflowed whenever at least 5 normal ads returned and the BOTTOM normal ad is STILL not old
-        // (even if 1 or 2 pushed-up older ads sat near the top of page 1!).
-        bool page1Overflowed = !quiet && p1.NormalTotal >= 5 && !p1.BottomIsOld;
+        // Page 1 overflowed only when >= 5 normal ads returned, the bottom normal ad is NOT old,
+        // AND at least half of page 1 (>= 5 ads) is actually new — so 1-3 stray new/refreshed ads
+        // at the bottom of a page of 20+ already-seen ads still get alerted without wasting catch-up
+        // pages or dropping the bucket to a 30s turbo interval (while 1 old pushed-up ad + 29 new still overflows).
+        bool page1Overflowed = !quiet &&
+                               p1.NormalTotal >= 5 &&
+                               !p1.BottomIsOld &&
+                               p1.NormalNew >= 5 &&
+                               p1.NormalNew * 2 >= p1.NormalTotal;
         bool abortedDueToPause = false;
         bool caughtUp = !page1Overflowed;
 

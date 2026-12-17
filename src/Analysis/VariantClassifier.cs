@@ -105,11 +105,16 @@ public static class VariantClassifier
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly Regex RyzenCpuRegex = new Regex(
-        @"\bryzen\s*(?:[3579]\s+)?([3579]\d{3}(?:x3d|xt|gt|x|g|f)?)\b",
+        @"\bryzen\s*(?:[3579]\s+)?([35789]\d{3}(?:x3d2|x3d|xt|gt|x|g|f)?)\b",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly Regex IntelDesktopCpuRegex = new Regex(
         @"\b(?:core\s*)?i([3579])[\s\-](1[234]\d{3}(?:ks|kf|k|f|t)?)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    // Intel Core Ultra 200S / 200S Plus desktop LGA 1851 CPUs (excludes mobile H/HX/U/V parts and non-CPU "Ultra" devices).
+    private static readonly Regex IntelCoreUltraDesktopRegex = new Regex(
+        @"\b(?:core\s*)?ultra\s*(?:([579])\s+)?(2(?:25|35|45|50|65|70|85)(?:kf|k|f|t)?)(?:\s+(plus))?\b",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly Regex MakitaModelRegex = new Regex(
@@ -413,7 +418,7 @@ public static class VariantClassifier
             }
         }
 
-        // 9b. Standalone CPUs (AMD Ryzen & Intel Core 12th-14th gen; never on whole PC/laptop)
+        // 9b. Standalone CPUs (AMD Ryzen, Intel Core 12th-14th gen & Core Ultra 200S/Plus; never on whole PC/laptop)
         if (!Filters.IsWholeComputerQuery(qLower) && !IsWholePcTitle(tLower) &&
             !IsStandaloneAccessoryTitle(title, tLower, HardwarePartAccessoryTerms, qLower))
         {
@@ -431,6 +436,18 @@ public static class VariantClassifier
                 string sku = icm.Groups[2].Value.ToLowerInvariant();
                 return new VariantInfo($"cpu-intel-{sku}", $"Core i{tier}-{sku.ToUpperInvariant()}", "cpu", StrictIsolation: true);
             }
+
+            Match ium = IntelCoreUltraDesktopRegex.Match(tLower);
+            if (ium.Success)
+            {
+                string tier = ium.Groups[1].Success ? ium.Groups[1].Value : "";
+                string sku = ium.Groups[2].Value.ToLowerInvariant();
+                bool isPlus = ium.Groups[3].Success;
+                string key = isPlus ? $"cpu-intel-ultra-{sku}-plus" : $"cpu-intel-ultra-{sku}";
+                string tierPrefix = tier != "" ? $"Core Ultra {tier} " : "Core Ultra ";
+                string label = isPlus ? $"{tierPrefix}{sku.ToUpperInvariant()} Plus" : $"{tierPrefix}{sku.ToUpperInvariant()}";
+                return new VariantInfo(key, label, "cpu", StrictIsolation: true);
+            }
         }
 
         // 10. Standalone RAM sticks (DDR4/DDR5 + capacity + SODIMM)
@@ -443,7 +460,10 @@ public static class VariantClassifier
                 int totalGb = ExtractRamCapacityGb(tLower);
                 bool sodimm = tLower.Contains("sodimm", StringComparison.Ordinal) ||
                               tLower.Contains("so-dimm", StringComparison.Ordinal) ||
-                              tLower.Contains("laptop geheugen", StringComparison.Ordinal);
+                              tLower.Contains("laptop geheugen", StringComparison.Ordinal) ||
+                              tLower.Contains("laptop-geheugen", StringComparison.Ordinal) ||
+                              tLower.Contains("laptop ram", StringComparison.Ordinal) ||
+                              tLower.Contains("notebook", StringComparison.Ordinal);
                 if (totalGb > 0)
                 {
                     string key = sodimm ? $"ram-{gen}-{totalGb}gb-sodimm" : $"ram-{gen}-{totalGb}gb";

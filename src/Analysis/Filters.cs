@@ -15,6 +15,11 @@ public static class Filters
         @"\b(?:geen|zonder|niet|nooit|ohne|without|no)\s+(?:(?:enkele|enige|zichtbare|grote|diepe)\s+|[\p{L}\d]+\s+of\s+)?$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
+    // Consumer RAM listings often say "Non-ECC" or "on-die ECC" (built into all DDR5); do not treat those as server ECC.
+    private static readonly Regex NonEccOrOnDieBeforeRegex = new Regex(
+        @"\b(?:(?:non|niet)[\s-]+|on[\s-]?die\s+)$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
     // Words in skip lists that represent accessories/extras rather than faults or wrong device types.
     // Checked ONLY in ad.Title (never ad.Description) and exempted when part of a main-product bundle.
     private static readonly HashSet<string> ExactAccessorySkipWords = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -175,7 +180,8 @@ public static class Filters
                     if ((!requireStrictBoundaries || (startOk && endOk)) && !isPositiveSuffix)
                     {
                         string before = clause.Substring(0, index);
-                        if (!NegationBeforeWord.IsMatch(before))
+                        bool isNegatedEcc = word == "ecc" && NonEccOrOnDieBeforeRegex.IsMatch(before);
+                        if (!NegationBeforeWord.IsMatch(before) && !isNegatedEcc)
                         {
                             return word;
                         }
@@ -354,7 +360,7 @@ public static class Filters
     };
 
     private static readonly Regex MotherboardChipsetRegex = new Regex(
-        @"\b(?:b450|b550|b650|b850|x570|x670|x870|z690|z790|z890|b660|b760|a620|h610)\b",
+        @"\b(?:b450m?|b550m?|b650[emi]?|b840m?|b850[emi]?|x570s?|x670e?|x870e?|z690[emi]?|z790[emi]?|z890[emi]?|b660m?|b760m?|b860[emi]?|a620m?|h610m?|h810m?)\b",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     public static ProductCategoryType ClassifyProductType(Listing ad, SearchRule? rule = null)
@@ -521,7 +527,8 @@ public static class Filters
 
         // 15. Motherboard (before CPU so "AM5 moederbord" classifies as Motherboard)
         if (HasWholeWord(text, "moederbord") || HasWholeWord(text, "motherboard") ||
-            HasWholeWord(text, "mainboard") || MotherboardChipsetRegex.IsMatch(text))
+            HasWholeWord(text, "mainboard") || MotherboardChipsetRegex.IsMatch(text) ||
+            rule?.SubCategory == 335 || ad.CategoryId == 335)
         {
             return ProductCategoryType.Motherboard;
         }
@@ -2117,13 +2124,13 @@ public static class Filters
     private static readonly (string Label, bool Valuable, string[] Patterns, string[] QueryExcludeTokens)[] BonusComponents =
     {
         // Valuable extras -> 🎁 tag + 1.5x max price boost
-        ("moederbord", true, new[] { "moederbord", "mainboard", "motherboard" }, new[] { "moederbord", "mainboard", "motherboard", "b450", "b550", "b650", "x570", "x670", "z690", "z790", "am4", "am5" }),
+        ("moederbord", true, new[] { "moederbord", "mainboard", "motherboard" }, new[] { "moederbord", "mainboard", "motherboard", "b450", "b550", "b650", "b840", "b850", "b860", "h810", "x570", "x670", "x870", "z690", "z790", "z890", "am4", "am5", "lga1700", "lga1851", "lga 1851" }),
         ("ram", true, new[] { "werkgeheugen", "ddr5", "ddr4", "ram" }, new[] { "ram", "werkgeheugen", "ddr4", "ddr5", "sodimm", "geheugen" }),
         ("ssd", true, new[] { "nvme", "ssd" }, new[] { "ssd", "nvme", "m.2" }),
         ("videokaart", true, new[] { "videokaart", "gpu" }, new[] { "gpu", "videokaart", "rtx", "gtx", "rx ", "radeon", "geforce" }),
         ("voeding", true, new[] { "voeding", "psu" }, new[] { "voeding", "psu" }),
         ("monitor", true, new[] { "monitor" }, new[] { "monitor", "odyssey", "ultragear", "ultrawide" }),
-        ("processor", true, new[] { "processor", "cpu" }, new[] { "cpu", "processor", "ryzen", "core i", "5600", "5700", "5800", "7600", "7800", "9800", "12400", "12600", "12700", "13600", "13700", "14600", "14700" }),
+        ("processor", true, new[] { "processor", "cpu" }, new[] { "cpu", "processor", "ryzen", "core i", "core ultra", "ultra 225", "ultra 235", "ultra 245", "ultra 250", "ultra 265", "ultra 270", "ultra 285", "5600", "5700", "5800", "5900", "5950", "7500", "7600", "7700", "7800", "7900", "7950", "8700", "9600", "9700", "9800", "9850", "9900", "9950", "12400", "12600", "12700", "13600", "13700", "14600", "14700" }),
         // Small extras -> 🎁 tag only, no max price boost
         ("koeler", false, new[] { "waterkoeling", "cpu koeler", "cpu-koeler", "koeler", "aio" }, new[] { "koeler", "waterkoeling", "aio", "noctua" }),
         ("kast", false, new[] { "behuizing", "kast" }, new[] { "kast", "behuizing", "pc case" }),
@@ -2140,11 +2147,12 @@ public static class Filters
     private static readonly string[] CpuOrMotherboardMarkers =
     {
         "ryzen", "core i3", "core i5", "core i7", "core i9", "core ultra", "processor",
-        "5600", "5700", "5800", "5900", "5950", "7500f", "7600", "7700", "7800", "7900", "7950",
-        "9600", "9700", "9800", "9900", "9950",
+        "ultra 225", "ultra 235", "ultra 245", "ultra 250", "ultra 265", "ultra 270", "ultra 285",
+        "5600", "5700", "5800", "5900", "5950", "7500f", "7600", "7700", "7800", "7900", "7950", "8700",
+        "9600", "9700", "9800", "9850", "9900", "9950",
         "12400", "12600", "12700", "12900", "13400", "13600", "13700", "13900", "14400", "14600", "14700", "14900",
-        "moederbord", "mainboard", "motherboard", "b450", "b550", "b650", "b850",
-        "x570", "x670", "x870", "z690", "z790", "am4", "am5", "lga1700", "lga1851"
+        "moederbord", "mainboard", "motherboard", "b450", "b550", "b650", "b840", "b850", "b860", "h810",
+        "x570", "x670", "x870", "z690", "z790", "z890", "am4", "am5", "lga1700", "lga1851", "lga 1851"
     };
 
     private static readonly string[] GpuQueryMarkers =
