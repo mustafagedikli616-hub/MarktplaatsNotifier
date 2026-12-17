@@ -307,7 +307,7 @@ SellerInfoCache sellerCache = new SellerInfoCache();
 NonOwnerRequestTracker nonOwnerReqLimiter = new NonOwnerRequestTracker(BotSettings.DefaultNonOwnerMaxRequestsPerHour);
 OwnerPrioritySlotPicker slotPicker = new OwnerPrioritySlotPicker();
 DomainThrottler domainThrottler = new DomainThrottler();
-domainThrottler.Configure("Marktplaats", minDelayMs: 6000, maxDelayMs: RequestLimiter.MaxDelayMs, initialDelayMs: 6000);
+domainThrottler.Configure("Marktplaats", minDelayMs: 5000, maxDelayMs: RequestLimiter.MaxDelayMs, initialDelayMs: 5000);
 domainThrottler.Configure("eBay.de", minDelayMs: 12000, maxDelayMs: 120000, initialDelayMs: 16000);
 domainThrottler.Configure("Vinted", minDelayMs: 18000, maxDelayMs: 120000, initialDelayMs: 25000);
 domainThrottler.Configure("Coolblue Tweedekans", minDelayMs: 120000, maxDelayMs: 600000, initialDelayMs: 180000);
@@ -3633,7 +3633,7 @@ async Task RunAlertWorkerAsync(int workerId)
 
 // Category Firehose with L2 hot-subcategory promotion:
 // Any L2 subcategory with >=2 searches (e.g. 322/353 GPUs, 322/343 CPUs) gets its own direct L2 feed.
-async Task CheckCategoryFirehose()
+async Task<bool> CheckCategoryFirehose()
 {
     List<UserSession> firehoseUsers = userManager.AllUsers
         .Where(u => !u.GetPauseState().IsPaused && u.OnboardingComplete && u.Settings.FastCategoryMode)
@@ -3689,9 +3689,19 @@ async Task CheckCategoryFirehose()
         preparedBuckets.Add((bucket, catUsersForBucket, bucketHasUrgent, bucketAllSlow, priorityTier));
     }
 
-    // Working hardware urgent (0) -> working normal (1) -> repair/defect or slow-only (2), then most-overdue first
+    const int MaxSlowBucketDeferMinutes = 15;
+    DateTime nowUtc = DateTime.UtcNow;
+    bool IsBucketStarved(string feedKey, int priorityTier)
+    {
+        if (priorityTier < 2) return false;
+        DateTime due = nextCategoryCheckUtc.GetValueOrDefault(feedKey, DateTime.MinValue);
+        return due != DateTime.MinValue && (nowUtc - due) >= TimeSpan.FromMinutes(MaxSlowBucketDeferMinutes);
+    }
+
+    // Order: working urgent (0) -> starved slow/repair bucket >=15m overdue (1) -> working normal (2) -> repair/slow (3),
+    // then most-overdue first. Keeps urgent feeds strictly first while preventing normal feeds from starving slow ones.
     var orderedBuckets = preparedBuckets
-        .OrderBy(b => b.PriorityTier)
+        .OrderBy(b => b.PriorityTier == 0 ? 0 : (IsBucketStarved(b.Bucket.FeedKey, b.PriorityTier) ? 1 : b.PriorityTier + 1))
         .ThenBy(b => nextCategoryCheckUtc.GetValueOrDefault(b.Bucket.FeedKey, DateTime.MinValue))
         .ThenByDescending(b => b.Bucket.IsHotSubCategory)
         .ToList();
@@ -3700,18 +3710,26 @@ async Task CheckCategoryFirehose()
     {
         if (DateTime.Now < limiter.PausedUntil)
         {
-            return;
+            return false;
         }
 
         string feedKey = bucket.FeedKey;
+        nowUtc = DateTime.UtcNow;
         DateTime nextDueUtc = nextCategoryCheckUtc.GetValueOrDefault(feedKey, DateTime.MinValue);
-        if (DateTime.UtcNow < nextDueUtc)
+        if (nowUtc < nextDueUtc)
         {
             continue;
         }
 
-        // Leave repair/defect-only & slow-only category feeds for leftover budget when hourly usage is tight (>=85%)
-        if (priorityTier >= 2 && hourlyBudgetUtilization >= OwnerPrioritySlotPicker.TightBudgetRepairDeferThreshold)
+        // Leave repair/defect-only & slow-only category feeds for leftover budget when hourly usage is tight (>=85%),
+        // except never-polled feeds (so hot-added buckets warm up once) and feeds starved >=15 min past due.
+        bool neverPolled = nextDueUtc == DateTime.MinValue;
+        bool severelyOverdue = !neverPolled &&
+                               (nowUtc - nextDueUtc) >= TimeSpan.FromMinutes(MaxSlowBucketDeferMinutes);
+        if (priorityTier >= 2 &&
+            hourlyBudgetUtilization >= OwnerPrioritySlotPicker.TightBudgetRepairDeferThreshold &&
+            !neverPolled &&
+            !severelyOverdue)
         {
             continue;
         }
@@ -3870,7 +3888,7 @@ async Task CheckCategoryFirehose()
 
             if (catchUp.PagesFetched == 0 && catchUp.AbortedDueToPause)
             {
-                return;
+                return false;
             }
 
             totalAdsInCat = catchUp.Page1TotalAds;
@@ -3996,7 +4014,7 @@ async Task CheckCategoryFirehose()
         {
             categoryWaitSeconds[feedKey] = 21600;
             nextCategoryCheckUtc[feedKey] = DateTime.UtcNow.AddHours(6);
-            return; // Interleave 1 firehose bucket per loop turn so keyword searches are never starved
+            return true; // Counted as 1 polled firehose bucket
         }
 
         // Smart per-category timing (limit=30, normal non-DAGTOPPER ads):
@@ -4046,8 +4064,10 @@ async Task CheckCategoryFirehose()
 
         categoryWaitSeconds[feedKey] = waitSec;
         nextCategoryCheckUtc[feedKey] = DateTime.UtcNow.AddSeconds(SearchScheduler.ApplyJitter(waitSec));
-        return; // Poll at most 1 due firehose bucket per turn, interleaving 1:1 with keyword/grouped slots
+        return true; // Polled 1 due firehose bucket; caller runs up to 2 per keyword slot
     }
+
+    return false;
 }
 
 // Uncapped market price survey for auto-pricing: runs daily while a search has <15 uncapped samples,
@@ -4536,7 +4556,20 @@ Task marktplaatsLoop = Task.Run(async () =>
                 continue;
             }
 
-            await CheckCategoryFirehose();
+            // Run up to 2 due firehose buckets per keyword slot (each bucket covers 2-34 searches)
+            // while still checking 1 keyword slot afterward so direct uncovered searches never starve.
+            for (int fh = 0; fh < 2; fh++)
+            {
+                if (!await CheckCategoryFirehose())
+                {
+                    break;
+                }
+            }
+            if (DateTime.Now < limiter.PausedUntil)
+            {
+                await Task.Delay(1500);
+                continue;
+            }
             await CheckDailyUncappedSurvey();
             await CheckNextWatchedListing();
 

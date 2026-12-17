@@ -129,7 +129,7 @@ public class NonOwnerRequestTracker
 
     public int MaxRequestsPerHour { get; set; }
 
-    public NonOwnerRequestTracker(int maxRequestsPerHour = 120)
+    public NonOwnerRequestTracker(int maxRequestsPerHour = BotSettings.DefaultNonOwnerMaxRequestsPerHour)
     {
         MaxRequestsPerHour = Math.Max(1, maxRequestsPerHour);
     }
@@ -192,6 +192,7 @@ public class OwnerPrioritySlotPicker
     private int nonOwnerTurnOffset;
 
     public const double TightBudgetRepairDeferThreshold = 0.85;
+    public static readonly TimeSpan MaxDeferredSlotOverdue = TimeSpan.FromMinutes(90);
 
     // Picks the next due shared slot with 2:1 owner turn priority, per-non-owner hourly request caps,
     // and working-hardware-first priority (repairs/defect & slow run on leftover budget; deferred at >=85% hourly budget usage).
@@ -214,13 +215,17 @@ public class OwnerPrioritySlotPicker
 
         foreach (SharedKeywordSlot slot in slots)
         {
-            if (tightBudget && (slot.IsRepairOnly || slot.Slow))
+            DateTime due = getEarliestDueUtc(slot);
+            if (due > nowUtc)
             {
                 continue;
             }
 
-            DateTime due = getEarliestDueUtc(slot);
-            if (due > nowUtc)
+            // Defer repair/slow slots when hourly usage is >=85%, except never-polled slots (so hot-added
+            // searches get their initial warm-up check) and slots starved >=90m past due.
+            bool neverPolled = due == DateTime.MinValue;
+            bool severelyOverdue = !neverPolled && (nowUtc - due) >= MaxDeferredSlotOverdue;
+            if (tightBudget && (slot.IsRepairOnly || slot.Slow) && !neverPolled && !severelyOverdue)
             {
                 continue;
             }
@@ -245,19 +250,26 @@ public class OwnerPrioritySlotPicker
             return null;
         }
 
-        static int SlotPriorityRank(SharedKeywordSlot s)
+        static int SlotPriorityRank(SharedKeywordSlot s, DateTime due, DateTime now)
         {
             if (!s.IsRepairOnly && s.Urgent) return 0; // Working urgent hardware first
-            if (!s.IsRepairOnly && !s.Slow) return 1;  // Working normal hardware second
-            if (s.IsRepairOnly && s.Urgent) return 2;  // Repair urgent on leftover budget
-            if (s.IsRepairOnly && !s.Slow) return 3;   // Repair normal on leftover budget
-            return 4;                                  // Slow last
+            // Promote starved direct (uncovered) repair/slow slots right behind urgent so normal slots can't starve them forever.
+            if (!s.CoveredByFirehose && (s.IsRepairOnly || s.Slow) &&
+                due != DateTime.MinValue && (now - due) >= MaxDeferredSlotOverdue)
+            {
+                return 1;
+            }
+            if (!s.IsRepairOnly && !s.Slow) return 2;  // Working normal hardware
+            if (s.IsRepairOnly && s.Urgent) return 3;  // Repair urgent
+            if (s.IsRepairOnly && !s.Slow) return 4;   // Repair normal
+            return 5;                                  // Slow last
         }
 
-        static SharedKeywordSlot PickBestByTier(List<(SharedKeywordSlot Slot, DateTime Due)> candidates)
+        SharedKeywordSlot PickBestByTier(List<(SharedKeywordSlot Slot, DateTime Due)> candidates)
         {
             return candidates
-                .OrderBy(c => SlotPriorityRank(c.Slot))
+                .OrderBy(c => SlotPriorityRank(c.Slot, c.Due, nowUtc))
+                .ThenBy(c => c.Slot.CoveredByFirehose ? 1 : 0) // Direct uncovered searches beat firehose safety sweeps
                 .ThenBy(c => c.Due)
                 .First().Slot;
         }
@@ -475,12 +487,12 @@ public class SearchScheduler
     private const double SlowStartSeconds = 900;       // 15 min
     private const double SlowMaxSeconds = 3600;        // 60 min
     private const double NightMinSeconds = 600;        // 10 min
-    private const double FirehoseBackupMinSeconds = 3600;       // 1h safety sweep
-    private const double FirehoseBackupMaxSeconds = 7200;       // 2h safety sweep
+    private const double FirehoseBackupMinSeconds = 7200;       // 2h safety sweep (healthy bucket)
+    private const double FirehoseBackupMaxSeconds = 14400;      // 4h safety sweep (healthy bucket)
     private const double OverflowFirehoseBackupMinSeconds = 900;  // 15 min temporary safety sweep after bucket overflow
     private const double OverflowFirehoseBackupMaxSeconds = 1200; // 20 min temporary safety sweep after bucket overflow
-    private const double SlowFirehoseBackupMinSeconds = 10800;  // 3h safety sweep for slow tier
-    private const double SlowFirehoseBackupMaxSeconds = 14400;  // 4h safety sweep for slow tier
+    private const double SlowFirehoseBackupMinSeconds = 14400;  // 4h safety sweep for slow tier
+    private const double SlowFirehoseBackupMaxSeconds = 21600;  // 6h safety sweep for slow tier
 
     private const int UrgentSlotsPerNormalSlot = 2;
     private const int NormalSlotsPerSlowSlot = 5;

@@ -6,7 +6,7 @@ namespace MarktplaatsNotifier;
 public class BotSettings
 {
     public const int DefaultMaxSearchesPerNonOwner = 25;
-    public const int DefaultNonOwnerMaxRequestsPerHour = 120;
+    public const int DefaultNonOwnerMaxRequestsPerHour = 60;
     public const int DefaultNonOwnerSharedAiDailyLimit = 25;
 
     public string Language { get; set; } = "en";
@@ -34,8 +34,8 @@ public class BotSettings
     public double BudgetEuros { get; set; } = 0;
     public int MinSavingEuros { get; set; } = 40;
 
-    // Marktplaats single-lane pacing ceiling (~600 req/hr = ~6s between requests)
-    public int MarktplaatsMaxRequestsPerHour { get; set; } = 600;
+    // Marktplaats single-lane pacing ceiling (~720 req/hr = ~5s between requests; 403 auto-halving protects against blocks)
+    public int MarktplaatsMaxRequestsPerHour { get; set; } = 720;
 
     // AI photo + description grader settings (Gemini recommended: free tier + high limits)
     public bool AiEnabled { get; set; } = false;

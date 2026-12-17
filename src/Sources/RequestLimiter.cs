@@ -8,9 +8,10 @@ namespace MarktplaatsNotifier;
 //   and only steps back up slowly after >= 3 clean hours on a subsequent day, never above the configured cap.
 public class RequestLimiter
 {
-    public const int DefaultMaxRequestsPerHour = 600; // ~6s between requests
+    public const int DefaultMaxRequestsPerHour = 720; // ~5s between requests
     public const int MaxDelayMs = 120_000;            // 2 min slowest backoff
     public const int CleanHoursBeforeRecovery = 3;
+    private const int MinPostCompletionCooldownMs = 500;
 
     private readonly object statsLock = new object();
     private readonly SemaphoreSlim singleLane = new SemaphoreSlim(1, 1);
@@ -19,13 +20,14 @@ public class RequestLimiter
     private readonly Queue<DateTime> recentBonusChecks = new Queue<DateTime>();
 
     private int maxRequestsPerHour = DefaultMaxRequestsPerHour;
-    private int minDelayMs = 6000;
-    private int delayMs = 6000;
+    private int minDelayMs = 5000;
+    private int delayMs = 5000;
     private DateOnly statsDate = DateOnly.FromDateTime(DateTime.Now);
     private DateTime pausedUntilUtc = DateTime.MinValue;
     private DateTime lastBlockUtc = DateTime.MinValue;
     private DateOnly lastBlockDay = DateOnly.MinValue;
     private DateTime lastRecoveryStepUtc = DateTime.MinValue;
+    private DateTime lastRequestStartedUtc = DateTime.MinValue;
     private DateTime lastRequestCompletedUtc = DateTime.MinValue;
     private int blocksToday;
     private int blocks403Today;
@@ -163,43 +165,66 @@ public class RequestLimiter
         }
     }
 
-    // Adds ±15% jitter around DelayMs, never dropping below MinDelayMs (enforces configured req/hr cap).
-    public int NextDelayWithJitterMs()
+    // Adds centered ±15% jitter around max(DelayMs, extraMinDelayMs) so average throughput matches
+    // the configured req/hr ceiling instead of skewing +0..+15% slower, with a safe >=1s floor.
+    public int NextDelayWithJitterMs(int extraMinDelayMs = 0)
     {
         int currentDelay;
-        int floor;
         lock (statsLock)
         {
             currentDelay = delayMs;
-            floor = minDelayMs;
         }
 
-        int spread = Math.Max(1, currentDelay * 15 / 100);
+        int target = Math.Max(currentDelay, Math.Max(0, extraMinDelayMs));
+        int spread = Math.Max(1, target * 15 / 100);
         int jitter = Random.Shared.Next(-spread, spread + 1);
-        return Math.Max(floor, currentDelay + jitter);
+        return Math.Max(1000, target + jitter);
     }
 
-    // Single Marktplaats request lane: acquires exclusive access and enforces spacing since the previous request finished.
+    // Single Marktplaats request lane: acquires exclusive access (strictly 1 request in flight),
+    // paces from when the previous request started (so HTTP latency doesn't silently eat ~80 req/hr),
+    // and still keeps a short cooldown after completion if the previous request hung unusually long.
     public async Task<IDisposable> AcquireSingleLaneAsync(int extraMinDelayMs = 0, CancellationToken ct = default)
     {
         await singleLane.WaitAsync(ct);
         try
         {
+            DateTime lastStart;
             DateTime lastDone;
             lock (statsLock)
             {
+                lastStart = lastRequestStartedUtc;
                 lastDone = lastRequestCompletedUtc;
             }
 
+            DateTime nowUtc = DateTime.UtcNow;
+            TimeSpan wait = TimeSpan.Zero;
+            if (lastStart != DateTime.MinValue)
+            {
+                int gapMs = NextDelayWithJitterMs(extraMinDelayMs);
+                TimeSpan startWait = TimeSpan.FromMilliseconds(gapMs) - (nowUtc - lastStart);
+                if (startWait > wait)
+                {
+                    wait = startWait;
+                }
+            }
             if (lastDone != DateTime.MinValue)
             {
-                int gapMs = Math.Max(NextDelayWithJitterMs(), extraMinDelayMs);
-                TimeSpan elapsed = DateTime.UtcNow - lastDone;
-                TimeSpan wait = TimeSpan.FromMilliseconds(gapMs) - elapsed;
-                if (wait > TimeSpan.Zero)
+                TimeSpan doneWait = TimeSpan.FromMilliseconds(MinPostCompletionCooldownMs) - (nowUtc - lastDone);
+                if (doneWait > wait)
                 {
-                    await Task.Delay(wait, ct);
+                    wait = doneWait;
                 }
+            }
+
+            if (wait > TimeSpan.Zero)
+            {
+                await Task.Delay(wait, ct);
+            }
+
+            lock (statsLock)
+            {
+                lastRequestStartedUtc = DateTime.UtcNow;
             }
 
             return new LaneLease(this);

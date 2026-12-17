@@ -272,8 +272,8 @@ try
     SearchScheduler sched = new SearchScheduler();
     sched.Done("ddr5 32gb", foundNew: false, urgent: true, night: false, quiet: false, coveredByFirehose: true);
     int backupSec = sched.SecondsUntil("ddr5 32gb");
-    Check("SearchScheduler spaces firehose-covered searches to ~1h backup (1-2h sweep ±20% jitter)",
-        backupSec >= 2800 && backupSec <= 4400);
+    Check("SearchScheduler spaces firehose-covered searches to ~2h backup (2-4h sweep ±20% jitter)",
+        backupSec >= 5700 && backupSec <= 8700);
 
     ListingHistory hist = new ListingHistory(simDir);
     Listing dropAd = new Listing { Id = "m1001", Title = "Odyssey", SellerName = "Jan", CategoryId = 322, Price = 80 };
@@ -1373,7 +1373,7 @@ try
         slowDay == 180 && !ov5 &&
         quietNight == 480 && !ov6);
 
-    // 17.4 Alert age formatting + BotSettings defaults (AiDailyLimit=300, MarktplaatsMaxRequestsPerHour=600)
+    // 17.4 Alert age formatting + BotSettings defaults (AiDailyLimit=300, MarktplaatsMaxRequestsPerHour=720)
     DateTime refNow = new DateTime(2026, 12, 5, 16, 0, 0);
     Listing freshAd = new Listing { Title = "RTX 4070", Price = 350, PriceText = "€350", City = "Utrecht", Link = "/v/m1", MatchedSearch = "rtx 4070", PostedAt = refNow.AddSeconds(-20) };
     Listing minAd = new Listing { PostedAt = refNow.AddMinutes(-7) };
@@ -1391,7 +1391,7 @@ try
         Telegram.FormatAlertAge(noDateAd, false, refNow) == "posted: just spotted" &&
         freshBody.Contains("⏱️") &&
         defaultSettings.AiDailyLimit == 300 &&
-        defaultSettings.MarktplaatsMaxRequestsPerHour == 600);
+        defaultSettings.MarktplaatsMaxRequestsPerHour == 720);
 
     Console.WriteLine("\n=== 18. l2CategoryIds, Subcategory Drift Check, 3 Tiers, /searchstats 14d, Budget Warnings & 2h Alert Age ===");
 
@@ -1446,7 +1446,7 @@ try
         addSlowMsg.Contains("slow") &&
         loadedSlow != null && loadedSlow.Slow && !loadedSlow.Urgent && loadedSlow.Tier == "slow" &&
         slowDirectSec >= 700 && slowDirectSec <= 1150 &&
-        slowFhSec >= 8500 && slowFhSec <= 13200 &&
+        slowFhSec >= 11400 && slowFhSec <= 17400 &&
         ebaySlowWait.TotalSeconds == 180 &&
         firstPick == "urgent item" && secondPick == "normal item" && thirdPick == "slow item");
 
@@ -4118,6 +4118,63 @@ try
         straySummary.PagesFetched == 1 &&
         strayNewIds.SequenceEqual(new[] { "m9050" }) &&
         straySummary.NewWatermark == 9050);
+
+    // 28.19 Throughput & starvation fixes: centered jitter, direct-ahead-of-safety rank, >=90m slow escape hatch, 2-4h healthy safety sweep, updated defaults
+    RequestLimiter jitterLim = new RequestLimiter(600);
+    int[] jitterSamples = Enumerable.Range(0, 400).Select(_ => jitterLim.NextDelayWithJitterMs(extraMinDelayMs: 6000)).ToArray();
+    double jitterAvg = jitterSamples.Average();
+    int backoffSample = jitterLim.NextDelayWithJitterMs(extraMinDelayMs: 12000);
+    bool hasBelow6000 = jitterSamples.Any(x => x < 6000);
+    bool hasAbove6000 = jitterSamples.Any(x => x > 6000);
+    bool jitterInRange = jitterSamples.All(x => x >= 5100 && x <= 6900) && jitterAvg >= 5700 && jitterAvg <= 6300;
+    bool backoffHonored = backoffSample >= 10200 && backoffSample <= 13800;
+
+    SharedKeywordSlot directNorm = new SharedKeywordSlot("direct:ddr5 32gb|322/331", "ddr5 32gb", "322", 331, false, false, CoveredByFirehose: false, false, true, "1012AB", 350, Array.Empty<SharedSlotSubscriber>(), false);
+    SharedKeywordSlot safetyNorm = new SharedKeywordSlot("safety:rtx 3060|322/353", "rtx 3060", "322", 353, false, false, CoveredByFirehose: true, false, true, "1012AB", 200, Array.Empty<SharedSlotSubscriber>(), false);
+    SharedKeywordSlot starvedSlow = new SharedKeywordSlot("slow:b850|322", "b850", "322", 0, false, true, CoveredByFirehose: false, false, true, "1012AB", 100, Array.Empty<SharedSlotSubscriber>(), false);
+    OwnerPrioritySlotPicker tpPicker = new OwnerPrioritySlotPicker();
+    DateTime tpNow = new DateTime(2026, 12, 17, 14, 0, 0, DateTimeKind.Utc);
+    SharedKeywordSlot? directVsSafety = tpPicker.PickNextDue(
+        new[] { safetyNorm, directNorm },
+        s => s == safetyNorm ? tpNow.AddMinutes(-30) : tpNow.AddMinutes(-1),
+        utcNowOverride: tpNow,
+        budgetUtilization: 0.50);
+    SharedKeywordSlot? stillDeferredSlow = tpPicker.PickNextDue(
+        new[] { starvedSlow },
+        _ => tpNow.AddMinutes(-45),
+        utcNowOverride: tpNow,
+        budgetUtilization: 0.95);
+    SharedKeywordSlot? escapedStarvedSlow = tpPicker.PickNextDue(
+        new[] { directNorm, starvedSlow },
+        s => s == starvedSlow ? tpNow.AddMinutes(-95) : tpNow.AddMinutes(-1),
+        utcNowOverride: tpNow,
+        budgetUtilization: 0.95);
+    SharedKeywordSlot? hotAddedSlow = tpPicker.PickNextDue(
+        new[] { starvedSlow },
+        _ => DateTime.MinValue,
+        utcNowOverride: tpNow,
+        budgetUtilization: 0.95);
+    SharedKeywordSlot workUrg = new SharedKeywordSlot("urg:ps5|356/2954", "ps5", "356", 2954, true, false, CoveredByFirehose: false, false, true, "1012AB", 500, Array.Empty<SharedSlotSubscriber>(), false);
+    SharedKeywordSlot? urgStillBeatsStarved = tpPicker.PickNextDue(
+        new[] { workUrg, starvedSlow },
+        s => s == starvedSlow ? tpNow.AddMinutes(-120) : tpNow.AddMinutes(-1),
+        utcNowOverride: tpNow,
+        budgetUtilization: 0.95);
+    SearchScheduler sweepSched = new SearchScheduler();
+    sweepSched.Done("rtx 3070|322/353", foundNew: false, urgent: false, night: false, quiet: false, coveredByFirehose: true, slow: false, recentlyOverflowedBucket: false);
+    int healthySweepSec = sweepSched.SecondsUntil("rtx 3070|322/353");
+    Check("28.19 Centered jitter, direct-over-safety ranking, 90m starvation promotion (below urgent), hot-added slow warm-up, 2-4h sweeps, and 720/60 caps",
+        hasBelow6000 && hasAbove6000 && jitterInRange && backoffHonored &&
+        directVsSafety?.FetchQuery == "ddr5 32gb" &&
+        stillDeferredSlow == null &&
+        escapedStarvedSlow?.FetchQuery == "b850" &&
+        hotAddedSlow?.FetchQuery == "b850" &&
+        urgStillBeatsStarved?.FetchQuery == "ps5" &&
+        healthySweepSec >= 5700 &&
+        BotSettings.DefaultNonOwnerMaxRequestsPerHour == 60 &&
+        new NonOwnerRequestTracker().MaxRequestsPerHour == 60 &&
+        RequestLimiter.DefaultMaxRequestsPerHour == 720 &&
+        new BotSettings().MarktplaatsMaxRequestsPerHour == 720);
 
     Console.WriteLine($"\n=== RESULT: {passed} passed, {failed} failed ===");
     Environment.Exit(failed == 0 ? 0 : 1);
