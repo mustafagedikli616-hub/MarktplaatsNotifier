@@ -872,6 +872,24 @@ public static class Filters
         }
     }
 
+    // Skip non-urgent alerts when estimated profit is negative (< €0) and AI verdict is MAYBE or worse.
+    // Unknown profit (null), break-even/positive (>= €0), BUY verdicts, missing AI verdict, urgent lines, and PRICE ERROR are kept.
+    public static bool ShouldSkipNegativeProfitByAi(Listing ad, SearchRule rule, string forcedAlert = "")
+    {
+        if (rule.Urgent || string.Equals(forcedAlert, "PRICE ERROR", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (!ad.EstimatedProfit.HasValue || ad.EstimatedProfit.Value >= 0)
+        {
+            return false;
+        }
+
+        string verdict = (ad.AiVerdict ?? "").Trim().ToUpperInvariant();
+        return verdict is "MAYBE" or "SKIP";
+    }
+
     private static void AppendReasonNote(Listing ad, string note)
     {
         if (string.IsNullOrWhiteSpace(note)) return;

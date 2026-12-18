@@ -3036,6 +3036,13 @@ async Task<bool> TrySend(
             {
                 return Skip($"AI SKIP: {ad.AiReason}", "other", $"Skipped (AI: {ad.AiReason}): {ad.Title}");
             }
+
+            if (Filters.ShouldSkipNegativeProfitByAi(ad, rule, forcedAlert))
+            {
+                string profitText = FlipTracker.FormatSignedEuro(ad.EstimatedProfit!.Value);
+                return Skip($"Negative est. profit ({profitText}) + AI {ad.AiVerdict}", "other",
+                    $"Skipped (negative est. profit {profitText}, AI {ad.AiVerdict}): {ad.Title}");
+            }
         }
         else if (aiLimitNote != "")
         {

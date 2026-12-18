@@ -4176,6 +4176,111 @@ try
         RequestLimiter.DefaultMaxRequestsPerHour == 720 &&
         new BotSettings().MarktplaatsMaxRequestsPerHour == 720);
 
+    // 28.20 Gemini 503 retry: retries once after delay on 503 ServiceUnavailable (503->200 succeeds, 503->503 stops at 2, 429/400 do not retry)
+    string geminiOkPayload = """{"candidates":[{"content":{"parts":[{"text":"{\"match\":true,\"verdict\":\"BUY\",\"reason\":\"Great deal\",\"resale\":350,\"max_bid\":250}"}]}}]}""";
+    int g503RecoverCalls = 0;
+    using HttpClient g503RecoverClient = new HttpClient(new MockHandler(req =>
+    {
+        g503RecoverCalls++;
+        if (g503RecoverCalls == 1)
+        {
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.ServiceUnavailable));
+        }
+        return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StringContent(geminiOkPayload, System.Text.Encoding.UTF8, "application/json")
+        });
+    }));
+    string gDir1 = Path.Combine(simDir, "gem_503_ok");
+    Directory.CreateDirectory(gDir1);
+    AiGrader gGrader1 = new AiGrader(new HttpClient(), gDir1, aiClientOverride: g503RecoverClient, gemini503RetryDelayMs: 5);
+    gGrader1.SaveApiKey("gemini-test-key");
+    BotSettings gSettings = new BotSettings { AiEnabled = true, AiProvider = "gemini", AiModel = "gemini-3.5-flash-lite", AiDailyLimit = 100 };
+    SearchRule gRule = new SearchRule { Query = "thinkpad", MaxPrice = 250, Category = "322", SubCategory = 339 };
+    var (gResOk, _) = await gGrader1.GradeWithStatusAsync(
+        new Listing { Id = "m-g1", Title = "ThinkPad T14", Price = 150 }, gRule, gSettings, priority: AiPriority.High);
+
+    int g503FailCalls = 0;
+    using HttpClient g503FailClient = new HttpClient(new MockHandler(_ =>
+    {
+        g503FailCalls++;
+        return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.ServiceUnavailable));
+    }));
+    string gDir2 = Path.Combine(simDir, "gem_503_fail");
+    Directory.CreateDirectory(gDir2);
+    AiGrader gGrader2 = new AiGrader(new HttpClient(), gDir2, aiClientOverride: g503FailClient, gemini503RetryDelayMs: 5);
+    gGrader2.SaveApiKey("gemini-test-key");
+    var (gResFail, _) = await gGrader2.GradeWithStatusAsync(
+        new Listing { Id = "m-g2", Title = "ThinkPad T14", Price = 150 }, gRule, gSettings, priority: AiPriority.High);
+
+    int g429Calls = 0;
+    using HttpClient g429Client = new HttpClient(new MockHandler(_ =>
+    {
+        g429Calls++;
+        return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.TooManyRequests));
+    }));
+    string gDir3 = Path.Combine(simDir, "gem_429");
+    Directory.CreateDirectory(gDir3);
+    AiGrader gGrader3 = new AiGrader(new HttpClient(), gDir3, aiClientOverride: g429Client, gemini503RetryDelayMs: 5);
+    gGrader3.SaveApiKey("gemini-test-key");
+    var (gRes429, _) = await gGrader3.GradeWithStatusAsync(
+        new Listing { Id = "m-g3", Title = "ThinkPad T14", Price = 150 }, gRule, gSettings, priority: AiPriority.High);
+
+    int defaultGeminiDelay = AiGrader.DefaultGemini503RetryDelayMs;
+    Check("28.20 Gemini 503 retry: 503->200 succeeds in 2 attempts (1 counted call), 503->503 stops after 2 (0 counted), 429 does not retry, default delay is 3-5s",
+        defaultGeminiDelay >= 3000 && defaultGeminiDelay <= 5000 &&
+        g503RecoverCalls == 2 && gResOk?.Verdict == "BUY" && gGrader1.CallsToday == 1 &&
+        g503FailCalls == 2 && gResFail == null && gGrader2.CallsToday == 0 &&
+        g429Calls == 1 && gRes429 == null && gGrader3.CallsToday == 0);
+
+    // 28.21 Negative est. profit + AI MAYBE/SKIP filter (item 16) + text-known laptop age skip & slanted key (item 14)
+    SearchRule normPcRule = new SearchRule { Query = "pc moet weg", MaxPrice = 400, Urgent = false };
+    SearchRule urgPcRule = new SearchRule { Query = "pc moet weg", MaxPrice = 400, Urgent = true };
+    Listing negMaybe = new Listing { Title = "HP ProDesk", Price = 250, EstimatedProfit = -134, AiVerdict = "MAYBE" };
+    Listing negSkip = new Listing { Title = "HP ProDesk", Price = 250, EstimatedProfit = -134, AiVerdict = "SKIP" };
+    Listing negBuy = new Listing { Title = "HP ProDesk", Price = 250, EstimatedProfit = -10, AiVerdict = "BUY" };
+    Listing zeroMaybe = new Listing { Title = "HP ProDesk", Price = 150, EstimatedProfit = 0, AiVerdict = "MAYBE" };
+    Listing posMaybe = new Listing { Title = "HP ProDesk", Price = 120, EstimatedProfit = 25, AiVerdict = "MAYBE" };
+    Listing nullProfitMaybe = new Listing { Title = "HP ProDesk", Price = 200, EstimatedProfit = null, AiVerdict = "MAYBE" };
+    Listing negNoAi = new Listing { Title = "HP ProDesk", Price = 250, EstimatedProfit = -134, AiVerdict = "" };
+
+    AiGrader kbAgeGrader = new AiGrader(new HttpClient(), Path.Combine(simDir, "kb_age_skip"));
+    int kbAgeCalls = 0;
+    var (knownGenEra, _) = await kbAgeGrader.DetectLaptopKeyboardEraAsync(
+        new Listing { Id = "m-age-1", Title = "Lenovo ThinkPad T14 i5-1145G7 16GB", CategoryId = 339 },
+        winLaptopRule, new BotSettings { AiEnabled = true, KeyboardEraDailyLimit = 10 },
+        providerOverride: (_, _) => { kbAgeCalls++; return Task.FromResult("""{"keyboard_key":"win11"}"""); });
+    var (knownTitleYearEra, _) = await kbAgeGrader.DetectLaptopKeyboardEraAsync(
+        new Listing { Id = "m-age-2", Title = "Dell Latitude 5420 (2022)", CategoryId = 339 },
+        winLaptopRule, new BotSettings { AiEnabled = true, KeyboardEraDailyLimit = 10 },
+        providerOverride: (_, _) => { kbAgeCalls++; return Task.FromResult("""{"keyboard_key":"win11"}"""); });
+    var (knownModelYearEra, _) = await kbAgeGrader.DetectLaptopKeyboardEraAsync(
+        new Listing { Id = "m-age-2b", Title = "Dell Latitude 5420", Description = "Bouwjaar: 2021, nette staat", CategoryId = 339 },
+        winLaptopRule, new BotSettings { AiEnabled = true, KeyboardEraDailyLimit = 10 },
+        providerOverride: (_, _) => { kbAgeCalls++; return Task.FromResult("""{"keyboard_key":"win11"}"""); });
+    var (knownRyzenEra, _) = await kbAgeGrader.DetectLaptopKeyboardEraAsync(
+        new Listing { Id = "m-age-3", Title = "HP EliteBook 845 Ryzen 5 5650U", CategoryId = 339 },
+        winLaptopRule, new BotSettings { AiEnabled = true, KeyboardEraDailyLimit = 10 },
+        providerOverride: (_, _) => { kbAgeCalls++; return Task.FromResult("""{"keyboard_key":"win11"}"""); });
+    // Purchase/repair years in the description must NOT skip the keyboard photo check
+    var (boughtYearEra, _) = await kbAgeGrader.DetectLaptopKeyboardEraAsync(
+        new Listing { Id = "m-age-4", Title = "Lenovo ThinkPad T14 i5", Description = "Gekocht in 2023, accu vervangen 2024", CategoryId = 339 },
+        winLaptopRule, new BotSettings { AiEnabled = true, KeyboardEraDailyLimit = 10 },
+        providerOverride: (_, _) => { kbAgeCalls++; return Task.FromResult("""{"keyboard_key":"slanted"}"""); });
+
+    Check("28.21 Negative est. profit skips non-urgent MAYBE/SKIP (keeps BUY, urgent, >=0, null, empty AI, PRICE ERROR) and text-known laptop age skips keyboard image call without skipping purchase/repair years",
+        Filters.ShouldSkipNegativeProfitByAi(negMaybe, normPcRule) &&
+        Filters.ShouldSkipNegativeProfitByAi(negSkip, normPcRule) &&
+        !Filters.ShouldSkipNegativeProfitByAi(negBuy, normPcRule) &&
+        !Filters.ShouldSkipNegativeProfitByAi(negMaybe, urgPcRule) &&
+        !Filters.ShouldSkipNegativeProfitByAi(negMaybe, normPcRule, "PRICE ERROR") &&
+        !Filters.ShouldSkipNegativeProfitByAi(zeroMaybe, normPcRule) &&
+        !Filters.ShouldSkipNegativeProfitByAi(posMaybe, normPcRule) &&
+        !Filters.ShouldSkipNegativeProfitByAi(nullProfitMaybe, normPcRule) &&
+        !Filters.ShouldSkipNegativeProfitByAi(negNoAi, normPcRule) &&
+        knownGenEra == "" && knownTitleYearEra == "" && knownModelYearEra == "" && knownRyzenEra == "" &&
+        boughtYearEra == "mid" && kbAgeCalls == 1 && kbAgeGrader.KeyboardEraChecksToday == 1);
+
     Console.WriteLine($"\n=== RESULT: {passed} passed, {failed} failed ===");
     Environment.Exit(failed == 0 ? 0 : 1);
 }

@@ -1,6 +1,8 @@
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace MarktplaatsNotifier;
 
@@ -52,9 +54,27 @@ public class AiGrader
     };
 
     private const int MaxPhotosToSend = 2;
+    private const int MaxKeyboardPhotosToSend = 3;
     private const int MaxImageBytes = 2 * 1024 * 1024;
+    public const int DefaultGemini503RetryDelayMs = 4000;
     private const double PriceDropRegradeThreshold = 0.15;
     private static readonly TimeSpan RepostCacheTtl = TimeSpan.FromDays(7);
+
+    private static readonly Regex KnownLaptopCpuGenRegex = new Regex(
+        @"\b(?:core\s*)?i[3579][\s\-]?(?:1[0-4]\d{2,3}|[2-9]\d{3}|[3-9]\d{2})(?:[a-z]{1,2}\d?)?\b|" +
+        @"\b(?:core\s*)?ultra\s*[3579]\b|" +
+        @"\bryzen\s*(?:[3579]\s+)?(?:[2-9]\d{3}[a-z]{0,2}|ai\s*(?:[579]\s+)?(?:hx\s*)?\d{3})\b|" +
+        @"\b(?:[1-9]|1[0-5])(?:st|nd|rd|th|de|e)\s*gen(?:eratie|eration)?\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex TitleYearRegex = new Regex(
+        @"\b20(?:1\d|2[0-9])\b",
+        RegexOptions.Compiled);
+
+    private static readonly Regex DescriptionModelYearRegex = new Regex(
+        @"\b(?:bouwjaar|model(?:jaar)?|jaargang|jaartal|release(?:d|jaar)?|year)\s*[:\-]?\s*20(?:1\d|2[0-9])\b|" +
+        @"\b20(?:1\d|2[0-9])\s+(?:model|edition|editie|versie|version|release)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly string[] LowPriorityMaybeQueries =
     {
@@ -63,6 +83,7 @@ public class AiGrader
 
     private readonly HttpClient aiClient;
     private readonly HttpClient imageClient;
+    private readonly int gemini503RetryDelayMs;
     private readonly string keyFilePath;
     private readonly object keyFileLock = new object();
     private readonly object cacheLock = new object();
@@ -113,10 +134,15 @@ public class AiGrader
         }
     }
 
-    public AiGrader(HttpClient imageClient, string? dataDir = null)
+    public AiGrader(
+        HttpClient imageClient,
+        string? dataDir = null,
+        HttpClient? aiClientOverride = null,
+        int gemini503RetryDelayMs = DefaultGemini503RetryDelayMs)
     {
         this.imageClient = imageClient;
-        aiClient = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+        aiClient = aiClientOverride ?? new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+        this.gemini503RetryDelayMs = Math.Max(0, gemini503RetryDelayMs);
         string dir = dataDir ?? AppFiles.DataDirectory;
         keyFilePath = Path.Combine(dir, "ai_key.txt");
     }
@@ -725,6 +751,20 @@ public class AiGrader
         return true;
     }
 
+    // Returns true when the CPU generation is stated in title/description, a 4-digit year appears in the title,
+    // or a 4-digit year appears next to an explicit model/build-year keyword in the description
+    // (ignores unrelated description years like "gekocht in 2023" or "accu vervangen 2024").
+    public static bool HasKnownLaptopAgeInText(Listing ad)
+    {
+        string title = (ad.Title ?? "").Trim();
+        string desc = (ad.Description ?? "").Trim();
+        if (title.Length > 0 && (KnownLaptopCpuGenRegex.IsMatch(title) || TitleYearRegex.IsMatch(title)))
+        {
+            return true;
+        }
+        return desc.Length > 0 && (KnownLaptopCpuGenRegex.IsMatch(desc) || DescriptionModelYearRegex.IsMatch(desc));
+    }
+
     // Maps observed Windows/Copilot key styling to a laptop era ("new" | "mid" | "old" | "unknown").
     // Win11 flat 4-square key or dedicated Copilot key => era="new".
     public static (string Era, string Cue) ClassifyKeyboardKeyToEra(string rawKey)
@@ -755,6 +795,7 @@ public class AiGrader
             k.Contains("win8", StringComparison.Ordinal) ||
             k.Contains("windows 8", StringComparison.Ordinal) ||
             k.Contains("angled", StringComparison.Ordinal) ||
+            k.Contains("slanted", StringComparison.Ordinal) ||
             k.Contains("perspective", StringComparison.Ordinal))
         {
             return ("mid", "Win10 key");
@@ -903,7 +944,7 @@ public class AiGrader
         DateTime? localNowOverride = null,
         Func<string, List<(string MimeType, string Base64)>, Task<string>>? providerOverride = null)
     {
-        if (!IsWindowsLaptopCandidate(ad, rule))
+        if (!IsWindowsLaptopCandidate(ad, rule) || HasKnownLaptopAgeInText(ad))
         {
             return ("", "");
         }
@@ -955,7 +996,7 @@ public class AiGrader
         {
             List<(string MimeType, string Base64)> images = providerOverride != null
                 ? new List<(string, string)>()
-                : await DownloadPhotosAsync(ad);
+                : await DownloadPhotosAsync(ad, MaxKeyboardPhotosToSend);
             if (providerOverride == null && images.Count == 0)
             {
                 return ("", "");
@@ -1038,14 +1079,14 @@ public class AiGrader
         };
     }
 
-    private async Task<List<(string MimeType, string Base64)>> DownloadPhotosAsync(Listing ad)
+    private async Task<List<(string MimeType, string Base64)>> DownloadPhotosAsync(Listing ad, int maxPhotos = MaxPhotosToSend)
     {
         List<(string MimeType, string Base64)> results = new List<(string, string)>();
         List<string> urls = ad.PhotoUrls.Count > 0
             ? ad.PhotoUrls
             : (ad.Photo != "" ? new List<string> { ad.Photo } : new List<string>());
 
-        foreach (string url in urls.Take(MaxPhotosToSend))
+        foreach (string url in urls.Take(Math.Max(1, maxPhotos)))
         {
             try
             {
@@ -1138,7 +1179,7 @@ public class AiGrader
 
         bool isWinLaptop = IsWindowsLaptopCandidate(ad, rule);
         string keyboardInstruction = isWinLaptop
-            ? "If any photo clearly shows the laptop keyboard's bottom row, identify the Windows/Copilot key icon and set \"keyboard_key\" to \"copilot\" (dedicated Copilot key), \"win11\" (flat 4-square Windows 11 grid), \"win10\" (angled perspective Windows 8/10 panes), \"win7\" (older wavy/round logo), or \"none\".\n"
+            ? "If any photo clearly shows the laptop keyboard's bottom row, identify the Windows/Copilot key icon and set \"keyboard_key\" to \"copilot\" (dedicated Copilot key), \"win11\" (flat 4-square Windows 11 grid), \"win10\" (slanted/angled Windows 8/10 panes), \"win7\" (older wavy/round logo), or \"none\". When the text omits the CPU generation/year and a photo shows a flat square Win11 or Copilot key (2021+), treat it as satisfying an '8th gen or newer' requirement.\n"
             : "";
         string keyboardSchema = isWinLaptop ? ",\"keyboard_key\":\"copilot|win11|win10|win7|none\"" : "";
 
@@ -1186,16 +1227,41 @@ public class AiGrader
             generationConfig = new { temperature = 0.2, responseMimeType = "application/json" }
         };
 
+        string payloadJson = JsonSerializer.Serialize(payload);
         string url =
             $"https://generativelanguage.googleapis.com/v1beta/models/{Uri.EscapeDataString(model)}:generateContent";
 
-        using HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Post, url);
-        req.Headers.Add("x-goog-api-key", apiKey);
-        req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
-        using HttpResponseMessage response = await aiClient.SendAsync(req);
-        response.EnsureSuccessStatusCode();
+        HttpResponseMessage? response = null;
+        string json;
+        try
+        {
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                using HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Post, url);
+                req.Headers.Add("x-goog-api-key", apiKey);
+                req.Content = new StringContent(payloadJson, Encoding.UTF8, "application/json");
+                response = await aiClient.SendAsync(req);
+                if (response.StatusCode == HttpStatusCode.ServiceUnavailable && attempt == 0)
+                {
+                    response.Dispose();
+                    response = null;
+                    BotLog.WriteConsoleOnly($"Gemini returned 503 ServiceUnavailable — retrying once in {gemini503RetryDelayMs} ms.");
+                    if (gemini503RetryDelayMs > 0)
+                    {
+                        await Task.Delay(gemini503RetryDelayMs);
+                    }
+                    continue;
+                }
+                break;
+            }
 
-        string json = await response.Content.ReadAsStringAsync();
+            response!.EnsureSuccessStatusCode();
+            json = await response.Content.ReadAsStringAsync();
+        }
+        finally
+        {
+            response?.Dispose();
+        }
         using JsonDocument doc = JsonDocument.Parse(json);
         if (!doc.RootElement.TryGetProperty("candidates", out JsonElement candidates) ||
             candidates.ValueKind != JsonValueKind.Array || candidates.GetArrayLength() == 0)
