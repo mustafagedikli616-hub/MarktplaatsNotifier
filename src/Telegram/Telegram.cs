@@ -398,6 +398,11 @@ public class Telegram : IAlertNotifier, ICommandTransport
     // - Ungraded/unknown products (DealGrade.None): loud during daytime, silent at night unless alert header is set.
     public static bool ShouldSendSilently(Listing ad, bool night, string alert)
     {
+        if (!string.IsNullOrEmpty(ad.FarPickupNotice))
+        {
+            return true;
+        }
+
         if (ad.AiVerdict.Equals("MAYBE", StringComparison.OrdinalIgnoreCase) ||
             ad.AiVerdict.Equals("SKIP", StringComparison.OrdinalIgnoreCase))
         {
@@ -588,6 +593,14 @@ public class Telegram : IAlertNotifier, ICommandTransport
                 : "🔁 <b>pushed up</b> (older listing)\n");
         }
 
+        if (!string.IsNullOrEmpty(ad.FarPickupNotice))
+        {
+            string notice = ad.FarPickupNotice.StartsWith("📦 ", StringComparison.Ordinal)
+                ? $"📦 {Encode(ad.FarPickupNotice.Substring("📦 ".Length))}"
+                : Encode(ad.FarPickupNotice);
+            sb.Append($"<b>{notice}</b>\n");
+        }
+
         if (ad.OverBudget && ad.UserBudget > 0)
         {
             sb.Append($"💸 <b>Over budget</b> (budget: {Listing.FormatEuro(ad.UserBudget)})\n");
@@ -616,10 +629,11 @@ public class Telegram : IAlertNotifier, ICommandTransport
                 : $"🖼️ <b>Stock/catalog photo{stockDetail}</b> — ask for real photos\n");
         }
 
+        bool reliableTypical = Filters.HasReliableLaptopTypical(ad);
         if (ad.DealGrade != DealGrade.None)
         {
             string gradeBadge = DealGrader.FormatGradeBadge(ad.DealGrade, dutch);
-            if (ad.DealGrade is DealGrade.Steal or DealGrade.Bargain or DealGrade.Good && ad.CatalogNormalPrice > 0)
+            if (reliableTypical && ad.DealGrade is DealGrade.Steal or DealGrade.Bargain or DealGrade.Good && ad.CatalogNormalPrice > 0)
             {
                 int pctDisplay = (int)Math.Round(ad.DealPctUnder);
                 string prodTag = ad.CatalogProductName != "" ? $"{Encode(ad.CatalogProductName)} " : "";
@@ -633,11 +647,11 @@ public class Telegram : IAlertNotifier, ICommandTransport
             }
             else if (ad.DealGrade == DealGrade.Bidding)
             {
-                string normTag = ad.CatalogNormalPrice > 0 ? $" · normal {Listing.FormatEuro(ad.CatalogNormalPrice)}" : "";
+                string normTag = reliableTypical && ad.CatalogNormalPrice > 0 ? $" · normal {Listing.FormatEuro(ad.CatalogNormalPrice)}" : "";
                 sb.Append($"<b>{gradeBadge}</b>{normTag}\n");
             }
         }
-        else if (ad.Price > 0 && ad.TypicalPrice > 0 && !ad.IsAuction && !ad.IsStockPhoto && !ad.UsedFallbackParse && !ad.LikelyBusiness &&
+        else if (reliableTypical && ad.Price > 0 && ad.TypicalPrice > 0 && !ad.IsAuction && !ad.IsStockPhoto && !ad.UsedFallbackParse && !ad.LikelyBusiness &&
             ad.SellerType != "TRADER" && !Filters.IsRiskyNewAccount(ad) && !ad.CrossSellerRepost &&
             !isCheckSellerAlert && !Filters.IsTooGoodToBeTrue(ad))
         {
@@ -724,7 +738,7 @@ public class Telegram : IAlertNotifier, ICommandTransport
                 sb.Append($"🎯 Max buy {Listing.FormatEuro(ad.ComputedMaxBuy)}\n");
             }
         }
-        else if (ad.TypicalPrice > 0)
+        else if (reliableTypical && ad.TypicalPrice > 0)
         {
             int difference = (int)Math.Round((ad.Price - ad.TypicalPrice) / ad.TypicalPrice * 100);
             string compared = difference <= 0 ? $"{-difference}% under" : $"{difference}% over";

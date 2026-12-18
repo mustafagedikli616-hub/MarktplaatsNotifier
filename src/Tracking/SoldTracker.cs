@@ -492,8 +492,21 @@ public class SoldTracker
     }
 
     // Returns a liquidity cue for alerts based on how quickly similar listings disappear ("Fast mover" vs "Slow mover").
-    public string GetLiquidityNote(string searchKey, int categoryId, int historySampleCount, int days = 30)
+    // When variantKey is supplied (or strictVariant is true), restricts stats strictly to the matching variant bucket
+    // and returns empty for unknown/ambiguous strict variants.
+    public string GetLiquidityNote(
+        string searchKey,
+        int categoryId,
+        int historySampleCount,
+        int days = 30,
+        string? variantKey = null,
+        bool strictVariant = false)
     {
+        if (strictVariant && (string.IsNullOrEmpty(variantKey) || VariantClassifier.IsAmbiguousKey(variantKey)))
+        {
+            return "";
+        }
+
         string baseQuery = searchKey.Contains('|')
             ? searchKey.Substring(0, searchKey.IndexOf('|'))
             : searchKey;
@@ -515,6 +528,12 @@ public class SoldTracker
                     : rec.SearchKey;
                 if (!rec.SearchKey.Equals(searchKey, StringComparison.OrdinalIgnoreCase) &&
                     !recBase.Equals(baseQuery, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (!string.IsNullOrEmpty(variantKey) &&
+                    !rec.VariantKey.Equals(variantKey, StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }

@@ -27,6 +27,7 @@ public sealed record CatalogPriceResolution(
 public class ProductCatalog
 {
     public const int DefaultMinLiveSamples = 5;
+    public const int MinLaptopLiveSamples = 8;
 
     private readonly object syncLock = new object();
     private readonly Dictionary<string, CatalogEntry> entries =
@@ -158,12 +159,16 @@ public class ProductCatalog
 
         DateTime latestUpdated = latestSold > latestHist ? latestSold : latestHist;
 
+        int effectiveMinSamples = variantKey.StartsWith("laptop-", StringComparison.OrdinalIgnoreCase)
+            ? Math.Max(minLiveSamples, MinLaptopLiveSamples)
+            : minLiveSamples;
+
         // 1. Prefer uncapped history + sold prices (immune to capped-search downward drift)
         List<double> primaryLive = new List<double>(soldPrices.Count + uncappedHist.Count);
         primaryLive.AddRange(soldPrices);
         primaryLive.AddRange(uncappedHist);
 
-        if (primaryLive.Count >= minLiveSamples)
+        if (primaryLive.Count >= effectiveMinSamples)
         {
             var (med, min, max) = ComputeTrimmedStats(primaryLive);
             string src = soldPrices.Count > 0 && uncappedHist.Count > 0
@@ -187,7 +192,7 @@ public class ProductCatalog
         combinedAll.AddRange(soldPrices);
         combinedAll.AddRange(allHist);
 
-        if (entry == null && combinedAll.Count >= minLiveSamples)
+        if (entry == null && combinedAll.Count >= effectiveMinSamples)
         {
             var (med, min, max) = ComputeTrimmedStats(combinedAll);
             return new CatalogPriceResolution(
@@ -423,6 +428,8 @@ public class ProductCatalog
         Add("cpu-intel-13700k", "Core i7-13700K", 240, 340, "cpu");
         Add("cpu-intel-14700kf", "Core i7-14700KF", 260, 330, "cpu");
         Add("cpu-intel-14700k", "Core i7-14700K", 280, 350, "cpu");
+        Add("cpu-intel-14900kf", "Core i9-14900KF", 320, 400, "cpu");
+        Add("cpu-intel-14900k", "Core i9-14900K", 340, 420, "cpu");
         Add("cpu-intel-ultra-235", "Core Ultra 5 235", 150, 220, "cpu");
         Add("cpu-intel-ultra-235t", "Core Ultra 5 235T", 120, 200, "cpu");
         Add("cpu-intel-ultra-245", "Core Ultra 5 245", 140, 210, "cpu");

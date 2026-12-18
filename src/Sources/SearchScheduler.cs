@@ -971,6 +971,26 @@ public class SearchScheduler
             .ToList();
     }
 
+    // Returns the API min_price floor (in euros) to request when polling a firehose bucket.
+    // Normally a #hi bucket polls from MinRulePriceEuros upward because its low-band sibling
+    // matches #hi rules on ads strictly below that floor. When no healthy (non-blind) low-band
+    // sibling exists (fewer than 2 cheap rules or the low bucket is blind), drop the floor to 0
+    // so #hi rules never miss cheaper ads below the floor.
+    public static int GetEffectiveBucketMinPriceEuros(
+        FirehoseBucket bucket,
+        IReadOnlySet<string>? healthyFeedKeys)
+    {
+        if (!bucket.IsHighBand)
+        {
+            return 0;
+        }
+
+        string lowFeedKey = $"{bucket.L1Category}/{bucket.L2SubCategory}";
+        return healthyFeedKeys != null && healthyFeedKeys.Contains(lowFeedKey)
+            ? bucket.MinRulePriceEuros
+            : 0;
+    }
+
     // Single source of truth for healthy (non-blind) firehose buckets including each bucket's price-band cap.
     public static Dictionary<string, FirehoseBucket> GetCoveredBuckets(
         IEnumerable<SearchRule> allRules,

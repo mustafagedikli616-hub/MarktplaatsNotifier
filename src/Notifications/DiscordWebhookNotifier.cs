@@ -291,6 +291,11 @@ public sealed class DiscordWebhookNotifier : IAlertNotifier
                 : "🔁 **pushed up** (older listing)\n");
         }
 
+        if (!string.IsNullOrEmpty(ad.FarPickupNotice))
+        {
+            sb.Append($"**{ad.FarPickupNotice}**\n");
+        }
+
         if (ad.OverBudget && ad.UserBudget > 0)
         {
             sb.Append($"💸 **Over budget** (budget: {Listing.FormatEuro(ad.UserBudget)})\n");
@@ -319,10 +324,11 @@ public sealed class DiscordWebhookNotifier : IAlertNotifier
                 : $"🖼️ **Stock/catalog photo{stockDetail}** — ask for real photos\n");
         }
 
+        bool reliableTypical = Filters.HasReliableLaptopTypical(ad);
         if (ad.DealGrade != DealGrade.None)
         {
             string gradeBadge = DealGrader.FormatGradeBadge(ad.DealGrade, dutch);
-            if (ad.DealGrade is DealGrade.Steal or DealGrade.Bargain or DealGrade.Good && ad.CatalogNormalPrice > 0)
+            if (reliableTypical && ad.DealGrade is DealGrade.Steal or DealGrade.Bargain or DealGrade.Good && ad.CatalogNormalPrice > 0)
             {
                 int pctDisplay = (int)Math.Round(ad.DealPctUnder);
                 string prodTag = ad.CatalogProductName != "" ? $"{ad.CatalogProductName} " : "";
@@ -336,11 +342,11 @@ public sealed class DiscordWebhookNotifier : IAlertNotifier
             }
             else if (ad.DealGrade == DealGrade.Bidding)
             {
-                string normTag = ad.CatalogNormalPrice > 0 ? $" · normal {Listing.FormatEuro(ad.CatalogNormalPrice)}" : "";
+                string normTag = reliableTypical && ad.CatalogNormalPrice > 0 ? $" · normal {Listing.FormatEuro(ad.CatalogNormalPrice)}" : "";
                 sb.Append($"**{gradeBadge}**{normTag}\n");
             }
         }
-        else if (ad.Price > 0 && ad.TypicalPrice > 0 && !ad.IsAuction && !ad.IsStockPhoto && !ad.UsedFallbackParse && !ad.LikelyBusiness &&
+        else if (reliableTypical && ad.Price > 0 && ad.TypicalPrice > 0 && !ad.IsAuction && !ad.IsStockPhoto && !ad.UsedFallbackParse && !ad.LikelyBusiness &&
                  ad.SellerType != "TRADER" && !Filters.IsRiskyNewAccount(ad) && !ad.CrossSellerRepost &&
                  !isCheckSellerAlert && !Filters.IsTooGoodToBeTrue(ad))
         {
@@ -379,7 +385,7 @@ public sealed class DiscordWebhookNotifier : IAlertNotifier
                 sb.Append($"🎯 Max buy {Listing.FormatEuro(ad.ComputedMaxBuy)}\n");
             }
         }
-        else if (ad.TypicalPrice > 0)
+        else if (reliableTypical && ad.TypicalPrice > 0)
         {
             int difference = (int)Math.Round((ad.Price - ad.TypicalPrice) / ad.TypicalPrice * 100);
             string compared = difference <= 0 ? $"{-difference}% under" : $"{difference}% over";

@@ -173,6 +173,98 @@ public static class VariantClassifier
         @"\b([24])\s*[x×]\s*(4|8|16|24|32|48|64)\s*gb\b",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
+    private static readonly string[] LaptopAccessoryTerms =
+    {
+        "oplader", "lader", "adapter", "accu", "batterij", "battery", "charger",
+        "tas", "laptoptas", "sleeve", "hoes", "cover", "dock", "docking", "dockingstation",
+        "scherm", "beeldscherm", "display", "paneel", "lcd", "toetsenbord", "keyboard",
+        "moederbord", "mainboard", "scharnier", "scharnieren", "hinge", "ventilator", "fan",
+        "koelpad", "standaard", "stand", "lege doos", "alleen doos", "doos zonder"
+    };
+
+    private static readonly string[] LaptopPartTitlePhrases =
+    {
+        "laptop ram", "laptop geheugen", "laptop-geheugen", "notebook ram", "notebook geheugen",
+        "sodimm", "so-dimm", "laptop ssd", "laptop hdd", "laptop accu", "laptop batterij",
+        "laptop lader", "laptop oplader", "laptop adapter", "laptop scherm", "laptop tas",
+        "laptoptas", "laptop sleeve", "laptop hoes", "laptop standaard", "laptop koeler",
+        "laptop ventilator", "laptop toetsenbord", "laptop moederbord", "laptop onderdeel",
+        "laptop onderdelen"
+    };
+
+    private static readonly string[] LaptopBrandOrModelMarkers =
+    {
+        "thinkpad", "latitude", "elitebook", "probook", "zbook", "chromebook",
+        "ideapad", "zenbook", "vivobook", "inspiron", "vostro",
+        "envy", "spectre", "zephyrus",
+        "aspire", "swift", "travelmate", "extensa", "lifebook", "dynabook",
+        "portege", "tecra", "surface laptop", "surface book"
+    };
+
+    private static readonly string[] LaptopGamingMarkers =
+    {
+        "gaming", "legion", "zephyrus", "omen", "victus", "tuf gaming",
+        "nitro", "predator", "alienware", "razer blade", "katana", "stealth", "rog"
+    };
+
+    private static readonly Regex LaptopXpsRegex = new Regex(
+        @"\bxps\s*(?:13|14|15|16|17|9\d{3})\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex LaptopBudgetScreenRegex = new Regex(
+        @"\b11[.,]6\s*(?:""|''|inch)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex LaptopLatitude3Regex = new Regex(
+        @"\blatitude\s*e?3\d{3}\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex LaptopLatitude57Regex = new Regex(
+        @"\blatitude\s*e?[579]\d{3}\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex LaptopThinkPadTxRegex = new Regex(
+        @"\bthinkpad\s*(?:[txp]\d{2,3}[a-z]?|x1|carbon|nano|titanium)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex LaptopThinkPadElRegex = new Regex(
+        @"\bthinkpad\s*[el]\d{2,3}[a-z]?\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex LaptopLowEndCpuRegex = new Regex(
+        @"\b(?:celeron|pentium|atom|intel\s+n(?:9[57]|100|150|200|30[05]|[3456]\d{3})|processor\s+n(?:9[57]|100|150|200)|n(?:30[56]0|31[56]0|3350|3450|40[02]0|41[02]0|4200|4500|50[03]0|5100|6000))\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex LaptopRyzenCpuRegex = new Regex(
+        @"\bryzen\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex LaptopCoreI5I7Regex = new Regex(
+        @"\b(?:core\s*)?(?:i[579]|ultra\s*[579])\b|\bcore\s+[579]\s+\d{3}[uhp]\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex LaptopCoreI3Regex = new Regex(
+        @"\b(?:core\s*)?(?:i3|ultra\s*3)\b|\bcore\s+3\s+\d{3}[uhp]\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex LaptopDiscreteGpuRegex = new Regex(
+        @"\b(?:rtx|gtx)\s*\d{4}\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    public static bool HasLowEndLaptopCpu(string? title, string? description = "")
+    {
+        string tLower = (title ?? "").ToLowerInvariant();
+        if (tLower != "" && FindUnnegatedMatch(tLower, LaptopLowEndCpuRegex) != null)
+        {
+            return true;
+        }
+
+        string dLower = string.IsNullOrWhiteSpace(description)
+            ? ""
+            : (description.Length > 600 ? description.Substring(0, 600) : description).ToLowerInvariant();
+        return dLower != "" && FindUnnegatedMatch(dLower, LaptopLowEndCpuRegex) != null;
+    }
+
     // Extracts a canonical variant bucket from listing text (title preferred, optional description fallback for chip/tier).
     // Returns null when the product does not belong to a multi-tier family needing price-pool splitting.
     public static VariantInfo? Extract(string title, string query = "", string description = "")
@@ -203,6 +295,13 @@ public static class VariantClassifier
                 return null;
             }
             return ClassifyMac(tLower, descShort);
+        }
+
+        // 1b. Windows Laptops & Chromebooks (strict business tier + CPU class isolation so a Celeron
+        //     Latitude 3190 Education NEVER shares a price pool with a Latitude 5490 Core i5-8350U!)
+        if (IsWindowsLaptopListing(title, tLower, qLower))
+        {
+            return ClassifyWindowsLaptop(tLower, descShort);
         }
 
         bool queryIsControllerOrGame = HasWord(qLower, "controller") || HasWord(qLower, "dualsense") ||
@@ -622,13 +721,32 @@ public static class VariantClassifier
             }
         }
 
+        if (key.StartsWith("laptop-", StringComparison.OrdinalIgnoreCase))
+        {
+            if (key.Equals("laptop-unknown", StringComparison.OrdinalIgnoreCase))
+            {
+                return ("Laptop (?)", true);
+            }
+
+            string rest = key.Substring("laptop-".Length);
+            int lastDash = rest.LastIndexOf('-');
+            if (lastDash > 0 && lastDash < rest.Length - 1)
+            {
+                string tier = rest.Substring(0, lastDash).ToLowerInvariant();
+                string cpu = rest.Substring(lastDash + 1).ToLowerInvariant();
+                string tierLbl = FormatLaptopTierLabel(tier);
+                string cpuLbl = FormatLaptopCpuLabel(cpu);
+                return ($"{tierLbl} {cpuLbl}".Trim(), true);
+            }
+        }
+
         string fallback = System.Globalization.CultureInfo.InvariantCulture.TextInfo
             .ToTitleCase(key.Replace('-', ' '));
         return (fallback, strict);
     }
 
     private static readonly Regex SealedOrNewRegex = new Regex(
-        @"\b(?:nieuw\s+in\s+(?:de\s+)?doos|nieuwe?\s+in\s+doos|nid|bnib|nib|sealed|geseald|gesealde|ongeopend|ongeopende|fabrieksnieuw|splinternieuw|ongebruikt\s+in\s+doos|niet\s+geopend|nog\s+in\s+(?:de\s+)?seal|in\s+seal|nog\s+geseald)\b",
+        @"\b(?:nieuw\s+in\s+(?:de\s+)?doos|nieuwe?\s+in\s+doos|nid|bnib|nib|sealed|geseald|gesealde|verzegeld|verzegelde|ongeopend|ongeopende|fabrieksnieuw|splinternieuw|ongebruikt\s+in\s+doos|niet\s+geopend|nog\s+in\s+(?:de\s+)?seal|in\s+seal|nog\s+geseald)\b",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly Regex UsedOverrideRegex = new Regex(
@@ -692,7 +810,185 @@ public static class VariantClassifier
     public static bool IsAmbiguousKey(string key) =>
         string.IsNullOrEmpty(key) ||
         key.EndsWith("-unknown", StringComparison.OrdinalIgnoreCase) ||
+        key.Contains("-unknown-", StringComparison.OrdinalIgnoreCase) ||
         key.Equals("ps5-base", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsWindowsLaptopListing(string originalTitle, string tLower, string qLower)
+    {
+        if (HasWord(tLower, "ipad") || tLower.Contains("galaxy tab", StringComparison.Ordinal) ||
+            tLower.Contains("surface pro", StringComparison.Ordinal) || tLower.Contains("surface go", StringComparison.Ordinal) ||
+            tLower.Contains("legion go", StringComparison.Ordinal) || tLower.Contains("rog ally", StringComparison.Ordinal) ||
+            HasWord(tLower, "tablet") || HasWord(tLower, "iphone") ||
+            tLower.Contains("optiplex", StringComparison.Ordinal) || tLower.Contains("elitedesk", StringComparison.Ordinal) ||
+            tLower.Contains("prodesk", StringComparison.Ordinal) || tLower.Contains("thinkcentre", StringComparison.Ordinal) ||
+            HasWord(tLower, "desktop") || HasWord(tLower, "gamepc") || tLower.Contains("game pc", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (qLower != "" && (HasWord(qLower, "ram") || qLower.Contains("ddr4", StringComparison.Ordinal) ||
+                             qLower.Contains("ddr5", StringComparison.Ordinal) || qLower.Contains("sodimm", StringComparison.Ordinal) ||
+                             qLower.Contains("so-dimm", StringComparison.Ordinal) || HasWord(qLower, "ssd") ||
+                             HasWord(qLower, "nvme") || HasWord(qLower, "lader") || HasWord(qLower, "oplader") ||
+                             HasWord(qLower, "accu") || HasWord(qLower, "batterij") || HasWord(qLower, "dock") ||
+                             HasWord(qLower, "tas") || HasWord(qLower, "sleeve")))
+        {
+            return false;
+        }
+
+        foreach (string part in LaptopPartTitlePhrases)
+        {
+            if (tLower.Contains(part, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        bool looksLikeLaptop =
+            HasWord(tLower, "laptop") || HasWord(tLower, "notebook") ||
+            HasWord(qLower, "laptop") || HasWord(qLower, "notebook") ||
+            LaptopXpsRegex.IsMatch(tLower) ||
+            LaptopBrandOrModelMarkers.Any(m => m.Contains(' ')
+                ? (tLower.Contains(m, StringComparison.Ordinal) || qLower.Contains(m, StringComparison.Ordinal))
+                : (HasWord(tLower, m) || HasWord(qLower, m)));
+
+        if (!looksLikeLaptop)
+        {
+            return false;
+        }
+
+        if (IsStandaloneAccessoryTitle(originalTitle, tLower, LaptopAccessoryTerms, qLower))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static VariantInfo ClassifyWindowsLaptop(string tLower, string descLower)
+    {
+        string titleAndDesc = descLower == "" ? tLower : (tLower + " " + descLower);
+
+        // 1. Business / form-factor tier (budget/school markers always win over series number,
+        //    e.g. "Dell Latitude 3190 Education" or "ThinkPad 11e" -> budget).
+        string tier;
+        if (HasWord(titleAndDesc, "chromebook") ||
+            HasWord(titleAndDesc, "education") ||
+            HasWord(tLower, "11e") ||
+            LaptopBudgetScreenRegex.IsMatch(tLower) ||
+            (descLower != "" && LaptopBudgetScreenRegex.IsMatch(descLower) &&
+             !LaptopLatitude57Regex.IsMatch(tLower) && !LaptopThinkPadTxRegex.IsMatch(tLower)))
+        {
+            tier = "budget";
+        }
+        else if (LaptopLatitude57Regex.IsMatch(tLower) || (descLower != "" && LaptopLatitude57Regex.IsMatch(descLower)))
+        {
+            tier = "lat57";
+        }
+        else if (LaptopLatitude3Regex.IsMatch(tLower) || (descLower != "" && LaptopLatitude3Regex.IsMatch(descLower)))
+        {
+            tier = "lat3";
+        }
+        else if (LaptopThinkPadTxRegex.IsMatch(tLower) || (descLower != "" && LaptopThinkPadTxRegex.IsMatch(descLower)))
+        {
+            tier = "tp-tx";
+        }
+        else if (LaptopThinkPadElRegex.IsMatch(tLower) || (descLower != "" && LaptopThinkPadElRegex.IsMatch(descLower)))
+        {
+            tier = "tp-el";
+        }
+        else if (HasWord(tLower, "elitebook") || HasWord(descLower, "elitebook"))
+        {
+            tier = "elitebook";
+        }
+        else if (HasWord(tLower, "probook") || HasWord(descLower, "probook"))
+        {
+            tier = "probook";
+        }
+        else if (HasWord(tLower, "latitude") || HasWord(tLower, "thinkpad"))
+        {
+            // Series number omitted (e.g. "Dell Latitude i5") — keep ambiguous so 3xxx never blends with 5xxx/7xxx
+            tier = "unknown";
+        }
+        else if (LaptopDiscreteGpuRegex.IsMatch(tLower) ||
+                 LaptopGamingMarkers.Any(m => m.Contains(' ') ? tLower.Contains(m, StringComparison.Ordinal) : HasWord(tLower, m)))
+        {
+            tier = "gaming";
+        }
+        else
+        {
+            tier = "std";
+        }
+
+        // 2. CPU class (title checked across ALL classes first, then description as fallback)
+        string cpu = ExtractLaptopCpuClass(tLower);
+        if (cpu == "unknown" && descLower != "")
+        {
+            cpu = ExtractLaptopCpuClass(descLower);
+        }
+
+        if (tier is "std" or "unknown" && cpu == "unknown")
+        {
+            return new VariantInfo("laptop-unknown", "Laptop (?)", "laptop", StrictIsolation: true);
+        }
+
+        string key = $"laptop-{tier}-{cpu}";
+        string label = $"{FormatLaptopTierLabel(tier)} {FormatLaptopCpuLabel(cpu)}".Trim();
+        return new VariantInfo(key, label, "laptop", StrictIsolation: true);
+    }
+
+    private static string ExtractLaptopCpuClass(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return "unknown";
+        }
+
+        if (FindUnnegatedMatch(text, LaptopLowEndCpuRegex) != null)
+        {
+            return "celeron";
+        }
+
+        if (FindUnnegatedMatch(text, LaptopRyzenCpuRegex) != null)
+        {
+            return "ryzen";
+        }
+
+        if (FindUnnegatedMatch(text, LaptopCoreI5I7Regex) != null)
+        {
+            return "i5i7";
+        }
+
+        if (FindUnnegatedMatch(text, LaptopCoreI3Regex) != null)
+        {
+            return "i3";
+        }
+
+        return "unknown";
+    }
+
+    private static string FormatLaptopTierLabel(string tier) => tier switch
+    {
+        "budget" => "Budget Laptop",
+        "lat3" => "Latitude 3xxx",
+        "lat57" => "Latitude 5/7xxx",
+        "tp-el" => "ThinkPad E/L",
+        "tp-tx" => "ThinkPad T/X",
+        "probook" => "ProBook",
+        "elitebook" => "EliteBook",
+        "gaming" => "Gaming Laptop",
+        "unknown" => "Laptop (tier ?)",
+        _ => "Laptop"
+    };
+
+    private static string FormatLaptopCpuLabel(string cpu) => cpu switch
+    {
+        "celeron" => "Celeron/Pentium/Atom",
+        "i3" => "Core i3",
+        "i5i7" => "Core i5/i7",
+        "ryzen" => "Ryzen",
+        _ => "(CPU ?)"
+    };
 
     private static VariantInfo ClassifyMac(string tLower, string descLower)
     {
@@ -868,7 +1164,9 @@ public static class VariantClassifier
         return HasWord(tLower, "laptop") || HasWord(tLower, "desktop") ||
                HasWord(tLower, "gamepc") || tLower.Contains("game pc", StringComparison.Ordinal) ||
                tLower.Contains("gaming pc", StringComparison.Ordinal) || HasWord(tLower, "computer") ||
-               HasWord(tLower, "workstation") || HasWord(tLower, "thinkpad") || HasWord(tLower, "macbook");
+               HasWord(tLower, "workstation") || HasWord(tLower, "thinkpad") || HasWord(tLower, "macbook") ||
+               HasWord(tLower, "latitude") || HasWord(tLower, "elitebook") || HasWord(tLower, "probook") ||
+               HasWord(tLower, "chromebook");
     }
 
     private static bool HasWord(string text, string word)

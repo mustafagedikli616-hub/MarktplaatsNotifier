@@ -4401,6 +4401,318 @@ try
         gamingPcOvSec <= 1500 && cheapPcOvSec >= 450 &&
         separateScopes);
 
+    // 28.23 Item 18a: Windows laptop variant isolation (CPU class + business tier), <8 / unknown suppression, and variant-scoped fast-mover stats
+    VariantInfo? vLat3190Edu = VariantClassifier.Extract("Dell Latitude 3190 Education Celeron", "latitude");
+    VariantInfo? vLat3190NoCpu = VariantClassifier.Extract("Dell Latitude 3190 Education", "latitude");
+    VariantInfo? vLat3190N4120 = VariantClassifier.Extract("Dell Latitude 3190 N4120 4GB", "latitude");
+    VariantInfo? vLat3420I3 = VariantClassifier.Extract("Dell Latitude 3420 i3-1115G4", "latitude");
+    VariantInfo? vLat5490I5 = VariantClassifier.Extract("Dell Latitude 5490 i5-8350U 8GB", "latitude");
+    VariantInfo? vLat7490I7 = VariantClassifier.Extract("Dell Latitude 7490 i7-8650U", "latitude");
+    VariantInfo? vLatNoSeries = VariantClassifier.Extract("Dell Latitude i5-8350U", "latitude");
+    VariantInfo? vTp11e = VariantClassifier.Extract("Lenovo ThinkPad 11e Celeron", "thinkpad");
+    VariantInfo? vTpE14Ryzen = VariantClassifier.Extract("Lenovo ThinkPad E14 Ryzen 5 5500U", "thinkpad");
+    VariantInfo? vTpT14I5 = VariantClassifier.Extract("Lenovo ThinkPad T14 i5-1145G7", "thinkpad");
+    VariantInfo? vProBook = VariantClassifier.Extract("HP ProBook 450 G8 i5", "probook");
+    VariantInfo? vEliteBook = VariantClassifier.Extract("HP EliteBook 840 G7 i7", "elitebook");
+    VariantInfo? vChromebook = VariantClassifier.Extract("Acer Chromebook 14 Celeron", "laptop");
+    VariantInfo? vElevenSix = VariantClassifier.Extract("HP Laptop 11.6 inch i3", "laptop");
+    VariantInfo? vUnknownLaptop = VariantClassifier.Extract("Dell Latitude 14 inch", "latitude");
+    VariantInfo? vTufGpuNotLaptop = VariantClassifier.Extract("ASUS TUF Gaming RTX 4060 8GB", "rtx 4060");
+
+    ListingHistory lapHist = new ListingHistory(Path.Combine(simDir, "laptop_split"));
+    SoldTracker lapSold = new SoldTracker(Path.Combine(simDir, "laptop_sold"));
+    SearchRule latRule8th = new SearchRule
+    {
+        Query = "latitude",
+        MaxPrice = 200,
+        Category = "322",
+        SubCategory = 339,
+        Intent = "working laptop 8th gen or newer for resale"
+    };
+    // Seed 7 Latitude 5490 i5-8350U at €200 (< 8 threshold) -> must still return 0 / null
+    for (int i = 0; i < 7; i++)
+    {
+        lapHist.Remember(new Listing { Id = $"lap-5490-{i}", Title = $"Dell Latitude 5490 i5-8350U 8GB #{i}", Price = 200, CategoryId = 339 }, "latitude|322/339", uncapped: true);
+    }
+    double lat5490TooFew = lapHist.TypicalPrice("latitude|322/339", 339, out int lat5490Cnt7, null, "Latitude 5490 i5-8350U", "", out _);
+    ProductCatalog lapCat = new ProductCatalog();
+    CatalogPriceResolution? lat5490Cat7 = lapCat.ResolveForListing(new Listing { Title = "Latitude 5490 i5-8350U", Price = 120, CategoryId = 339 }, latRule8th, lapHist, lapSold);
+    // Add 3 more (total 10 >= 8) -> now Latitude 5490 gets its own €200 pool, while 3190 Education Celeron does NOT!
+    for (int i = 7; i < 10; i++)
+    {
+        lapHist.Remember(new Listing { Id = $"lap-5490-{i}", Title = $"Dell Latitude 5490 i5-8350U 8GB #{i}", Price = 200, CategoryId = 339 }, "latitude|322/339", uncapped: true);
+    }
+    // Also seed 10 unknown laptops at €200 -> unknown variant must NEVER compute a typical price
+    for (int i = 0; i < 10; i++)
+    {
+        lapHist.Remember(new Listing { Id = $"lap-unk-{i}", Title = $"Dell Latitude 14 inch #{i}", Price = 200, CategoryId = 339 }, "latitude|322/339", uncapped: true);
+    }
+    // Seed 3 fast sales strictly in laptop-lat57-i5i7
+    DateTime lapSoldT0 = new DateTime(2026, 12, 18, 10, 0, 0);
+    lapSold.ObserveBatch("cat:339", new List<Listing>
+    {
+        new Listing { Id = "m95000010", Title = "Latitude 5490 i5-8350U", Price = 190, CategoryId = 339 },
+        new Listing { Id = "m95000009", Title = "Latitude 5490 i5-8350U", Price = 195, CategoryId = 339 },
+        new Listing { Id = "m95000008", Title = "Latitude 5490 i5-8350U", Price = 200, CategoryId = 339 },
+        new Listing { Id = "m95000001", Title = "Latitude 5490 i5-8350U", Price = 210, CategoryId = 339 }
+    }, _ => "latitude|322/339", nowOverride: lapSoldT0, uncapped: true);
+    lapSold.ObserveBatch("cat:339", new List<Listing>
+    {
+        new Listing { Id = "m95000020", Title = "Latitude 5490 i5-8350U", Price = 205, CategoryId = 339 },
+        new Listing { Id = "m95000019", Title = "Latitude 5490 i5-8350U", Price = 205, CategoryId = 339 },
+        new Listing { Id = "m95000001", Title = "Latitude 5490 i5-8350U", Price = 210, CategoryId = 339 }
+    }, _ => "latitude|322/339", nowOverride: lapSoldT0.AddMinutes(12), uncapped: true);
+
+    double lat5490Typ = lapHist.TypicalPrice("latitude|322/339", 339, out int lat5490Cnt10, null, "Latitude 5490 i5-8350U", "", out string lat5490Lbl);
+    double lat3190Typ = lapHist.TypicalPrice("latitude|322/339", 339, out int lat3190Cnt, null, "Dell Latitude 3190 Education Celeron", "", out string lat3190Lbl);
+    double latUnkTyp = lapHist.TypicalPrice("latitude|322/339", 339, out int latUnkCnt, null, "Dell Latitude 14 inch", "", out _);
+    CatalogPriceResolution? lat5490Cat10 = lapCat.ResolveForListing(new Listing { Title = "Latitude 5490 i5-8350U", Price = 120, CategoryId = 339 }, latRule8th, lapHist, lapSold);
+    CatalogPriceResolution? lat3190Cat = lapCat.ResolveForListing(new Listing { Title = "Dell Latitude 3190 Education Celeron", Price = 80, CategoryId = 339 }, latRule8th, lapHist, lapSold);
+    string liq5490 = lapSold.GetLiquidityNote("latitude|322/339", 339, 10, 30, variantKey: vLat5490I5?.Key, strictVariant: true);
+    string liq3190 = lapSold.GetLiquidityNote("latitude|322/339", 339, 0, 30, variantKey: vLat3190Edu?.Key, strictVariant: true);
+    string liqUnk = lapSold.GetLiquidityNote("latitude|322/339", 339, 10, 30, variantKey: vUnknownLaptop?.Key, strictVariant: true);
+
+    Listing celeronAd = new Listing
+    {
+        Title = "Dell Latitude 3190 Education Celeron",
+        Price = 80,
+        PriceText = "€80",
+        CategoryId = 339,
+        TypicalPrice = lat3190Typ,
+        TypicalCount = lat3190Cnt,
+        TypicalVariantLabel = lat3190Lbl,
+        Link = "/v/m-cel"
+    };
+    // Even if a caller injects TypicalPrice=170 with <8 samples or unknown label, Telegram/Discord & IsSuperDeal suppress % under and SUPER DEAL
+    Listing celeronLowSample = new Listing
+    {
+        Title = "Dell Latitude 3190 Education Celeron",
+        Price = 80,
+        PriceText = "€80",
+        CategoryId = 339,
+        TypicalPrice = 170,
+        TypicalCount = 5,
+        TypicalVariantLabel = "Budget Laptop Celeron/Pentium/Atom",
+        Link = "/v/m-cel2"
+    };
+    Listing lat5490Ad = new Listing
+    {
+        Title = "Latitude 5490 i5-8350U",
+        Price = 120,
+        PriceText = "€120",
+        CategoryId = 339,
+        TypicalPrice = lat5490Typ,
+        TypicalCount = lat5490Cnt10,
+        TypicalVariantLabel = lat5490Lbl,
+        Link = "/v/m-5490"
+    };
+    string celTg = Telegram.BuildListingMessageBody(celeronLowSample, "", dutch: false);
+    string celDisc = DiscordWebhookNotifier.BuildListingEmbedDescription(celeronLowSample, "", dutch: false);
+    string lat5490Tg = Telegram.BuildListingMessageBody(lat5490Ad, "", dutch: false);
+    DealGradeEvaluation lat5490Grade = DealGrader.Evaluate(lat5490Ad, latRule8th, lat5490Cat10?.NormalPrice ?? 0);
+
+    // 28.23b: AI prompt + Celeron/Pentium/Atom guard + keyboard-era never overriding known CPU class
+    string lapPrompt = AiGrader.BuildPrompt(celeronAd, latRule8th);
+    Listing celeronAiBuy = new Listing
+    {
+        Id = "m-cel-ai",
+        Title = "Dell Latitude 3190 Education Celeron",
+        Price = 80,
+        CategoryId = 339,
+        LaptopKeyboardEra = "new",
+        LaptopKeyboardCue = "Win11 key",
+        AiVerdict = "BUY",
+        AiReason = "Win11 key visible"
+    };
+    Filters.ApplyVerdictGuards(celeronAiBuy, latRule8th, effectiveMaxPrice: 200);
+    Listing oldCoreAiBuy = new Listing
+    {
+        Id = "m-6th-ai",
+        Title = "Dell Latitude 5470 i5-6200U",
+        Price = 90,
+        CategoryId = 339,
+        LaptopKeyboardEra = "new",
+        AiVerdict = "BUY",
+        AiReason = "cheap laptop"
+    };
+    Filters.ApplyVerdictGuards(oldCoreAiBuy, latRule8th, effectiveMaxPrice: 200);
+    Listing valid8thAiBuy = new Listing
+    {
+        Id = "m-8th-ai",
+        Title = "Dell Latitude 5490 i5-8350U",
+        Price = 120,
+        CategoryId = 339,
+        AiVerdict = "BUY",
+        AiReason = "good 8th gen deal"
+    };
+    Filters.ApplyVerdictGuards(valid8thAiBuy, latRule8th, effectiveMaxPrice: 200);
+    // Celeron skips standalone keyboard-photo era call
+    int celKbCalls = 0;
+    var (celKbEra, _) = await kbAgeGrader.DetectLaptopKeyboardEraAsync(celeronAiBuy, latRule8th,
+        new BotSettings { AiEnabled = true, KeyboardEraDailyLimit = 10 },
+        providerOverride: (_, _) => { celKbCalls++; return Task.FromResult("""{"keyboard_key":"win11"}"""); });
+
+    // 28.23c: Bundle bonus words (kast, voeding, koeler...) only in desktop/PC categories (322/328, 322/335, 322/343), never in laptops (322/339, 322/325)
+    string lapKast339 = Filters.FindBundleBonus("Dell Latitude 3190 Education, kast erbij", "latitude", out _, "322", 339);
+    string lapBareKast339 = Filters.FindBundleBonus("kast erbij", "", out _, "322", 339);
+    string lapVoeding339 = Filters.FindBundleBonus("Latitude 5490 met 65W voeding erbij", "latitude", out bool lapVoedBoost, "322", 339);
+    string lapGratisKast339 = Filters.FindBundleBonus("Latitude 3190 gratis kast", "latitude", out _, "322", 339);
+    string macKast325 = Filters.FindBundleBonus("MacBook Air M1, kast erbij", "macbook", out _, "322", 325);
+    string macKoeler325 = Filters.FindBundleBonus("MacBook Pro, koeler erbij", "macbook", out _, "322", 325);
+    string gpuKast353 = Filters.FindBundleBonus("RTX 3070, kast erbij", "rtx 3070", out _, "322", 353);
+    string cpuKast343 = Filters.FindBundleBonus("i5-13600KF, kast erbij", "i5 13600k", out _, "322", 343);
+    string moboKast335 = Filters.FindBundleBonus("B550 moederbord, kast erbij", "b550", out _, "322", 335);
+    string pcKoeler328 = Filters.FindBundleBonus("i7-12700K, Noctua koeler erbij", "i7 12700k", out _, "322", 328);
+
+    Check("28.23 Laptop variants (CPU+tier), >=8/unknown suppression, variant-scoped fast-mover, 8th-gen AI guard, and desktop-only bundle bonuses",
+        vLat3190Edu?.Key == "laptop-budget-celeron" &&
+        vLat3190NoCpu?.Key == "laptop-budget-unknown" && VariantClassifier.IsAmbiguousKey(vLat3190NoCpu.Key) &&
+        vLat3190N4120?.Key == "laptop-lat3-celeron" &&
+        vLat3420I3?.Key == "laptop-lat3-i3" &&
+        vLat5490I5?.Key == "laptop-lat57-i5i7" &&
+        vLat7490I7?.Key == "laptop-lat57-i5i7" &&
+        vLatNoSeries?.Key == "laptop-unknown-i5i7" && VariantClassifier.IsAmbiguousKey(vLatNoSeries.Key) &&
+        vTp11e?.Key == "laptop-budget-celeron" &&
+        vTpE14Ryzen?.Key == "laptop-tp-el-ryzen" &&
+        vTpT14I5?.Key == "laptop-tp-tx-i5i7" &&
+        vProBook?.Key == "laptop-probook-i5i7" &&
+        vEliteBook?.Key == "laptop-elitebook-i5i7" &&
+        vChromebook?.Key == "laptop-budget-celeron" &&
+        vElevenSix?.Key == "laptop-budget-i3" &&
+        vUnknownLaptop?.Key == "laptop-unknown" &&
+        vTufGpuNotLaptop?.Key == "gpu-rtx-4060" &&
+        lat5490TooFew == 0 && lat5490Cnt7 == 7 && lat5490Cat7 == null &&
+        Math.Abs(lat5490Typ - 200) < 1 && lat5490Cnt10 == 10 && lat5490Cat10 != null && Math.Abs(lat5490Cat10.NormalPrice - 200) < 1 &&
+        lat3190Typ == 0 && lat3190Cnt == 0 && lat3190Cat == null &&
+        latUnkTyp == 0 && latUnkCnt == 0 &&
+        liq5490.Contains("Fast mover") && liq3190 == "" && liqUnk == "" &&
+        !Filters.IsSuperDeal(celeronAd, latRule8th) &&
+        !Filters.IsSuperDeal(celeronLowSample, latRule8th) &&
+        !celTg.Contains("% under") && !celTg.Contains("Great deal") &&
+        !celDisc.Contains("% under") && !celDisc.Contains("Great deal") &&
+        Filters.IsSuperDeal(lat5490Ad, latRule8th) &&
+        lat5490Tg.Contains("Great deal") &&
+        lat5490Grade.Grade == DealGrade.Bargain &&
+        lapPrompt.Contains("Celeron", StringComparison.OrdinalIgnoreCase) &&
+        lapPrompt.Contains("NEVER override a known CPU class", StringComparison.OrdinalIgnoreCase) &&
+        celeronAiBuy.AiVerdict != "BUY" && celeronAiBuy.AiVerdict == "SKIP" &&
+        oldCoreAiBuy.AiVerdict == "SKIP" &&
+        valid8thAiBuy.AiVerdict == "BUY" &&
+        AiGrader.HasKnownLaptopAgeInText(celeronAiBuy) && celKbEra == "" && celKbCalls == 0 &&
+        lapKast339 == "" && lapBareKast339 == "" && lapVoeding339 == "" && !lapVoedBoost && lapGratisKast339 == "" &&
+        macKast325 == "" && macKoeler325 == "" && gpuKast353 == "" &&
+        cpuKast343 == "kast erbij" && moboKast335 == "kast erbij" && pcKoeler328 == "koeler erbij");
+
+    // 28.24 Item 19: Orphan #hi bucket (no low bucket or blind low bucket) drops min_price floor to 0 so cheap ads aren't missed
+    FirehoseBucket orphanHiBucket = new FirehoseBucket("322/328#hi", "322", 328, IsHotSubCategory: true, MaxRulePriceEuros: 800, MinRulePriceEuros: 300);
+    FirehoseBucket siblingLowBucket = new FirehoseBucket("322/328", "322", 328, IsHotSubCategory: true, MaxRulePriceEuros: 300, MinRulePriceEuros: 0);
+    HashSet<string> bothHealthy = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "322/328", "322/328#hi" };
+    HashSet<string> hiOnlyHealthy = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "322/328#hi" };
+    HashSet<string> lowBlindSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "322/328" };
+    Dictionary<string, FirehoseBucket> coveredWhenLowBlind = SearchScheduler.GetCoveredBuckets(pc328Rules, hotSubCategoryThreshold: 2, blindFeedKeys: lowBlindSet);
+    HashSet<string> healthyWhenLowBlind = new HashSet<string>(coveredWhenLowBlind.Keys, StringComparer.OrdinalIgnoreCase);
+
+    Check("28.24 Orphan #hi bucket drops API min_price floor to 0 when low sibling is missing or blind, keeping cap when low sibling is healthy",
+        SearchScheduler.GetEffectiveBucketMinPriceEuros(orphanHiBucket, bothHealthy) == 300 &&
+        SearchScheduler.GetEffectiveBucketMinPriceEuros(orphanHiBucket, hiOnlyHealthy) == 0 &&
+        SearchScheduler.GetEffectiveBucketMinPriceEuros(orphanHiBucket, healthyWhenLowBlind) == 0 &&
+        SearchScheduler.GetEffectiveBucketMinPriceEuros(orphanHiBucket, null) == 0 &&
+        SearchScheduler.GetEffectiveBucketMinPriceEuros(siblingLowBucket, bothHealthy) == 0 &&
+        SearchScheduler.BuildPriceRangeQueryParam(800, SearchScheduler.GetEffectiveBucketMinPriceEuros(orphanHiBucket, hiOnlyHealthy)) == "&attributeRanges[]=PriceCents:0:80000");
+
+    // 28.25 Item 20: Far pickup-only ads with big saving (>=€80 or price>=€100 & Great/Super Deal) sent silently with 📦 tag and no urgent
+    ProductCatalog farCat = new ProductCatalog();
+    SearchRule cpuUrgentRule = new SearchRule { Query = "i9 14900kf", MaxPrice = 350, Category = "322", SubCategory = 343, Urgent = true, MaxKm = 25 };
+    SearchRule ramStrictKmRule = new SearchRule { Query = "ddr4 16gb", MaxPrice = 50, Category = "322", SubCategory = 331, MaxKm = 15 };
+
+    Listing i9Steal = new Listing
+    {
+        Title = "i9-14900KF nieuw verzegeld",
+        Price = 200,
+        PriceText = "€200",
+        CategoryId = 343,
+        CanShip = false,
+        DistanceKm = 120,
+        Link = "/v/m-i9-200"
+    };
+    CatalogPriceResolution? i9Res = farCat.ResolveForListing(i9Steal, cpuUrgentRule, null, null);
+    DealGradeEvaluation i9StealGrade = DealGrader.Evaluate(i9Steal, cpuUrgentRule, i9Res?.NormalPrice ?? 0);
+    i9Steal.CatalogNormalPrice = i9Res?.NormalPrice ?? 0;
+    i9Steal.CatalogProductName = i9Res?.ProductName ?? "";
+    i9Steal.CatalogIsFallback = i9Res?.IsFallback ?? true;
+    i9Steal.TypicalPrice = i9Res?.NormalPrice ?? 0;
+    i9Steal.DealGrade = i9StealGrade.Grade;
+    i9Steal.DealPctUnder = i9StealGrade.PctUnder;
+    i9Steal.DealSavingEuros = i9StealGrade.SavingEuros;
+    bool i9StealAllowed = Filters.ShouldAllowFarPickupOnly(i9Steal, cpuUrgentRule, "STEAL", out string i9Notice);
+    i9Steal.FarPickupNotice = i9Notice;
+    string i9Tg = Telegram.BuildListingMessageBody(i9Steal, "STEAL", dutch: false);
+    string i9Disc = DiscordWebhookNotifier.BuildListingEmbedDescription(i9Steal, "STEAL", dutch: false);
+
+    Listing i9SmallSave = new Listing
+    {
+        Title = "i9-14900KF nieuw verzegeld",
+        Price = 330,
+        PriceText = "€330",
+        CategoryId = 343,
+        CanShip = false,
+        DistanceKm = 120
+    };
+    CatalogPriceResolution? i9SmallRes = farCat.ResolveForListing(i9SmallSave, cpuUrgentRule, null, null);
+    DealGradeEvaluation i9SmallGrade = DealGrader.Evaluate(i9SmallSave, cpuUrgentRule, i9SmallRes?.NormalPrice ?? 0);
+    i9SmallSave.CatalogNormalPrice = i9SmallRes?.NormalPrice ?? 0;
+    i9SmallSave.TypicalPrice = i9SmallRes?.NormalPrice ?? 0;
+    i9SmallSave.DealGrade = i9SmallGrade.Grade;
+    i9SmallSave.DealSavingEuros = i9SmallGrade.SavingEuros;
+    bool i9SmallAllowed = Filters.ShouldAllowFarPickupOnly(i9SmallSave, cpuUrgentRule, "", out _);
+
+    Listing ramFarCheap = new Listing
+    {
+        Title = "DDR4 16GB",
+        Price = 30,
+        PriceText = "€30",
+        CategoryId = 331,
+        CanShip = false,
+        DistanceKm = 80
+    };
+    CatalogPriceResolution? ramRes = farCat.ResolveForListing(ramFarCheap, ramStrictKmRule, null, null);
+    DealGradeEvaluation ramGrade = DealGrader.Evaluate(ramFarCheap, ramStrictKmRule, ramRes?.NormalPrice ?? 0);
+    ramFarCheap.CatalogNormalPrice = ramRes?.NormalPrice ?? 0;
+    ramFarCheap.TypicalPrice = ramRes?.NormalPrice ?? 0;
+    ramFarCheap.DealGrade = ramGrade.Grade;
+    ramFarCheap.DealSavingEuros = ramGrade.SavingEuros;
+    bool ramFarAllowed = Filters.ShouldAllowFarPickupOnly(ramFarCheap, ramStrictKmRule, "STEAL", out _);
+
+    // Price >= €100 + Great/Super Deal rescues even when saving is slightly under €80 (e.g. RTX 3060 €110 vs €185 = €75)
+    Listing rtx3060Far = new Listing
+    {
+        Title = "RTX 3060 12GB",
+        Price = 110,
+        PriceText = "€110",
+        CategoryId = 353,
+        CanShip = false,
+        DistanceKm = 65,
+        CatalogNormalPrice = 185,
+        TypicalPrice = 185,
+        DealGrade = DealGrade.Bargain,
+        DealSavingEuros = 75
+    };
+    bool rtx3060FarAllowed = Filters.ShouldAllowFarPickupOnly(rtx3060Far, new SearchRule { Query = "rtx 3060", Category = "322", SubCategory = 353 }, "BARGAIN", out string rtxNotice);
+
+    Check("28.25 Far pickup-only rescues >=€80 saving (or >=€100 Great/Super Deal) silently with exact 📦 tag; skips €330 i9-14900KF and €30 DDR4 16GB",
+        VariantClassifier.ClassifyConditionBand("", "i9-14900KF nieuw verzegeld") == VariantClassifier.ConditionNew &&
+        i9Res != null && Math.Abs(i9Res.NormalPrice - 400) < 1 &&
+        i9StealAllowed &&
+        i9Notice == "📦 Alleen ophalen (120 km) – vraag om verzending" &&
+        Telegram.ShouldSendSilently(i9Steal, night: false, alert: "STEAL") &&
+        Telegram.ShouldSendSilently(i9Steal, night: false, alert: "URGENT") &&
+        !DiscordWebhookNotifier.ShouldPing(i9Steal, night: false, alert: "STEAL") &&
+        i9Tg.Contains("📦 Alleen ophalen (120 km) – vraag om verzending") &&
+        i9Disc.Contains("📦 Alleen ophalen (120 km) – vraag om verzending") &&
+        !i9SmallAllowed &&
+        !ramFarAllowed &&
+        rtx3060FarAllowed && rtxNotice == "📦 Alleen ophalen (65 km) – vraag om verzending");
+
     Console.WriteLine($"\n=== RESULT: {passed} passed, {failed} failed ===");
     Environment.Exit(failed == 0 ? 0 : 1);
 }

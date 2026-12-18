@@ -630,6 +630,75 @@ public static class Filters
         return ad.Price < ad.TypicalPrice * 0.50 && IsScamHeavyCategory(ad, rule);
     }
 
+    public const double FarPickupMinSavingEuros = 80.0;
+    public const double FarPickupMinPriceForDealBadge = 100.0;
+
+    // For Windows laptops & Chromebooks, "% under" and Great/Super Deal badges require a known
+    // variant bucket with at least 8 matching live listings. Non-laptops return true here.
+    public static bool HasReliableLaptopTypical(Listing ad, SearchRule? rule = null)
+    {
+        if (ClassifyProductType(ad, rule) != ProductCategoryType.WindowsLaptop)
+        {
+            return true;
+        }
+
+        if (ad.CatalogNormalPrice > 0 && !ad.CatalogIsFallback &&
+            ad.CatalogSampleCount >= ListingHistory.MinListingsForLaptopTypical)
+        {
+            return true;
+        }
+
+        return ad.TypicalCount >= ListingHistory.MinListingsForLaptopTypical &&
+               !string.IsNullOrWhiteSpace(ad.TypicalVariantLabel) &&
+               !ad.TypicalVariantLabel.Contains('?');
+    }
+
+    // Far pickup-only rescue: when a pickup-only ad exceeds the effective distance limit (default 25 km or maxkm=N),
+    // still send it (silently, with no urgent flag) if the estimated saving is >= €80 OR the asking price is >= €100
+    // and the deal check grades it as Great/Super Deal (or Steal/Bargain). Low-value ads stay blocked by maxkm.
+    public static bool ShouldAllowFarPickupOnly(Listing ad, SearchRule? rule, string alertBadge, out string notice)
+    {
+        notice = "";
+        if (ad.DistanceKm < 0 || ad.Price <= 0 || ad.IsAuction || ad.UsedFallbackParse ||
+            ad.IsStockPhoto || ad.CrossSellerRepost || IsRiskyNewAccount(ad) || IsTooGoodToBeTrue(ad, rule))
+        {
+            return false;
+        }
+
+        if (ad.DealGrade == DealGrade.Check ||
+            (!string.IsNullOrEmpty(alertBadge) && alertBadge.Contains("CHECK SELLER", StringComparison.OrdinalIgnoreCase)))
+        {
+            return false;
+        }
+
+        if (!HasReliableLaptopTypical(ad, rule))
+        {
+            return false;
+        }
+
+        double estimatedSaving = ad.CatalogNormalPrice > 0
+            ? Math.Round(ad.CatalogNormalPrice - ad.Price, 2)
+            : (ad.TypicalPrice > 0 && ad.TypicalCount >= 5 ? Math.Round(ad.TypicalPrice - ad.Price, 2) : 0);
+
+        bool isGreatOrSuperDeal =
+            ad.DealGrade is DealGrade.Steal or DealGrade.Bargain ||
+            string.Equals(alertBadge, "SUPER DEAL", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(alertBadge, "STEAL", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(alertBadge, "BARGAIN", StringComparison.OrdinalIgnoreCase) ||
+            IsSuperDeal(ad, rule) ||
+            (ad.TypicalPrice > 0 && ad.TypicalCount >= 8 && !ad.LikelyBusiness && ad.SellerType != "TRADER" &&
+             Math.Round((ad.TypicalPrice - ad.Price) / ad.TypicalPrice * 100.0) >= 30);
+
+        if (estimatedSaving >= FarPickupMinSavingEuros ||
+            (ad.Price >= FarPickupMinPriceForDealBadge && isGreatOrSuperDeal))
+        {
+            notice = $"📦 Alleen ophalen ({ad.DistanceKm} km) – vraag om verzending";
+            return true;
+        }
+
+        return false;
+    }
+
     // SUPER DEAL requires a reliable typical price (8+ similar listings), >= 40% under typical, price >= €15,
     // and must not be an auction, stock photo, over deterministic maxBuy, risky new unverified account, cross-seller repost, or scam risk.
     public static bool IsSuperDeal(Listing ad) => IsSuperDeal(ad, null);
@@ -637,6 +706,11 @@ public static class Filters
     public static bool IsSuperDeal(Listing ad, SearchRule? rule)
     {
         if (ad.IsAuction || ad.IsStockPhoto || ad.UsedFallbackParse || ad.Price < 15 || ad.TypicalPrice <= 0 || ad.TypicalCount < 8)
+        {
+            return false;
+        }
+
+        if (!HasReliableLaptopTypical(ad, rule))
         {
             return false;
         }
@@ -799,8 +873,30 @@ public static class Filters
         @"broken|defect|kapot|damaged|beschadigd|crack|barst|water|waterschade|dead|parts\s+only|for\s+parts|onderdelen|not\s+working|werkt\s+niet|smashed|shattered|burn[\s-]?in|inbrand|" +
         @"icloud|mdm|activation\s+lock|bios\s+lock|bitlocker|frp|banned|blacklist|locked|vergrendeld|" +
         @"wanted|gezocht|reparatie\s+dienst|repair\s+service|mismatch|different\s+product|anders\s+dan|" +
-        @"unfixable|onrepareerbaar|too\s+old|te\s+oud|ancient|obsolete|pentium|celeron|core\s*2)\b",
+        @"unfixable|onrepareerbaar|too\s+old|te\s+oud|ancient|obsolete|pentium|celeron|atom|core\s*2)\b",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex EighthGenIntentRegex = new Regex(
+        @"\b(?:8(?:th|e|de)|9(?:th|e|de)|1[0-5](?:th|e|de))\s*gen(?:eratie|eration|\+)?\b|\bmin(?:imaal|imum)?\s*(?:8|9|1[0-5])(?:th|e|de)?\s*gen\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    // Matches explicit Intel Core 1st-7th gen laptop/desktop SKUs (e.g. i5-6200U, i7-7500U, i5-4570)
+    // and explicit "6th gen" / "7e generatie" text.
+    private static readonly Regex PreEighthGenCoreRegex = new Regex(
+        @"\b(?:core\s*)?i[357][\s\-]?(?!(?:30[5-9]0|40[6-9]0|50[6-9]0)\b)(?:(?:2[1-9]\d{2}|[3-7]\d{3})(?:k[fs]?|f|t|s|u|y|m[q]?|h[qk]?|qm|eq|p|r|c|b|x[e]?|g\d)?|[56789]\d{2}(?:k|s|u|m|q|x)?)\b(?!\s*(?:gb|tb|mb|w|watt|euro|eur|€)\b)|" +
+        @"\b(?:[1-7])(?:st|nd|rd|th|de|e)\s*gen(?:eratie|eration)?\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    public static bool RuleRequiresEighthGenOrNewer(SearchRule? rule)
+    {
+        if (rule == null)
+        {
+            return false;
+        }
+
+        string text = $"{rule.Intent} {rule.Query}";
+        return !string.IsNullOrWhiteSpace(text) && EighthGenIntentRegex.IsMatch(text);
+    }
 
     private static readonly Regex PriceSkipReasonRegex = new Regex(
         @"(?:€|\b(?:price|priced|overpriced|expensive|duur|te\s+duur|margin|marge|profit|winst|resale|doorverkoop|" +
@@ -845,6 +941,31 @@ public static class Filters
         {
             ad.AiVerdict = "MAYBE";
             AppendReasonNote(ad, "stock photo — ask for real pics");
+        }
+
+        // Known CPU class (Celeron/Pentium/Atom or pre-8th-gen Core) NEVER meets an "8th gen or newer" intent,
+        // regardless of release year or keyboard-era photo hint.
+        if (RuleRequiresEighthGenOrNewer(rule) &&
+            ClassifyProductType(ad, rule) == ProductCategoryType.WindowsLaptop)
+        {
+            if (VariantClassifier.HasLowEndLaptopCpu(ad.Title, ad.Description))
+            {
+                if (ad.AiVerdict.Equals("BUY", StringComparison.OrdinalIgnoreCase) ||
+                    ad.AiVerdict.Equals("MAYBE", StringComparison.OrdinalIgnoreCase))
+                {
+                    ad.AiVerdict = "SKIP";
+                }
+                AppendReasonNote(ad, "Celeron/Pentium/Atom does not meet 8th gen+ requirement");
+            }
+            else if (ad.AiVerdict.Equals("BUY", StringComparison.OrdinalIgnoreCase))
+            {
+                string combinedCpu = $"{ad.Title} {ad.Description}";
+                if (PreEighthGenCoreRegex.IsMatch(combinedCpu))
+                {
+                    ad.AiVerdict = "SKIP";
+                    AppendReasonNote(ad, "pre-8th-gen Intel Core CPU");
+                }
+            }
         }
 
         if (!ad.IsAuction && ad.ComputedMaxBuy > 0 && ad.Price > 0 && ad.TypicalCount >= 5)
@@ -2036,8 +2157,8 @@ public static class Filters
 
     private static readonly string[] ComputerSearchMarkers =
     {
-        "pc", "laptop", "desktop", "thinkpad", "optiplex", "elitedesk", "prodesk", "tiny", "micro", "nuc", "macbook",
-        "imac", "mac mini", "mac studio", "chromebook", "surface"
+        "pc", "laptop", "desktop", "thinkpad", "latitude", "elitebook", "probook", "optiplex", "elitedesk", "prodesk",
+        "tiny", "micro", "nuc", "macbook", "imac", "mac mini", "mac studio", "chromebook", "surface"
     };
 
     private static readonly string[] BuiltInSpecDeviceMarkers =
@@ -2251,6 +2372,22 @@ public static class Filters
         "originele", "stock", "wraith", "box", "boxed"
     };
 
+    private static readonly HashSet<string> DesktopOnlyBonusLabels = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "moederbord", "ram", "ssd", "videokaart", "voeding", "processor", "koeler", "kast"
+    };
+
+    private static readonly string[] DesktopOnlyGratisKeywords =
+    {
+        "kast", "behuizing", "voeding", "psu", "koeler", "waterkoeling", "aio",
+        "moederbord", "mainboard", "motherboard", "ram", "ddr4", "ddr5", "ssd", "nvme",
+        "videokaart", "gpu", "processor", "cpu"
+    };
+
+    public static bool IsDesktopPcBonusCategory(string category, int subCategory) =>
+        (string.IsNullOrEmpty(category) || category.Equals("322", StringComparison.OrdinalIgnoreCase)) &&
+        subCategory is 328 or 335 or 343;
+
     // Detects bundle/freebie extras in title or description.
     public static string FindBundleBonus(string description, string searchQuery = "") =>
         FindBundleBonus(description, searchQuery, out _);
@@ -2258,8 +2395,15 @@ public static class Filters
     // Splits bonuses into two tiers:
     // - Valuable extras (moederbord, RAM, SSD, videokaart, voeding, monitor, processor) -> 🎁 tag + allowPriceBoost = true (1.5x limit)
     // - Small extras (koeler, kast, controller, games, toetsenbord, muis, generic freebies) -> 🎁 tag only, allowPriceBoost = false
+    // Desktop-only bonus words (kast, voeding, koeler, moederbord, ram, ssd, videokaart, processor) only count in
+    // desktop/PC categories (322/328, 322/335, 322/343), never in laptops (322/339, 322/325).
     // Stock/boxed/Wraith coolers are ignored completely.
-    public static string FindBundleBonus(string description, string searchQuery, out bool allowPriceBoost)
+    public static string FindBundleBonus(
+        string description,
+        string searchQuery,
+        out bool allowPriceBoost,
+        string category = "",
+        int subCategory = 0)
     {
         allowPriceBoost = false;
         if (string.IsNullOrWhiteSpace(description))
@@ -2277,6 +2421,22 @@ public static class Filters
             GpuQueryMarkers.Any(g => qLower.Contains(g, StringComparison.Ordinal)) ||
             HasWholeWord(qLower, "kast") || HasWholeWord(qLower, "behuizing") ||
             HasWholeWord(qLower, "ram") || qLower.Contains("ddr4") || qLower.Contains("ddr5"));
+        bool isLaptopContext = subCategory is 339 or 325 ||
+                               HasWholeWord(qLower, "laptop") || HasWholeWord(qLower, "notebook") ||
+                               qLower.Contains("macbook", StringComparison.Ordinal) || qLower.Contains("chromebook", StringComparison.Ordinal) ||
+                               qLower.Contains("thinkpad", StringComparison.Ordinal) || qLower.Contains("latitude", StringComparison.Ordinal) ||
+                               qLower.Contains("elitebook", StringComparison.Ordinal) || qLower.Contains("probook", StringComparison.Ordinal);
+        bool textMentionsLaptop = HasWholeWord(lower, "laptop") || HasWholeWord(lower, "notebook") ||
+                                  lower.Contains("macbook", StringComparison.Ordinal) || lower.Contains("chromebook", StringComparison.Ordinal) ||
+                                  lower.Contains("thinkpad", StringComparison.Ordinal) || lower.Contains("latitude", StringComparison.Ordinal) ||
+                                  lower.Contains("elitebook", StringComparison.Ordinal) || lower.Contains("probook", StringComparison.Ordinal);
+        bool hasExplicitCategory = subCategory > 0 || !string.IsNullOrWhiteSpace(category);
+        bool allowDesktopBonus = !isLaptopContext && (
+            hasExplicitCategory
+                ? (subCategory > 0
+                    ? IsDesktopPcBonusCategory(category, subCategory)
+                    : (category.Equals("322", StringComparison.OrdinalIgnoreCase) && !textMentionsLaptop))
+                : (isPcComponentQuery || !textMentionsLaptop));
         List<string> found = new List<string>();
         bool hasValuable = false;
 
@@ -2343,6 +2503,11 @@ public static class Filters
             foreach (var (label, valuable, patterns, queryExcludes) in BonusComponents)
             {
                 if (found.Contains(label) || IsQueryItem(label, queryExcludes))
+                {
+                    continue;
+                }
+
+                if (!allowDesktopBonus && DesktopOnlyBonusLabels.Contains(label))
                 {
                     continue;
                 }
@@ -2425,6 +2590,10 @@ public static class Filters
                 rawItem = words[0];
             }
             if (rawItem.Length < 3 || NonBonusWords.Contains(rawItem))
+            {
+                continue;
+            }
+            if (!allowDesktopBonus && DesktopOnlyGratisKeywords.Any(k => HasWholeWord(rawItem, k)))
             {
                 continue;
             }

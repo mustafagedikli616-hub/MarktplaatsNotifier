@@ -2352,6 +2352,7 @@ async Task<bool> TrySend(
     ad.FaultReason = "";
     ad.ScamWarning = "";
     ad.BonusInfo = "";
+    ad.FarPickupNotice = "";
     ad.AiVerdict = "";
     ad.AiReason = "";
     ad.AiResale = "";
@@ -2479,9 +2480,10 @@ async Task<bool> TrySend(
     }
 
     bool earlyBonusBoost = false;
+    int bonusSubCat = ad.CategoryId > 0 ? ad.CategoryId : rule.SubCategory;
     if (!rule.IsCarRule)
     {
-        ad.BonusInfo = Filters.FindBundleBonus(ad.Title + "\n" + ad.Description, rule.Query, out earlyBonusBoost);
+        ad.BonusInfo = Filters.FindBundleBonus(ad.Title + "\n" + ad.Description, rule.Query, out earlyBonusBoost, rule.Category, bonusSubCat);
     }
     int bonusMax = effectiveMax > 0 ? (int)Math.Ceiling(effectiveMax * 1.5) : effectiveMax;
     // For CPU/motherboard ads priced between max and 1.5x max, defer the price skip until after
@@ -2545,7 +2547,8 @@ async Task<bool> TrySend(
 
     int effectiveMaxKm = rule.MaxKm > 0 ? rule.MaxKm : user.Settings.PickupKm;
     bool isNearby = ad.DistanceKm >= 0 && ad.DistanceKm <= effectiveMaxKm;
-    if (!ad.CanShip && !isNearby)
+    bool isFarPickupOnly = !ad.CanShip && !isNearby;
+    if (isFarPickupOnly && (ad.DistanceKm < 0 || ad.Price <= 0))
     {
         return Skip($"Pickup only ({ad.DistanceKm} km > {effectiveMaxKm} km)");
     }
@@ -2606,17 +2609,75 @@ async Task<bool> TrySend(
             int earlyTypCount = 0;
             if (ad.Price >= 15 && ad.CategoryId > 0)
             {
+                bool earlyIsWinLaptop = Filters.ClassifyProductType(ad, rule) == Filters.ProductCategoryType.WindowsLaptop;
                 VariantInfo? earlyVar = VariantClassifier.Extract(ad.Title, rule.Query, ad.Description);
-                string earlyBand = VariantClassifier.ClassifyConditionBand(ad.Condition, ad.Title, ad.Description);
-                List<double> earlySold = user.SoldTracker.GetRecentSoldPrices(
-                    rule.Key, ad.CategoryId, 30, variantKey: earlyVar?.Key, conditionBand: earlyBand);
-                earlyTypical = user.History.TypicalPrice(
-                    rule.Key, ad.CategoryId, out earlyTypCount, earlySold,
-                    ad.Title, ad.Description, out _, listingCondition: ad.Condition);
+                if (!(earlyIsWinLaptop && (earlyVar == null || VariantClassifier.IsAmbiguousKey(earlyVar.Key))))
+                {
+                    string earlyBand = VariantClassifier.ClassifyConditionBand(ad.Condition, ad.Title, ad.Description);
+                    List<double> earlySold = user.SoldTracker.GetRecentSoldPrices(
+                        rule.Key, ad.CategoryId, 30, variantKey: earlyVar?.Key, conditionBand: earlyBand);
+                    earlyTypical = user.History.TypicalPrice(
+                        rule.Key, ad.CategoryId, out earlyTypCount, earlySold,
+                        ad.Title, ad.Description, out _, listingCondition: ad.Condition);
+                }
             }
             if (!(ad.Price >= 15 && earlyTypical > 0 && earlyTypCount >= 8 && ad.Price <= earlyTypical * 0.4))
             {
                 return Skip("Doesn't look broken (defect flag)", "other", $"Skipped (doesn't look broken, pre-detail): {ad.Title}");
+            }
+        }
+
+        // Reject low-saving far pickup-only ads BEFORE fetching detail pages (0 wasted requests / AI calls).
+        if (isFarPickupOnly && ad.Price > 0)
+        {
+            CatalogPriceResolution? preFarCat = productCatalog.ResolveForListing(ad, rule, user.History, user.SoldTracker);
+            double preFarTyp = 0;
+            int preFarCnt = 0;
+            string preFarLbl = "";
+            if (preFarCat == null && ad.CategoryId > 0)
+            {
+                bool preIsWinLaptop = Filters.ClassifyProductType(ad, rule) == Filters.ProductCategoryType.WindowsLaptop;
+                VariantInfo? preVar = VariantClassifier.Extract(ad.Title, rule.Query, ad.Description);
+                if (!(preIsWinLaptop && (preVar == null || VariantClassifier.IsAmbiguousKey(preVar.Key))))
+                {
+                    string preBand = VariantClassifier.ClassifyConditionBand(ad.Condition, ad.Title, ad.Description);
+                    List<double> preSold = user.SoldTracker.GetRecentSoldPrices(
+                        rule.Key, ad.CategoryId, 30, variantKey: preVar?.Key, conditionBand: preBand);
+                    preFarTyp = user.History.TypicalPrice(
+                        rule.Key, ad.CategoryId, out preFarCnt, preSold,
+                        ad.Title, ad.Description, out preFarLbl, listingCondition: ad.Condition);
+                }
+            }
+            Listing preProbe = new Listing
+            {
+                Source = ad.Source,
+                Title = ad.Title,
+                Description = ad.Description,
+                CategoryId = ad.CategoryId,
+                Price = ad.Price,
+                PriceType = ad.PriceType,
+                DistanceKm = ad.DistanceKm,
+                IsAuction = ad.IsAuction,
+                UsedFallbackParse = ad.UsedFallbackParse,
+                SellerType = ad.SellerType,
+                SellerYears = ad.SellerYears,
+                SellerReviewCount = ad.SellerReviewCount,
+                SellerVerificationKnown = ad.SellerVerificationKnown,
+                CatalogNormalPrice = preFarCat?.NormalPrice ?? 0,
+                CatalogIsFallback = preFarCat?.IsFallback ?? false,
+                CatalogSampleCount = preFarCat?.SampleCount ?? 0,
+                TypicalPrice = preFarCat != null ? preFarCat.NormalPrice : preFarTyp,
+                TypicalCount = preFarCat != null ? (preFarCat.IsFallback ? Math.Max(preFarCnt, 5) : preFarCat.SampleCount) : preFarCnt,
+                TypicalVariantLabel = preFarCat?.ProductName ?? preFarLbl,
+                DealGrade = preFarCat != null ? DealGrader.Evaluate(ad, rule, preFarCat.NormalPrice).Grade : DealGrade.None
+            };
+            if (ad.SellerVerificationKnown)
+            {
+                preProbe.SellerVerified = ad.SellerVerified;
+            }
+            if (!Filters.ShouldAllowFarPickupOnly(preProbe, rule, "", out _))
+            {
+                return Skip($"Pickup only ({ad.DistanceKm} km > {effectiveMaxKm} km)");
             }
         }
 
@@ -2652,7 +2713,7 @@ async Task<bool> TrySend(
     bool allowBonusBoost = false;
     if (!rule.IsCarRule)
     {
-        ad.BonusInfo = Filters.FindBundleBonus(ad.Title + "\n" + ad.Description, rule.Query, out allowBonusBoost);
+        ad.BonusInfo = Filters.FindBundleBonus(ad.Title + "\n" + ad.Description, rule.Query, out allowBonusBoost, rule.Category, ad.CategoryId > 0 ? ad.CategoryId : rule.SubCategory);
     }
     int priceLimit = (allowBonusBoost && effectiveMax > 0)
         ? (int)Math.Ceiling(effectiveMax * 1.5)
@@ -2786,6 +2847,8 @@ async Task<bool> TrySend(
 
     // TypicalPrice is unified with CatalogNormalPrice when the product is in the catalog;
     // otherwise computed per search + Marktplaats category ID + variant + condition band.
+    // Windows laptops with unknown/ambiguous variants stay blank so they never show misleading "% under" or fast-mover notes.
+    bool isWindowsLaptop = Filters.ClassifyProductType(ad, rule) == Filters.ProductCategoryType.WindowsLaptop;
     if (isMarktplaats && ad.Price > 0 && ad.CategoryId > 0)
     {
         VariantInfo? adVariant = VariantClassifier.Extract(ad.Title, rule.Query, ad.Description);
@@ -2793,16 +2856,23 @@ async Task<bool> TrySend(
         {
             user.History.UpdateVariant(ad.Id, adVariant);
         }
-        string adCondBand = VariantClassifier.ClassifyConditionBand(ad.Condition, ad.Title, ad.Description);
-        List<double> soldPrices = user.SoldTracker.GetRecentSoldPrices(
-            rule.Key, ad.CategoryId, 30, variantKey: adVariant?.Key, conditionBand: adCondBand);
-        double histTypical = user.History.TypicalPrice(
-            rule.Key, ad.CategoryId, out int count, soldPrices,
-            ad.Title, ad.Description, out string variantLabel, listingCondition: ad.Condition);
-        ad.TypicalPrice = histTypical;
-        ad.TypicalCount = count;
-        ad.TypicalVariantLabel = variantLabel;
-        ad.LiquidityNote = user.SoldTracker.GetLiquidityNote(rule.Key, ad.CategoryId, count, 30);
+        bool unknownLaptopVariant = isWindowsLaptop && (adVariant == null || VariantClassifier.IsAmbiguousKey(adVariant.Key));
+        if (!unknownLaptopVariant)
+        {
+            string adCondBand = VariantClassifier.ClassifyConditionBand(ad.Condition, ad.Title, ad.Description);
+            List<double> soldPrices = user.SoldTracker.GetRecentSoldPrices(
+                rule.Key, ad.CategoryId, 30, variantKey: adVariant?.Key, conditionBand: adCondBand);
+            double histTypical = user.History.TypicalPrice(
+                rule.Key, ad.CategoryId, out int count, soldPrices,
+                ad.Title, ad.Description, out string variantLabel, listingCondition: ad.Condition);
+            ad.TypicalPrice = histTypical;
+            ad.TypicalCount = count;
+            ad.TypicalVariantLabel = variantLabel;
+            ad.LiquidityNote = user.SoldTracker.GetLiquidityNote(
+                rule.Key, ad.CategoryId, count, 30,
+                variantKey: adVariant?.Key,
+                strictVariant: adVariant?.StrictIsolation == true || isWindowsLaptop);
+        }
     }
 
     if (catalogPrice != null && catalogPrice.NormalPrice > 0)
@@ -2965,13 +3035,27 @@ async Task<bool> TrySend(
         }
     }
 
+    if (isFarPickupOnly)
+    {
+        if (!Filters.ShouldAllowFarPickupOnly(ad, rule, alert, out string farPickupNotice))
+        {
+            return Skip($"Pickup only ({ad.DistanceKm} km > {effectiveMaxKm} km)");
+        }
+        ad.FarPickupNotice = farPickupNotice;
+        if (alert.Equals("URGENT", StringComparison.OrdinalIgnoreCase))
+        {
+            alert = "";
+        }
+    }
+
     bool isDefectContext = rule.Defect || Filters.QueryHasFaultWords(rule.Query);
     List<(bool Good, string Title, double Price)> feedbackExamples = EventLog.GetFeedbackExamples(rule.Key, 3, 3, userHash: EventLog.HashUser(user.ChatId));
-    AiPriority aiPriority = AiGrader.ClassifyPriority(rule, alert);
+    AiPriority aiPriority = isFarPickupOnly ? AiPriority.Normal : AiGrader.ClassifyPriority(rule, alert);
     bool hasCachedAi = user.AiGrader.TryGetCachedGrade(ad, rule, out _);
     bool aiReady = user.AiGrader.IsReady(user.Settings);
     bool canAffordAi = hasCachedAi || user.AiGrader.CanAfford(user.Settings, aiPriority, user.IsOwner, out string earlyAiLimit);
     bool instantUrgentAi = rule.Urgent &&
+                           !isFarPickupOnly &&
                            !ad.IsAuction &&
                            aiReady &&
                            !hasCachedAi &&
@@ -3003,7 +3087,7 @@ async Task<bool> TrySend(
                 }
                 if (alert == "SUPER DEAL")
                 {
-                    alert = rule.Urgent ? "URGENT" : "";
+                    alert = (rule.Urgent && !isFarPickupOnly) ? "URGENT" : "";
                 }
             }
 
@@ -3013,7 +3097,8 @@ async Task<bool> TrySend(
             ad.AiMaxBid = aiGrade.MaxBid;
             ad.AiPlate = aiGrade.Plate;
             ad.AiOpener = aiGrade.Opener;
-            if (!string.IsNullOrWhiteSpace(aiGrade.KeyboardKey))
+            if (!string.IsNullOrWhiteSpace(aiGrade.KeyboardKey) &&
+                !VariantClassifier.HasLowEndLaptopCpu(ad.Title, ad.Description))
             {
                 var (kbEra, kbCue) = AiGrader.ClassifyKeyboardKeyToEra(aiGrade.KeyboardKey);
                 ad.LaptopKeyboardEra = kbEra;
@@ -3232,7 +3317,7 @@ async Task<bool> TrySend(
                             }
                             if (editedAlert == "SUPER DEAL")
                             {
-                                editedAlert = rule.Urgent ? "URGENT" : "";
+                                editedAlert = (rule.Urgent && !isFarPickupOnly) ? "URGENT" : "";
                             }
                         }
 
@@ -3242,7 +3327,8 @@ async Task<bool> TrySend(
                         ad.AiMaxBid = bgGrade.MaxBid;
                         ad.AiPlate = bgGrade.Plate;
                         ad.AiOpener = bgGrade.Opener;
-                        if (!string.IsNullOrWhiteSpace(bgGrade.KeyboardKey))
+                        if (!string.IsNullOrWhiteSpace(bgGrade.KeyboardKey) &&
+                            !VariantClassifier.HasLowEndLaptopCpu(ad.Title, ad.Description))
                         {
                             var (bgKbEra, bgKbCue) = AiGrader.ClassifyKeyboardKeyToEra(bgGrade.KeyboardKey);
                             ad.LaptopKeyboardEra = bgKbEra;
@@ -3696,6 +3782,13 @@ async Task<bool> CheckCategoryFirehose()
         preparedBuckets.Add((bucket, catUsersForBucket, bucketHasUrgent, bucketAllSlow, priorityTier));
     }
 
+    HashSet<string> blindFeedKeys = blindBuckets.GetBlindFeedKeys();
+    HashSet<string> healthyFeedKeys = new HashSet<string>(
+        preparedBuckets
+            .Select(p => p.Bucket.FeedKey)
+            .Where(k => !blindFeedKeys.Contains(k)),
+        StringComparer.OrdinalIgnoreCase);
+
     const int MaxSlowBucketDeferMinutes = 15;
     DateTime nowUtc = DateTime.UtcNow;
     bool IsBucketStarved(string feedKey, int priorityTier)
@@ -3754,6 +3847,7 @@ async Task<bool> CheckCategoryFirehose()
         bool catchUpOverflowed = false;
         bool catchUpIncomplete = false;
 
+        int bucketMinEuros = SearchScheduler.GetEffectiveBucketMinPriceEuros(bucket, healthyFeedKeys);
         int bucketMaxEuros = bucket.IsHighBand
             ? bucket.MaxRulePriceEuros
             : SearchScheduler.ComputeApiMaxPriceEuros(
@@ -3794,7 +3888,7 @@ async Task<bool> CheckCategoryFirehose()
         {
             string baseUrl =
                 $"https://www.marktplaats.nl/lrp/api/search?l1CategoryId={bucket.L1Category}&l2CategoryIds={bucket.L2SubCategory}&limit=30&sortBy=SORT_INDEX&sortOrder=DECREASING&postcode={Uri.EscapeDataString(owner.Postcode)}" +
-                SearchScheduler.BuildPriceRangeQueryParam(bucketMaxEuros, bucket.MinRulePriceEuros);
+                SearchScheduler.BuildPriceRangeQueryParam(bucketMaxEuros, bucketMinEuros);
 
             List<Listing> allFetchedAds = new List<Listing>();
             HashSet<string> seenRawIdsThisRun = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -3905,7 +3999,7 @@ async Task<bool> CheckCategoryFirehose()
                 fetchPageAsync: offset =>
                 {
                     string pageUrl = offset > 0 ? $"{baseUrl}&offset={offset}" : baseUrl;
-                    string pageCacheKey = $"cat|{feedKey}|{owner.Postcode}|min:{bucket.MinRulePriceEuros}|max:{bucketMaxEuros}|off:{offset}";
+                    string pageCacheKey = $"cat|{feedKey}|{owner.Postcode}|min:{bucketMinEuros}|max:{bucketMaxEuros}|off:{offset}";
                     return FetchListingsWithStatus(pageUrl, pageCacheKey, bypassCache: true, requestKind: "firehose");
                 },
                 currentWatermark: newest,

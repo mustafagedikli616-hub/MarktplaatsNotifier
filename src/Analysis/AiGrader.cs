@@ -751,13 +751,18 @@ public class AiGrader
         return true;
     }
 
-    // Returns true when the CPU generation is stated in title/description, a 4-digit year appears in the title,
-    // or a 4-digit year appears next to an explicit model/build-year keyword in the description
+    // Returns true when the CPU class/generation is stated in title/description (including Celeron/Pentium/Atom,
+    // whose class is already known and must not be overridden by a keyboard-era check), a 4-digit year appears
+    // in the title, or a 4-digit year appears next to an explicit model/build-year keyword in the description
     // (ignores unrelated description years like "gekocht in 2023" or "accu vervangen 2024").
     public static bool HasKnownLaptopAgeInText(Listing ad)
     {
         string title = (ad.Title ?? "").Trim();
         string desc = (ad.Description ?? "").Trim();
+        if (VariantClassifier.HasLowEndLaptopCpu(title, desc))
+        {
+            return true;
+        }
         if (title.Length > 0 && (KnownLaptopCpuGenRegex.IsMatch(title) || TitleYearRegex.IsMatch(title)))
         {
             return true;
@@ -1178,9 +1183,12 @@ public class AiGrader
         string plateSchema = isCar ? ",\"plate\":\"Dutch plate like AB-123-C or empty\"" : "";
 
         bool isWinLaptop = IsWindowsLaptopCandidate(ad, rule);
-        string keyboardInstruction = isWinLaptop
-            ? "If any photo clearly shows the laptop keyboard's bottom row, identify the Windows/Copilot key icon and set \"keyboard_key\" to \"copilot\" (dedicated Copilot key), \"win11\" (flat 4-square Windows 11 grid), \"win10\" (slanted/angled Windows 8/10 panes), \"win7\" (older wavy/round logo), or \"none\". When the text omits the CPU generation/year and a photo shows a flat square Win11 or Copilot key (2021+), treat it as satisfying an '8th gen or newer' requirement.\n"
+        string laptopCpuRule = (isWinLaptop || Filters.RuleRequiresEighthGenOrNewer(rule))
+            ? "LAPTOP CPU RULE: \"8th gen or newer\" strictly means Intel Core i3/i5/i7/i9 8th gen+ (or Core Ultra) or AMD Ryzen. Celeron, Pentium, and Atom (including N4000/N4120/N5000/N5030/N100/N200) NEVER meet it, whatever the release year or keyboard key — NEVER return verdict \"BUY\" when the buyer asks for 8th gen+ and the laptop uses Celeron, Pentium, or Atom. The keyboard-era result must NEVER override a known CPU class.\n"
             : "";
+        string keyboardInstruction = laptopCpuRule + (isWinLaptop
+            ? "If any photo clearly shows the laptop keyboard's bottom row, identify the Windows/Copilot key icon and set \"keyboard_key\" to \"copilot\" (dedicated Copilot key), \"win11\" (flat 4-square Windows 11 grid), \"win10\" (slanted/angled Windows 8/10 panes), \"win7\" (older wavy/round logo), or \"none\". ONLY when the text omits the CPU class/generation and model year may a flat square Win11 or Copilot key (2021+) be treated as a newer-era hint (and it still never overrides Celeron/Pentium/Atom or an older Core generation).\n"
+            : "");
         string keyboardSchema = isWinLaptop ? ",\"keyboard_key\":\"copilot|win11|win10|win7|none\"" : "";
 
         string underBudgetInstruction = ad.Price > 0 && rule.MaxPrice > 0 && ad.Price <= rule.MaxPrice

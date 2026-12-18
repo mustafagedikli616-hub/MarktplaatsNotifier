@@ -102,6 +102,7 @@ public class Listing
     public string FaultReason { get; set; } = "";
     public string ScamWarning { get; set; } = "";
     public string BonusInfo { get; set; } = "";
+    public string FarPickupNotice { get; set; } = "";
     public bool IsAuction { get; set; } = false;
     public DateTime AuctionEndsAtUtc { get; set; } = DateTime.MinValue;
     public bool OverBudget { get; set; } = false;

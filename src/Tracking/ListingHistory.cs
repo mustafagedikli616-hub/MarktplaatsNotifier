@@ -375,6 +375,7 @@ public class ListingHistory
     }
 
     private const int MinListingsForVariantTypical = 5;
+    public const int MinListingsForLaptopTypical = 8;
 
     // Computes median typical price per search + category ID (matches both composite searchKey and legacy query-only history entries)
     public double TypicalPrice(string searchKeyOrQuery, int category, out int count, IEnumerable<double>? extraPrices = null)
@@ -408,6 +409,18 @@ public class ListingHistory
         VariantInfo? targetVariant = !string.IsNullOrWhiteSpace(listingTitle)
             ? VariantClassifier.Extract(listingTitle, baseQuery, listingDescription ?? "")
             : null;
+
+        // Unknown/ambiguous Windows laptop variants (e.g. missing CPU class or Latitude/ThinkPad series)
+        // never compute a typical price or "% under" against a blended or unknown pool.
+        bool isLaptopCategory = category == 339;
+        bool isLaptopVariant = targetVariant != null &&
+                               targetVariant.Family.Equals("laptop", StringComparison.OrdinalIgnoreCase);
+        if ((isLaptopVariant && VariantClassifier.IsAmbiguousKey(targetVariant!.Key)) ||
+            (isLaptopCategory && !string.IsNullOrWhiteSpace(listingTitle) && targetVariant == null))
+        {
+            count = 0;
+            return 0;
+        }
 
         string targetConditionBand = (!string.IsNullOrWhiteSpace(listingTitle) || !string.IsNullOrWhiteSpace(listingCondition))
             ? VariantClassifier.ClassifyConditionBand(listingCondition, listingTitle, listingDescription)
@@ -459,7 +472,8 @@ public class ListingHistory
 
         if (targetVariant != null)
         {
-            if (prices.Count >= MinListingsForVariantTypical)
+            int requiredVariantSamples = isLaptopVariant ? MinListingsForLaptopTypical : MinListingsForVariantTypical;
+            if (prices.Count >= requiredVariantSamples)
             {
                 variantLabel = targetConditionBand == VariantClassifier.ConditionNew
                     ? $"{targetVariant.Label} · nieuw/sealed"
