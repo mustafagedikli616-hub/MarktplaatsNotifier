@@ -3754,15 +3754,47 @@ async Task<bool> CheckCategoryFirehose()
         bool catchUpOverflowed = false;
         bool catchUpIncomplete = false;
 
-        int bucketMaxEuros = SearchScheduler.ComputeApiMaxPriceEuros(
-            catUsers.SelectMany(cu => cu.Rules.Select(r => (r, cu.User.AutoPrices.GetEffectiveMaxPrice(r)))));
+        int bucketMaxEuros = bucket.IsHighBand
+            ? bucket.MaxRulePriceEuros
+            : SearchScheduler.ComputeApiMaxPriceEuros(
+                catUsers.SelectMany(cu => cu.Rules.Select(r => (r, cu.User.AutoPrices.GetEffectiveMaxPrice(r)))));
         bool bucketIsPriceCapped = bucketMaxEuros >= 0;
+
+        // When polling the low price band, also match sibling #hi rules on ads strictly below bucket.MaxRulePriceEuros
+        // so deep steals (e.g. a €250 gaming PC or €500 RTX 4080) aren't missed by the #hi bucket's min_price floor.
+        // Does NOT affect tier, wait, API cap, warm-up consumption, or overflow/blind handling of the low bucket.
+        List<(UserSession User, List<(SearchRule Rule, bool IsExtraHigh)> Rules)> matchUsers = catUsers
+            .Select(cu => (cu.User, cu.Rules.Select(r => (r, false)).ToList()))
+            .ToList();
+        if (!bucket.IsHighBand && bucket.MaxRulePriceEuros < int.MaxValue)
+        {
+            string hiSiblingKey = feedKey + FirehoseBucket.HighBandSuffix;
+            var hiSibling = preparedBuckets.FirstOrDefault(p => p.Bucket.FeedKey.Equals(hiSiblingKey, StringComparison.OrdinalIgnoreCase));
+            if (hiSibling.Bucket != null)
+            {
+                Dictionary<string, List<(SearchRule Rule, bool IsExtraHigh)>> byUser = matchUsers
+                    .ToDictionary(x => x.User.ChatId, x => x.Rules, StringComparer.OrdinalIgnoreCase);
+                foreach (var (hiUser, hiRules) in hiSibling.CatUsers)
+                {
+                    if (!byUser.TryGetValue(hiUser.ChatId, out var list))
+                    {
+                        list = new List<(SearchRule, bool)>();
+                        byUser[hiUser.ChatId] = list;
+                        matchUsers.Add((hiUser, list));
+                    }
+                    foreach (SearchRule hr in hiRules)
+                    {
+                        list.Add((hr, true));
+                    }
+                }
+            }
+        }
 
         try
         {
             string baseUrl =
                 $"https://www.marktplaats.nl/lrp/api/search?l1CategoryId={bucket.L1Category}&l2CategoryIds={bucket.L2SubCategory}&limit=30&sortBy=SORT_INDEX&sortOrder=DECREASING&postcode={Uri.EscapeDataString(owner.Postcode)}" +
-                SearchScheduler.BuildPriceRangeQueryParam(bucketMaxEuros);
+                SearchScheduler.BuildPriceRangeQueryParam(bucketMaxEuros, bucket.MinRulePriceEuros);
 
             List<Listing> allFetchedAds = new List<Listing>();
             HashSet<string> seenRawIdsThisRun = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -3791,7 +3823,7 @@ async Task<bool> CheckCategoryFirehose()
             async Task ProcessFirehoseNormalAdAsync(Listing ad, int pageNumber, bool isOld)
             {
                 string viaPath = pageNumber == 1 ? "feed" : "catch-up";
-                foreach (var (u, catRules) in catUsers)
+                foreach (var (u, userEvalRules) in matchUsers)
                 {
                     List<string>? matchedKeys = null;
                     List<string>? dropKeys = null;
@@ -3799,8 +3831,13 @@ async Task<bool> CheckCategoryFirehose()
                     bool alreadySeen = isOld || u.HasSeen(ad.Id);
                     warmupRulesByUser.TryGetValue(u.ChatId, out HashSet<string>? userWarmupSet);
 
-                    foreach (SearchRule rule in catRules)
+                    foreach (var (rule, isExtraHigh) in userEvalRules)
                     {
+                        if (isExtraHigh && ad.Price >= bucket.MaxRulePriceEuros)
+                        {
+                            continue;
+                        }
+
                         if (rule.SubCategory != 0 && ad.CategoryId != 0 && ad.CategoryId != rule.SubCategory)
                         {
                             continue;
@@ -3814,7 +3851,9 @@ async Task<bool> CheckCategoryFirehose()
                             continue;
                         }
 
-                        bool ruleWarmingUp = userWarmupSet != null && userWarmupSet.Contains(rule.Key);
+                        bool ruleWarmingUp = isExtraHigh
+                            ? u.HasRuleWarmupNeeded(rule.Key)
+                            : (userWarmupSet != null && userWarmupSet.Contains(rule.Key));
 
                         // Only mark History entries uncapped when no PriceCents cap was applied (DailyUncappedSurvey supplies uncapped medians)
                         double oldPrice = u.History.Remember(ad, rule.Key, uncapped: !bucketIsPriceCapped);
@@ -3866,7 +3905,7 @@ async Task<bool> CheckCategoryFirehose()
                 fetchPageAsync: offset =>
                 {
                     string pageUrl = offset > 0 ? $"{baseUrl}&offset={offset}" : baseUrl;
-                    string pageCacheKey = $"cat|{feedKey}|{owner.Postcode}|max:{bucketMaxEuros}|off:{offset}";
+                    string pageCacheKey = $"cat|{feedKey}|{owner.Postcode}|min:{bucket.MinRulePriceEuros}|max:{bucketMaxEuros}|off:{offset}";
                     return FetchListingsWithStatus(pageUrl, pageCacheKey, bypassCache: true, requestKind: "firehose");
                 },
                 currentWatermark: newest,
@@ -4936,10 +4975,19 @@ Task marktplaatsLoop = Task.Run(async () =>
                 await HandleError(slot.FetchQuery, ex);
             }
 
-            string slotFeedKey = slot.Category != "" && slot.SubCategory > 0 ? $"{slot.Category}/{slot.SubCategory}" : "";
-            bool bucketOverflowedRecently = slotFeedKey != "" && IsBucketRecentlyOverflowed(slotFeedKey);
+            Dictionary<string, FirehoseBucket>? coveredForDone = slot.CoveredByFirehose && !lastOverflowUtcByBucket.IsEmpty
+                ? BuildSharedCoveredFirehoseBuckets(blindBuckets.GetBlindFeedKeys())
+                : null;
             foreach (var (subUser, sub) in resolvedSubs)
             {
+                bool bucketOverflowedRecently = false;
+                if (sub.CoveredByFirehose && coveredForDone != null && sub.Rules.Count > 0)
+                {
+                    SearchRule firstRule = sub.Rules[0];
+                    int effMax = Math.Max(firstRule.MaxPrice, subUser.AutoPrices.GetEffectiveMaxPrice(firstRule));
+                    FirehoseBucket? covering = SearchScheduler.TryGetCoveringBucket(firstRule, coveredForDone, subUser.Settings.FastCategoryMode, effMax);
+                    bucketOverflowedRecently = covering != null && IsBucketRecentlyOverflowed(covering.FeedKey);
+                }
                 subUser.Scheduler.Done(
                     sub.OriginalSlotKey,
                     foundNew,
@@ -4948,7 +4996,7 @@ Task marktplaatsLoop = Task.Run(async () =>
                     quiet,
                     sub.CoveredByFirehose,
                     slow: slot.Slow,
-                    recentlyOverflowedBucket: sub.CoveredByFirehose && bucketOverflowedRecently);
+                    recentlyOverflowedBucket: bucketOverflowedRecently);
             }
             await Task.Delay(250);
         }

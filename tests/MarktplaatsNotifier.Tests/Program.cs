@@ -4281,6 +4281,126 @@ try
         knownGenEra == "" && knownTitleYearEra == "" && knownModelYearEra == "" && knownRyzenEra == "" &&
         boughtYearEra == "mid" && kbAgeCalls == 1 && kbAgeGrader.KeyboardEraChecksToday == 1);
 
+    // 28.22 Item 17: High-price second firehose bucket (#hi) when >=2 rules sit above price-band cap
+    List<SearchRule> pc328Rules = new List<SearchRule>
+    {
+        new SearchRule { Query = "pc", MaxPrice = 100, Category = "322", SubCategory = 328 },
+        new SearchRule { Query = "pc zonder voeding", MaxPrice = 80, Category = "322", SubCategory = 328 },
+        new SearchRule { Query = "pc zonder ssd", MaxPrice = 100, Category = "322", SubCategory = 328 },
+        new SearchRule { Query = "zonder ram", MaxPrice = 70, Category = "322", SubCategory = 328 },
+        new SearchRule { Query = "dell precision", MaxPrice = 150, Category = "322", SubCategory = 328 },
+        new SearchRule { Query = "precision 5820", MaxPrice = 300, Category = "322", SubCategory = 328 },
+        new SearchRule { Query = "thinkstation", MaxPrice = 120, Category = "322", SubCategory = 328 },
+        new SearchRule { Query = "optiplex", MaxPrice = 80, Category = "322", SubCategory = 328 },
+        new SearchRule { Query = "elitedesk", MaxPrice = 80, Category = "322", SubCategory = 328 },
+        new SearchRule { Query = "lenovo tiny", MaxPrice = 140, Category = "322", SubCategory = 328 },
+        new SearchRule { Query = "m70q", MaxPrice = 140, Category = "322", SubCategory = 328 },
+        new SearchRule { Query = "optiplex micro", MaxPrice = 120, Category = "322", SubCategory = 328 },
+        new SearchRule { Query = "elitedesk mini", MaxPrice = 80, Category = "322", SubCategory = 328 },
+        new SearchRule { Query = "prodesk mini", MaxPrice = 70, Category = "322", SubCategory = 328 },
+        new SearchRule { Query = "intel nuc", MaxPrice = 70, Category = "322", SubCategory = 328 },
+        new SearchRule { Query = "partij computers", MaxPrice = 250, Category = "322", SubCategory = 328, Slow = true },
+        new SearchRule { Query = "partij pc", MaxPrice = 250, Category = "322", SubCategory = 328, Slow = true },
+        // 10 expensive PC lines above the €300 cap -> 322/328#hi
+        new SearchRule { Query = "gaming pc", MaxPrice = 600, Category = "322", SubCategory = 328 },
+        new SearchRule { Query = "pc moet weg", MaxPrice = 400, Category = "322", SubCategory = 328 },
+        new SearchRule { Query = "rtx 3060", MaxPrice = 450, Category = "322", SubCategory = 328, Slow = true },
+        new SearchRule { Query = "rtx 3070", MaxPrice = 550, Category = "322", SubCategory = 328, Slow = true },
+        new SearchRule { Query = "rtx 3080 pc", MaxPrice = 800, Category = "322", SubCategory = 328, Slow = true },
+        new SearchRule { Query = "rtx 4060 pc", MaxPrice = 575, Category = "322", SubCategory = 328, Slow = true },
+        new SearchRule { Query = "rx 6700 xt pc", MaxPrice = 550, Category = "322", SubCategory = 328, Slow = true },
+        new SearchRule { Query = "rx 6600", MaxPrice = 420, Category = "322", SubCategory = 328, Slow = true },
+        new SearchRule { Query = "5800x3d pc", MaxPrice = 750, Category = "322", SubCategory = 328, Slow = true },
+        new SearchRule { Query = "hp z4", MaxPrice = 350, Category = "322", SubCategory = 328, Slow = true }
+    };
+    List<SearchRule> ram331Rules = new List<SearchRule>
+    {
+        new SearchRule { Query = "ddr5 16gb", MaxPrice = 150, Category = "322", SubCategory = 331 },
+        new SearchRule { Query = "ddr4 32gb", MaxPrice = 140, Category = "322", SubCategory = 331 },
+        new SearchRule { Query = "ddr4 16gb", MaxPrice = 55, Category = "322", SubCategory = 331 },
+        new SearchRule { Query = "ram partij", MaxPrice = 60, Category = "322", SubCategory = 331 },
+        new SearchRule { Query = "ddr4 sodimm", MaxPrice = 40, Category = "322", SubCategory = 331, Slow = true },
+        // Only 1 rule above €200 cap -> MUST stay a direct keyword slot (no 322/331#hi)
+        new SearchRule { Query = "ddr5 32gb", MaxPrice = 350, Category = "322", SubCategory = 331 }
+    };
+    List<SearchRule> combinedHiRules = pc328Rules.Concat(ram331Rules).ToList();
+    List<FirehoseBucket> hiPlanned = SearchScheduler.PlanFirehoseBuckets(combinedHiRules, hotSubCategoryThreshold: 2);
+    Dictionary<string, FirehoseBucket> hiCovered = SearchScheduler.GetCoveredBuckets(combinedHiRules, hotSubCategoryThreshold: 2);
+    List<KeywordFetchSlot> hiSlots = SearchScheduler.PlanKeywordSlots(combinedHiRules, fastCategoryMode: true, hotSubCategoryThreshold: 2, sharedCoveredBuckets: hiCovered);
+    FirehoseBucket? pcLow = hiPlanned.FirstOrDefault(b => b.FeedKey == "322/328");
+    FirehoseBucket? pcHi = hiPlanned.FirstOrDefault(b => b.FeedKey == "322/328#hi");
+    FirehoseBucket? ramHi = hiPlanned.FirstOrDefault(b => b.FeedKey == "322/331#hi");
+    int pcLowMatchCount = pc328Rules.Count(r => pcLow != null && pcLow.MatchesRule(r, null));
+    int pcHiMatchCount = pc328Rules.Count(r => pcHi != null && pcHi.MatchesRule(r, null));
+    int pcDirectCount = hiSlots.Count(s => !s.CoveredByFirehose && s.SubCategory == 328);
+    bool pcAllExactlyOneBucket = pc328Rules.All(r =>
+        hiPlanned.Count(b => b.MatchesRule(r, null)) == 1 &&
+        SearchScheduler.IsCoveredByFirehose(r, hiCovered, fastCategoryMode: true));
+    SearchRule ddr532Rule = ram331Rules[^1];
+    bool ddr532IsDirect = !SearchScheduler.IsCoveredByFirehose(ddr532Rule, hiCovered, fastCategoryMode: true) &&
+                          hiSlots.Any(s => !s.CoveredByFirehose && s.Rules.Any(sr => sr.Query == "ddr5 32gb"));
+    // Blind #hi isolation: only the 10 expensive PC rules fall back to direct keyword slots; 17 cheap stay covered
+    HashSet<string> hiBlindOnly = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "322/328#hi" };
+    Dictionary<string, FirehoseBucket> hiAfterBlind = SearchScheduler.GetCoveredBuckets(pc328Rules, hotSubCategoryThreshold: 2, blindFeedKeys: hiBlindOnly);
+    int cheapCoveredWhenHiBlind = pc328Rules.Take(17).Count(r => SearchScheduler.IsCoveredByFirehose(r, hiAfterBlind, true));
+    int expCoveredWhenHiBlind = pc328Rules.Skip(17).Count(r => SearchScheduler.IsCoveredByFirehose(r, hiAfterBlind, true));
+    // Independent tier: when all #hi rules are slow, #hi tier is 2 while low stays 1
+    List<SearchRule> allSlowHiRules = pc328Rules.Skip(17).Select(r => new SearchRule { Query = r.Query, MaxPrice = r.MaxPrice, Category = r.Category, SubCategory = r.SubCategory, Slow = true }).ToList();
+    int lowTier = SearchScheduler.GetBucketPriorityTier(pc328Rules.Take(17));
+    int slowHiTier = SearchScheduler.GetBucketPriorityTier(allSlowHiRules);
+    // Overflow isolation: only 322/328#hi overflowing accelerates gaming pc, not pc
+    SearchScheduler hiOvSched = new SearchScheduler();
+    hiOvSched.EnsureFirehoseBackupScheduled(pc328Rules, fastCategoryMode: true, sharedCoveredBuckets: hiCovered,
+        recentlyOverflowedFeedKeys: new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "322/328#hi" });
+    int gamingPcOvSec = hiOvSched.SecondsUntil("gaming pc|322/328");
+    int cheapPcOvSec = hiOvSched.SecondsUntil("pc|322/328");
+    // Separate ProcessedIdStore scopes
+    ProcessedIdStore hiScopeStore = new ProcessedIdStore();
+    hiScopeStore.MarkProcessed("cat:322/328", "m999001", tpNow);
+    bool separateScopes = hiScopeStore.Contains("cat:322/328", "m999001", tpNow) && !hiScopeStore.Contains("cat:322/328#hi", "m999001", tpNow);
+    // 17b: 2 all-slow high rules -> NO #hi (both stay keyword); 3 all-slow -> YES #hi; 2 with >=1 non-slow -> YES #hi
+    List<SearchRule> twoSlowHiRules = new List<SearchRule>
+    {
+        new SearchRule { Query = "5700x", MaxPrice = 100, Category = "322", SubCategory = 343, Slow = true },
+        new SearchRule { Query = "5800x3d", MaxPrice = 180, Category = "322", SubCategory = 343, Slow = true },
+        new SearchRule { Query = "7800x3d", MaxPrice = 180, Category = "322", SubCategory = 343, Slow = true },
+        new SearchRule { Query = "epyc", MaxPrice = 400, Category = "322", SubCategory = 343, Slow = true },
+        new SearchRule { Query = "threadripper", MaxPrice = 400, Category = "322", SubCategory = 343, Slow = true }
+    };
+    List<FirehoseBucket> twoSlowBuckets = SearchScheduler.PlanFirehoseBuckets(twoSlowHiRules, hotSubCategoryThreshold: 2);
+    Dictionary<string, FirehoseBucket> twoSlowCov = SearchScheduler.GetCoveredBuckets(twoSlowHiRules, hotSubCategoryThreshold: 2);
+    List<KeywordFetchSlot> twoSlowSlots = SearchScheduler.PlanKeywordSlots(twoSlowHiRules, true, 2, sharedCoveredBuckets: twoSlowCov);
+    bool twoSlowNoHi = twoSlowBuckets.All(b => b.FeedKey != "322/343#hi") &&
+                       twoSlowSlots.Any(s => !s.CoveredByFirehose && s.Rules.Any(r => r.Query == "epyc")) &&
+                       twoSlowSlots.Any(s => !s.CoveredByFirehose && s.Rules.Any(r => r.Query == "threadripper"));
+    List<SearchRule> threeSlowHiRules = new List<SearchRule>(twoSlowHiRules)
+    {
+        new SearchRule { Query = "12600k", MaxPrice = 100, Category = "322", SubCategory = 343, Slow = true },
+        new SearchRule { Query = "12700k", MaxPrice = 120, Category = "322", SubCategory = 343, Slow = true },
+        new SearchRule { Query = "9950x3d", MaxPrice = 420, Category = "322", SubCategory = 343, Slow = true }
+    };
+    bool threeSlowGetsHi = SearchScheduler.PlanFirehoseBuckets(threeSlowHiRules, hotSubCategoryThreshold: 2).Any(b => b.FeedKey == "322/343#hi");
+    List<SearchRule> twoMixedHiRules = twoSlowHiRules.Select(r => r.Query == "epyc"
+        ? new SearchRule { Query = r.Query, MaxPrice = r.MaxPrice, Category = r.Category, SubCategory = r.SubCategory, Slow = false }
+        : r).ToList();
+    bool twoMixedGetsHi = SearchScheduler.PlanFirehoseBuckets(twoMixedHiRules, hotSubCategoryThreshold: 2).Any(b => b.FeedKey == "322/343#hi");
+
+    Check("28.22 High-price #hi firehose bucket: 322/328 splits into 2 buckets (17 low + 10 #hi, 0 direct), 1-rule & 2-all-slow stay keyword, 3-slow & 2-mixed get #hi, min/max param, blind/tier/overflow/scope isolated",
+        pcLow != null && pcHi != null && ramHi == null &&
+        !pcLow.IsHighBand && pcLow.MinRulePriceEuros == 0 && pcLow.MaxRulePriceEuros == 300 &&
+        pcHi.IsHighBand && pcHi.MinRulePriceEuros == 300 && pcHi.MaxRulePriceEuros == 800 &&
+        pcLowMatchCount == 17 && pcHiMatchCount == 10 && pcDirectCount == 0 && pcAllExactlyOneBucket &&
+        ddr532IsDirect &&
+        twoSlowNoHi && threeSlowGetsHi && twoMixedGetsHi &&
+        SearchScheduler.TryGetCoveringBucket(pc328Rules[0], hiCovered, true)?.FeedKey == "322/328" &&
+        SearchScheduler.TryGetCoveringBucket(pc328Rules[17], hiCovered, true)?.FeedKey == "322/328#hi" &&
+        SearchScheduler.BuildPriceRangeQueryParam(300, 0) == "&attributeRanges[]=PriceCents:0:30000" &&
+        SearchScheduler.BuildPriceRangeQueryParam(800, 300) == "&attributeRanges[]=PriceCents:30000:80000" &&
+        cheapCoveredWhenHiBlind == 17 && expCoveredWhenHiBlind == 0 &&
+        lowTier == 1 && slowHiTier == 2 &&
+        gamingPcOvSec <= 1500 && cheapPcOvSec >= 450 &&
+        separateScopes);
+
     Console.WriteLine($"\n=== RESULT: {passed} passed, {failed} failed ===");
     Environment.Exit(failed == 0 ? 0 : 1);
 }

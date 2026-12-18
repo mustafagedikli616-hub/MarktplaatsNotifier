@@ -5,8 +5,13 @@ public record FirehoseBucket(
     string L1Category,
     int L2SubCategory,
     bool IsHotSubCategory,
-    int MaxRulePriceEuros = int.MaxValue)
+    int MaxRulePriceEuros = int.MaxValue,
+    int MinRulePriceEuros = 0)
 {
+    public const string HighBandSuffix = "#hi";
+
+    public bool IsHighBand => MinRulePriceEuros > 0;
+
     public bool IsValuableOrBusy(bool hasUrgentRule)
     {
         return IsHotSubCategory ||
@@ -23,6 +28,10 @@ public record FirehoseBucket(
         }
 
         int ruleMax = effectiveMaxPrice >= 0 ? Math.Max(rule.MaxPrice, effectiveMaxPrice) : rule.MaxPrice;
+        if (MinRulePriceEuros > 0 && ruleMax <= MinRulePriceEuros)
+        {
+            return false;
+        }
         if (MaxRulePriceEuros < int.MaxValue && ruleMax > MaxRulePriceEuros)
         {
             return false;
@@ -645,13 +654,13 @@ public class SearchScheduler
             {
                 string key = rule.Key;
                 int effMax = EffectiveRuleMax(rule, getEffectiveMax);
-                if (!IsCoveredByFirehose(rule, coveredBuckets, fastCategoryMode, effMax) || nextCheckUtc.ContainsKey(key))
+                FirehoseBucket? covering = TryGetCoveringBucket(rule, coveredBuckets, fastCategoryMode, effMax);
+                if (covering == null || nextCheckUtc.ContainsKey(key))
                 {
                     continue;
                 }
 
-                string feedKey = $"{rule.Category}/{rule.SubCategory}";
-                bool overflowedBucket = recentlyOverflowedFeedKeys != null && recentlyOverflowedFeedKeys.Contains(feedKey);
+                bool overflowedBucket = recentlyOverflowedFeedKeys != null && recentlyOverflowedFeedKeys.Contains(covering.FeedKey);
                 if (overflowedBucket && !(rule.Slow && !rule.Urgent))
                 {
                     double ovDelay = ApplyJitter(OverflowFirehoseBackupMinSeconds + (idx % 6) * 50);
@@ -929,22 +938,35 @@ public class SearchScheduler
                 .Select(x => (x.Rule, Math.Max(x.Rule.MaxPrice, x.EffectiveMax)))
                 .ToList();
             int priceBandCap = ComputeBucketPriceBandCap(withMax.Select(x => x.Max));
-            int eligibleCount = withMax.Count(x => x.Max <= priceBandCap);
-            if (eligibleCount < threshold)
+            string baseFeedKey = $"{group.Key.Cat}/{group.Key.Sub}";
+            int lowCount = withMax.Count(x => x.Max <= priceBandCap);
+            if (lowCount >= threshold)
             {
-                continue;
+                built.Add((
+                    new FirehoseBucket(baseFeedKey, group.Key.Cat, group.Key.Sub, IsHotSubCategory: true, MaxRulePriceEuros: priceBandCap),
+                    lowCount));
             }
 
-            string feedKey = $"{group.Key.Cat}/{group.Key.Sub}";
-            built.Add((
-                new FirehoseBucket(feedKey, group.Key.Cat, group.Key.Sub, IsHotSubCategory: true, MaxRulePriceEuros: priceBandCap),
-                eligibleCount));
+            if (priceBandCap < int.MaxValue)
+            {
+                List<(SearchRule Rule, int Max)> highRules = withMax.Where(x => x.Max > priceBandCap).ToList();
+                bool hasNonSlowHigh = highRules.Any(x => !x.Rule.Slow || x.Rule.Urgent);
+                if (highRules.Count >= threshold && (hasNonSlowHigh || highRules.Count >= 3))
+                {
+                    int highMax = highRules.Max(x => x.Max);
+                    string hiFeedKey = baseFeedKey + FirehoseBucket.HighBandSuffix;
+                    built.Add((
+                        new FirehoseBucket(hiFeedKey, group.Key.Cat, group.Key.Sub, IsHotSubCategory: true, MaxRulePriceEuros: highMax, MinRulePriceEuros: priceBandCap),
+                        highRules.Count));
+                }
+            }
         }
 
         return built
             .OrderByDescending(x => x.Count)
             .ThenBy(x => x.Bucket.L1Category, StringComparer.OrdinalIgnoreCase)
             .ThenBy(x => x.Bucket.L2SubCategory)
+            .ThenBy(x => x.Bucket.MinRulePriceEuros)
             .Select(x => x.Bucket)
             .ToList();
     }
@@ -993,10 +1015,42 @@ public class SearchScheduler
 
     public static bool IsCoveredByFirehose(SearchRule rule, HashSet<string> coveredFeedKeys, bool fastCategoryMode)
     {
-        return fastCategoryMode &&
-               rule.Category != "" &&
-               rule.SubCategory > 0 &&
-               coveredFeedKeys.Contains($"{rule.Category}/{rule.SubCategory}");
+        if (!fastCategoryMode || rule.Category == "" || rule.SubCategory <= 0)
+        {
+            return false;
+        }
+
+        string baseKey = $"{rule.Category}/{rule.SubCategory}";
+        return coveredFeedKeys.Contains(baseKey) || coveredFeedKeys.Contains(baseKey + FirehoseBucket.HighBandSuffix);
+    }
+
+    // Returns the exact covering firehose bucket (low band or #hi band) for a rule, or null if uncovered.
+    public static FirehoseBucket? TryGetCoveringBucket(
+        SearchRule rule,
+        IReadOnlyDictionary<string, FirehoseBucket> coveredBuckets,
+        bool fastCategoryMode,
+        int effectiveMaxPrice = -1)
+    {
+        if (!fastCategoryMode || rule.Category == "" || rule.SubCategory <= 0)
+        {
+            return null;
+        }
+
+        string baseKey = $"{rule.Category}/{rule.SubCategory}";
+        if (coveredBuckets.TryGetValue(baseKey, out FirehoseBucket? lowBucket) &&
+            lowBucket.MatchesRule(rule, hotFeedKeys: null, effectiveMaxPrice: effectiveMaxPrice))
+        {
+            return lowBucket;
+        }
+
+        string hiKey = baseKey + FirehoseBucket.HighBandSuffix;
+        if (coveredBuckets.TryGetValue(hiKey, out FirehoseBucket? hiBucket) &&
+            hiBucket.MatchesRule(rule, hotFeedKeys: null, effectiveMaxPrice: effectiveMaxPrice))
+        {
+            return hiBucket;
+        }
+
+        return null;
     }
 
     // Exact price-band-aware coverage check shared by firehose planning and keyword slot planning
@@ -1007,14 +1061,7 @@ public class SearchScheduler
         bool fastCategoryMode,
         int effectiveMaxPrice = -1)
     {
-        if (!fastCategoryMode || rule.Category == "" || rule.SubCategory <= 0)
-        {
-            return false;
-        }
-
-        string feedKey = $"{rule.Category}/{rule.SubCategory}";
-        return coveredBuckets.TryGetValue(feedKey, out FirehoseBucket? bucket) &&
-               bucket.MatchesRule(rule, hotFeedKeys: null, effectiveMaxPrice: effectiveMaxPrice);
+        return TryGetCoveringBucket(rule, coveredBuckets, fastCategoryMode, effectiveMaxPrice) != null;
     }
 
     public static bool IsRepairRule(SearchRule rule)
@@ -1750,16 +1797,19 @@ public class SearchScheduler
         return best;
     }
 
-    // Builds Marktplaats's native price-cap query parameter with lower bound 0 so "Bieden" (€0) ads stay included.
-    public static string BuildPriceRangeQueryParam(int maxEuros)
+    // Builds Marktplaats's native price-range query parameter. Lower bound defaults to 0 so "Bieden" (€0) ads stay included;
+    // high-price firehose buckets pass minEuros = cap to poll only the upper price band.
+    public static string BuildPriceRangeQueryParam(int maxEuros, int minEuros = 0)
     {
         if (maxEuros < 0)
         {
             return "";
         }
 
-        long cents = (long)maxEuros * 100L;
-        return $"&attributeRanges[]=PriceCents:0:{cents}";
+        int clampedMin = Math.Clamp(minEuros, 0, maxEuros);
+        long minCents = (long)clampedMin * 100L;
+        long maxCents = (long)maxEuros * 100L;
+        return $"&attributeRanges[]=PriceCents:{minCents}:{maxCents}";
     }
 
     // Smart per-category firehose timing (limit=30, normal non-DAGTOPPER ads only):
