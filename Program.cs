@@ -361,6 +361,8 @@ Dictionary<string, long> newestIdPerMergedSlot = new Dictionary<string, long>(St
 ConcurrentDictionary<string, DateTime> nextCategoryCheckUtc = new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
 ConcurrentDictionary<string, double> categoryWaitSeconds = new ConcurrentDictionary<string, double>(StringComparer.OrdinalIgnoreCase);
 ConcurrentDictionary<string, DateTime> lastOverflowUtcByBucket = new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+ConcurrentDictionary<string, DateTime> lastAnyOverflowUtcByBucket = new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+ConcurrentDictionary<string, int> lastBucketCapByFeedKey = new ConcurrentDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
 bool IsBucketRecentlyOverflowed(string feedKey)
 {
@@ -591,6 +593,8 @@ void PruneStaleBlindBuckets()
             nextCategoryCheckUtc.TryRemove(k, out _);
             categoryWaitSeconds.TryRemove(k, out _);
             lastOverflowUtcByBucket.TryRemove(k, out _);
+            lastAnyOverflowUtcByBucket.TryRemove(k, out _);
+            lastBucketCapByFeedKey.TryRemove(k, out _);
         }
     }
 }
@@ -2312,7 +2316,7 @@ async Task<bool> TrySend(
     Listing ad,
     string search,
     string forcedAlert = "",
-    List<(string SearchKey, string Query, string Reason, string Category, string? LogLine)>? deferredSkips = null)
+    List<(string SearchKey, string Query, string Reason, string Category, string? LogLine, double Typical, double Saving)>? deferredSkips = null)
 {
     if (!user.SearchList.TryGetRule(search, out SearchRule? rule) || rule == null)
     {
@@ -2353,6 +2357,7 @@ async Task<bool> TrySend(
     ad.ScamWarning = "";
     ad.BonusInfo = "";
     ad.FarPickupNotice = "";
+    ad.SafetyOldPostNote = "";
     ad.AiVerdict = "";
     ad.AiReason = "";
     ad.AiResale = "";
@@ -2380,9 +2385,12 @@ async Task<bool> TrySend(
 
     bool Skip(string reason, string category = "other", string? logLine = null)
     {
+        double skipTypical = ad.CatalogNormalPrice > 0 ? ad.CatalogNormalPrice : ad.TypicalPrice;
+        double skipAsk = Filters.GetEffectiveAskingPrice(ad);
+        double skipSaving = skipTypical > 0 && skipAsk > 0 ? Math.Round(skipTypical - skipAsk, 2) : 0;
         if (deferredSkips != null)
         {
-            deferredSkips.Add((rule.Key, rule.Query, reason, category, logLine));
+            deferredSkips.Add((rule.Key, rule.Query, reason, category, logLine, skipTypical, skipSaving));
             return false;
         }
         if (!string.IsNullOrEmpty(logLine))
@@ -2403,6 +2411,8 @@ async Task<bool> TrySend(
             price = ad.Price,
             priceType = ad.PriceType,
             category = ad.CategoryId,
+            typical = skipTypical,
+            saving = skipSaving,
             reason
         });
         return false;
@@ -2511,6 +2521,10 @@ async Task<bool> TrySend(
     if (ad.Price == 0 && ad.PriceType != "FREE")
     {
         double earlyMentioned = Filters.ExtractMentionedPrice(ad.Title + "\n" + ad.Description);
+        if (earlyMentioned > 0)
+        {
+            ad.MentionedPrice = earlyMentioned;
+        }
         if (!rule.Bieden)
         {
             if (earlyMentioned > 0)
@@ -2548,7 +2562,8 @@ async Task<bool> TrySend(
     int effectiveMaxKm = rule.MaxKm > 0 ? rule.MaxKm : user.Settings.PickupKm;
     bool isNearby = ad.DistanceKm >= 0 && ad.DistanceKm <= effectiveMaxKm;
     bool isFarPickupOnly = !ad.CanShip && !isNearby;
-    if (isFarPickupOnly && (ad.DistanceKm < 0 || ad.Price <= 0))
+    double earlyPickupPrice = Filters.GetEffectiveAskingPrice(ad);
+    if (isFarPickupOnly && (ad.DistanceKm < 0 || (earlyPickupPrice <= 0 && !ad.PriceType.Equals("MIN_BID", StringComparison.OrdinalIgnoreCase))))
     {
         return Skip($"Pickup only ({ad.DistanceKm} km > {effectiveMaxKm} km)");
     }
@@ -2627,8 +2642,10 @@ async Task<bool> TrySend(
             }
         }
 
-        // Reject low-saving far pickup-only ads BEFORE fetching detail pages (0 wasted requests / AI calls).
-        if (isFarPickupOnly && ad.Price > 0)
+        // Reject low-saving far pickup-only ads BEFORE fetching detail pages (0 wasted requests / AI calls),
+        // computing the variant typical price & saving first so high-saving deals (including MIN_BID) survive
+        // and skipped events record the computed typical price and saving.
+        if (isFarPickupOnly && Filters.GetEffectiveAskingPrice(ad) > 0)
         {
             CatalogPriceResolution? preFarCat = productCatalog.ResolveForListing(ad, rule, user.History, user.SoldTracker);
             double preFarTyp = 0;
@@ -2656,6 +2673,8 @@ async Task<bool> TrySend(
                 CategoryId = ad.CategoryId,
                 Price = ad.Price,
                 PriceType = ad.PriceType,
+                HighestBid = ad.HighestBid,
+                MentionedPrice = ad.MentionedPrice,
                 DistanceKm = ad.DistanceKm,
                 IsAuction = ad.IsAuction,
                 UsedFallbackParse = ad.UsedFallbackParse,
@@ -2675,8 +2694,13 @@ async Task<bool> TrySend(
             {
                 preProbe.SellerVerified = ad.SellerVerified;
             }
-            if (!Filters.ShouldAllowFarPickupOnly(preProbe, rule, "", out _))
+            if (!Filters.ShouldAllowFarPickupOnly(preProbe, rule, "", out _, out double preResolvedTypical, out _))
             {
+                if (preFarCat != null)
+                {
+                    ad.CatalogNormalPrice = preFarCat.NormalPrice;
+                }
+                ad.TypicalPrice = preResolvedTypical;
                 return Skip($"Pickup only ({ad.DistanceKm} km > {effectiveMaxKm} km)");
             }
         }
@@ -3192,6 +3216,8 @@ async Task<bool> TrySend(
         }
     }
 
+    ad.SafetyOldPostNote = Filters.FormatSafetyOldPostNotice(ad);
+
     bool night = Filters.IsNight(user.Settings);
     bool isWatched = user.Watchlist.Contains(ad.Id);
     AlertSendResult sendResult;
@@ -3259,33 +3285,55 @@ async Task<bool> TrySend(
     user.History.MarkPriceAlerted(ad.Id, ad.Price);
     user.Digest.RecordSent(ad, alert, wasSilent: night && Telegram.ShouldSendSilently(ad, night, alert));
     user.Feed.RecordSent(ad, alert);
-    EventLog.Write("sent", new
+    SearchScheduler.SafetyMissDiagnostics? safetyDiag = null;
+    if (foundVia.Equals("safety", StringComparison.OrdinalIgnoreCase))
     {
-        user = EventLog.HashUser(user.ChatId),
-        id = ad.Id,
-        source = ad.Source,
+        Dictionary<string, FirehoseBucket> activeCovered = BuildSharedCoveredFirehoseBuckets(blindBuckets.GetBlindFeedKeys());
+        FirehoseBucket? coveringBucket = SearchScheduler.TryGetCoveringBucket(rule, activeCovered, user.Settings.FastCategoryMode, effectiveMax)
+            ?? SearchScheduler.TryGetCoveringBucket(rule, BuildSharedCoveredFirehoseBuckets(null), true, effectiveMax);
+        string bucketKey = coveringBucket?.FeedKey ?? (rule.SubCategory > 0 ? $"{rule.Category}/{rule.SubCategory}" : rule.Category);
+        string? lowSiblingKey = coveringBucket != null && coveringBucket.IsHighBand
+            ? $"{coveringBucket.L1Category}/{coveringBucket.L2SubCategory}"
+            : null;
+        long bucketWatermark;
+        lock (watermarkLock)
+        {
+            bucketWatermark = newestIdPerCategory.GetValueOrDefault(bucketKey, 0);
+        }
+        int bucketCap = lastBucketCapByFeedKey.TryGetValue(bucketKey, out int recordedCap)
+            ? recordedCap
+            : (coveringBucket?.MaxRulePriceEuros ?? -1);
+        DateTime? lastOvUtc = lastAnyOverflowUtcByBucket.TryGetValue(bucketKey, out DateTime anyOvUtc)
+            ? anyOvUtc
+            : (lastOverflowUtcByBucket.TryGetValue(bucketKey, out DateTime incOvUtc) ? incOvUtc : null);
+        safetyDiag = SearchScheduler.BuildSafetyMissDiagnostics(
+            ad,
+            bucketKey,
+            bucketWatermark,
+            bucketCap,
+            processedIds,
+            lastOvUtc,
+            fallbackLowBucketKey: lowSiblingKey);
+    }
+
+    EventLog.Write("sent", SearchScheduler.BuildSentEventData(
+        EventLog.HashUser(user.ChatId),
+        ad,
+        rule,
         foundVia,
-        search = rule.Query,
-        searchKey = rule.Key,
-        title = ad.Title,
-        price = ad.Price,
-        priceType = ad.PriceType,
-        typical = ad.TypicalPrice,
-        typicalCount = ad.TypicalCount,
-        catalogNormal = ad.CatalogNormalPrice,
-        dealGrade = ad.DealGrade.ToString(),
-        pushedUp = ad.IsPushedUp,
-        category = ad.CategoryId,
         alert,
-        delayMin = delayMin >= 0 ? delayMin : -1,
-        aiVerdict = instantUrgentAi ? "PENDING" : ad.AiVerdict,
-        aiType = aiGrade?.ItemType ?? "",
-        keyboardEra = ad.LaptopKeyboardEra
-    });
+        delayMin,
+        instantUrgentAi ? "PENDING" : ad.AiVerdict,
+        aiGrade?.ItemType ?? "",
+        safetyDiag));
     webDashboard.BroadcastUpdate();
     user.Stats.RecordSent(rule.Key, ad.Price);
     user.IncrementListingsSent();
     BotLog.Write($"Sent ({user.Name} / {rule.Query} via {foundVia}): {ad.Title}");
+    if (safetyDiag != null)
+    {
+        BotLog.Write(SearchScheduler.FormatSafetyMissLogLine(ad, rule, safetyDiag));
+    }
 
     // Instant urgent alert: grade with AI in the background and edit sent Telegram & Discord alert(s) 2-3s later
     if (instantUrgentAi && sendResult.AnySucceeded)
@@ -3630,7 +3678,7 @@ async Task RunAlertWorkerAsync(int workerId)
                 r => item.User.AutoPrices.GetEffectiveMaxPrice(r),
                 isRuleExcluded: key => item.User.HasRuleWarmupNeeded(key));
 
-            List<(string SearchKey, string Query, string Reason, string Category, string? LogLine)> deferredSkips = new();
+            List<(string SearchKey, string Query, string Reason, string Category, string? LogLine, double Typical, double Saving)> deferredSkips = new();
             bool anySent = false;
             Listing sharedAd = item.Ad;
 
@@ -3709,6 +3757,8 @@ async Task RunAlertWorkerAsync(int workerId)
                     price = sharedAd.Price,
                     priceType = sharedAd.PriceType,
                     category = sharedAd.CategoryId,
+                    typical = primary.Typical,
+                    saving = primary.Saving,
                     reason = primary.Reason
                 });
             }
@@ -3852,6 +3902,7 @@ async Task<bool> CheckCategoryFirehose()
             ? bucket.MaxRulePriceEuros
             : SearchScheduler.ComputeApiMaxPriceEuros(
                 catUsers.SelectMany(cu => cu.Rules.Select(r => (r, cu.User.AutoPrices.GetEffectiveMaxPrice(r)))));
+        lastBucketCapByFeedKey[feedKey] = bucketMaxEuros;
         bool bucketIsPriceCapped = bucketMaxEuros >= 0;
 
         // When polling the low price band, also match sibling #hi rules on ads strictly below bucket.MaxRulePriceEuros
@@ -4176,6 +4227,7 @@ async Task<bool> CheckCategoryFirehose()
             overflowOverride: catchUpOverflowed);
         if (overflowed || catchUpOverflowed)
         {
+            lastAnyOverflowUtcByBucket[feedKey] = DateTime.UtcNow;
             owner.Stats.RecordCategoryOverflow(feedKey);
             EventLog.Write("feed_health", new
             {

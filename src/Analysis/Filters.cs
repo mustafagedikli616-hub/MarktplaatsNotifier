@@ -653,32 +653,79 @@ public static class Filters
                !ad.TypicalVariantLabel.Contains('?');
     }
 
+    // Effective asking price for deal/saving math: counts fixed prices and MIN_BID prices
+    // (including HighestBid / MentionedPrice fallback when a MIN_BID listing has priceCents=0).
+    public static double GetEffectiveAskingPrice(Listing ad)
+    {
+        if (ad.Price > 0)
+        {
+            return ad.Price;
+        }
+
+        if (ad.PriceType.Equals("MIN_BID", StringComparison.OrdinalIgnoreCase))
+        {
+            if (ad.HighestBid > 0)
+            {
+                return ad.HighestBid;
+            }
+            if (ad.MentionedPrice > 0)
+            {
+                return ad.MentionedPrice;
+            }
+        }
+
+        return 0;
+    }
+
     // Far pickup-only rescue: when a pickup-only ad exceeds the effective distance limit (default 25 km or maxkm=N),
     // still send it (silently, with no urgent flag) if the estimated saving is >= €80 OR the asking price is >= €100
     // and the deal check grades it as Great/Super Deal (or Steal/Bargain). Low-value ads stay blocked by maxkm.
-    public static bool ShouldAllowFarPickupOnly(Listing ad, SearchRule? rule, string alertBadge, out string notice)
+    public static bool ShouldAllowFarPickupOnly(Listing ad, SearchRule? rule, string alertBadge, out string notice) =>
+        ShouldAllowFarPickupOnly(ad, rule, alertBadge, out notice, out _, out _);
+
+    public static bool ShouldAllowFarPickupOnly(
+        Listing ad,
+        SearchRule? rule,
+        string alertBadge,
+        out string notice,
+        out double computedTypical,
+        out double computedSaving)
     {
         notice = "";
-        if (ad.DistanceKm < 0 || ad.Price <= 0 || ad.IsAuction || ad.UsedFallbackParse ||
-            ad.IsStockPhoto || ad.CrossSellerRepost || IsRiskyNewAccount(ad) || IsTooGoodToBeTrue(ad, rule))
+        double askingPrice = GetEffectiveAskingPrice(ad);
+        bool reliableLaptop = HasReliableLaptopTypical(ad, rule);
+        computedTypical = reliableLaptop
+            ? (ad.CatalogNormalPrice > 0
+                ? ad.CatalogNormalPrice
+                : (ad.TypicalPrice > 0 && ad.TypicalCount >= 5 ? ad.TypicalPrice : 0))
+            : 0;
+        computedSaving = computedTypical > 0 && askingPrice > 0
+            ? Math.Round(computedTypical - askingPrice, 2)
+            : 0;
+
+        if (ad.DistanceKm < 0 || askingPrice <= 0 || ad.IsAuction || ad.UsedFallbackParse ||
+            ad.IsStockPhoto || ad.CrossSellerRepost || IsRiskyNewAccount(ad))
         {
             return false;
         }
 
-        if (ad.DealGrade == DealGrade.Check ||
-            (!string.IsNullOrEmpty(alertBadge) && alertBadge.Contains("CHECK SELLER", StringComparison.OrdinalIgnoreCase)))
+        // Reject explicit scam warnings (WhatsApp/Tikkie etc.), but do NOT block solely because
+        // asking price is <50% of normal in a scam-heavy category (big-saving pickup-only ads like
+        // a €120 RTX 3070 are the exact steals this rescue targets; any ⚠️ CHECK SELLER badge stays intact).
+        string scamSigns = !string.IsNullOrEmpty(ad.ScamWarning) ? ad.ScamWarning : FindScamSigns(ad);
+        if (scamSigns != "")
         {
             return false;
         }
 
-        if (!HasReliableLaptopTypical(ad, rule))
+        if (!reliableLaptop)
         {
             return false;
         }
 
-        double estimatedSaving = ad.CatalogNormalPrice > 0
-            ? Math.Round(ad.CatalogNormalPrice - ad.Price, 2)
-            : (ad.TypicalPrice > 0 && ad.TypicalCount >= 5 ? Math.Round(ad.TypicalPrice - ad.Price, 2) : 0);
+        double pctUnder = computedTypical > 0 && askingPrice > 0
+            ? (computedTypical - askingPrice) / computedTypical * 100.0
+            : 0;
 
         bool isGreatOrSuperDeal =
             ad.DealGrade is DealGrade.Steal or DealGrade.Bargain ||
@@ -686,17 +733,58 @@ public static class Filters
             string.Equals(alertBadge, "STEAL", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(alertBadge, "BARGAIN", StringComparison.OrdinalIgnoreCase) ||
             IsSuperDeal(ad, rule) ||
-            (ad.TypicalPrice > 0 && ad.TypicalCount >= 8 && !ad.LikelyBusiness && ad.SellerType != "TRADER" &&
-             Math.Round((ad.TypicalPrice - ad.Price) / ad.TypicalPrice * 100.0) >= 30);
+            (computedTypical > 0 && !ad.LikelyBusiness && ad.SellerType != "TRADER" &&
+             (ad.CatalogNormalPrice > 0 || ad.TypicalCount >= 8) &&
+             Math.Round(pctUnder) >= 30);
 
-        if (estimatedSaving >= FarPickupMinSavingEuros ||
-            (ad.Price >= FarPickupMinPriceForDealBadge && isGreatOrSuperDeal))
+        if (computedSaving >= FarPickupMinSavingEuros ||
+            (askingPrice >= FarPickupMinPriceForDealBadge && isGreatOrSuperDeal))
         {
             notice = $"📦 Alleen ophalen ({ad.DistanceKm} km) – vraag om verzending";
             return true;
         }
 
         return false;
+    }
+
+    // Tag shown on safety-sweep alerts whose original posting is over 6 hours old so late arrival is self-explanatory.
+    public static string FormatSafetyOldPostNotice(Listing ad, DateTime? utcNowOverride = null)
+    {
+        if (!string.Equals(ad.FoundVia, "safety", StringComparison.OrdinalIgnoreCase))
+        {
+            return "";
+        }
+
+        DateTime utcNow = utcNowOverride ?? DateTime.UtcNow;
+        TimeSpan age;
+        if (ad.PostedAtUtc != DateTime.MinValue)
+        {
+            age = utcNow - ad.PostedAtUtc;
+        }
+        else if (ad.PostedAt != DateTime.MinValue)
+        {
+            age = utcNow.ToLocalTime() - ad.PostedAt;
+        }
+        else
+        {
+            return "";
+        }
+
+        if (age <= TimeSpan.FromHours(6))
+        {
+            return "";
+        }
+
+        if (age.TotalHours < 24)
+        {
+            int hours = Math.Max(6, (int)Math.Round(age.TotalHours));
+            return $"🔁 ouder bericht ({hours} uur)";
+        }
+
+        int days = Math.Max(1, (int)Math.Round(age.TotalDays));
+        return days == 1
+            ? "🔁 ouder bericht (1 dag)"
+            : $"🔁 ouder bericht ({days} dagen)";
     }
 
     // SUPER DEAL requires a reliable typical price (8+ similar listings), >= 40% under typical, price >= €15,

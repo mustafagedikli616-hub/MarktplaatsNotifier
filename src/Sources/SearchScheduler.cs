@@ -1299,7 +1299,7 @@ public class SearchScheduler
 
                 if (useStore && !string.IsNullOrEmpty(ad.Id))
                 {
-                    processedIds!.MarkProcessed(scopeKey, ad.Id, utcNow);
+                    processedIds!.MarkProcessed(scopeKey, ad.Id, utcNow, ad.Price);
                 }
 
                 await onNormalAdAsync(ad, pageNumber, isOld);
@@ -1486,7 +1486,7 @@ public class SearchScheduler
 
             if (useStore && !string.IsNullOrEmpty(ad.Id))
             {
-                processedIds!.MarkProcessed(scopeKey, ad.Id, utcNow);
+                processedIds!.MarkProcessed(scopeKey, ad.Id, utcNow, ad.Price);
             }
 
             evaluated.Add(new EvaluatedKeywordAd(ad, isOld, idNumber, hasNum));
@@ -2092,5 +2092,143 @@ public class SearchScheduler
             .ThenBy(r => r.Key, StringComparer.OrdinalIgnoreCase)
             .Select(r => r.Key)
             .ToList();
+    }
+
+    // Diagnostic snapshot attached to "sent" events and BotLog "safety_miss" lines whenever a safety sweep
+    // catches an ad that a covering firehose bucket did not send first.
+    public sealed record SafetyMissDiagnostics(
+        string BucketKey,
+        long? IdVsWatermark,
+        bool FirehoseSeen,
+        double? FirehoseSeenPrice,
+        int BucketCapEuros,
+        double? LastOverflowMinAgo,
+        double? HoursSincePosted);
+
+    public static SafetyMissDiagnostics BuildSafetyMissDiagnostics(
+        Listing ad,
+        string bucketKey,
+        long bucketWatermark,
+        int bucketCapEuros,
+        ProcessedIdStore? processedIds,
+        DateTime? lastOverflowUtc,
+        DateTime? utcNowOverride = null,
+        string? fallbackLowBucketKey = null)
+    {
+        DateTime utcNow = utcNowOverride ?? DateTime.UtcNow;
+
+        long? idVsWatermark = null;
+        if (bucketWatermark > 0 &&
+            !string.IsNullOrEmpty(ad.Id) &&
+            ad.Id.Length > 1 &&
+            long.TryParse(ad.Id.AsSpan(1), out long numericId))
+        {
+            idVsWatermark = numericId - bucketWatermark;
+        }
+
+        bool firehoseSeen = false;
+        double? firehoseSeenPrice = null;
+        if (processedIds != null && !string.IsNullOrEmpty(ad.Id))
+        {
+            if (!string.IsNullOrWhiteSpace(bucketKey) &&
+                processedIds.TryGetSeenInfo($"cat:{bucketKey}", ad.Id, out _, out double seenP, utcNow))
+            {
+                firehoseSeen = true;
+                firehoseSeenPrice = seenP > 0 ? seenP : null;
+            }
+            else if (!string.IsNullOrWhiteSpace(fallbackLowBucketKey) &&
+                     processedIds.TryGetSeenInfo($"cat:{fallbackLowBucketKey}", ad.Id, out _, out double lowSeenP, utcNow))
+            {
+                firehoseSeen = true;
+                firehoseSeenPrice = lowSeenP > 0 ? lowSeenP : null;
+            }
+        }
+
+        int normalizedCap = bucketCapEuros == int.MaxValue ? -1 : bucketCapEuros;
+
+        double? lastOverflowMinAgo = lastOverflowUtc.HasValue && lastOverflowUtc.Value != DateTime.MinValue
+            ? Math.Round(Math.Max(0, (utcNow - lastOverflowUtc.Value).TotalMinutes), 1)
+            : null;
+
+        double? hoursSincePosted = null;
+        if (ad.PostedAtUtc != DateTime.MinValue)
+        {
+            hoursSincePosted = Math.Round(Math.Max(0, (utcNow - ad.PostedAtUtc).TotalHours), 1);
+        }
+        else if (ad.PostedAt != DateTime.MinValue)
+        {
+            hoursSincePosted = Math.Round(Math.Max(0, (utcNow.ToLocalTime() - ad.PostedAt).TotalHours), 1);
+        }
+
+        return new SafetyMissDiagnostics(
+            BucketKey: bucketKey ?? "",
+            IdVsWatermark: idVsWatermark,
+            FirehoseSeen: firehoseSeen,
+            FirehoseSeenPrice: firehoseSeenPrice,
+            BucketCapEuros: normalizedCap,
+            LastOverflowMinAgo: lastOverflowMinAgo,
+            HoursSincePosted: hoursSincePosted);
+    }
+
+    // Builds the EventLog "sent" payload. Only adds safety-miss diagnostic fields when safetyDiag is non-null
+    // (i.e. foundVia == "safety"); feed, catch-up, keyword, eBay, and Vinted events keep their standard schema.
+    public static Dictionary<string, object?> BuildSentEventData(
+        string hashedUser,
+        Listing ad,
+        SearchRule rule,
+        string foundVia,
+        string alert,
+        double delayMin,
+        string aiVerdict,
+        string aiType,
+        SafetyMissDiagnostics? safetyDiag = null)
+    {
+        Dictionary<string, object?> data = new Dictionary<string, object?>
+        {
+            ["user"] = hashedUser,
+            ["id"] = ad.Id,
+            ["source"] = ad.Source,
+            ["foundVia"] = foundVia,
+            ["search"] = rule.Query,
+            ["searchKey"] = rule.Key,
+            ["title"] = ad.Title,
+            ["price"] = ad.Price,
+            ["priceType"] = ad.PriceType,
+            ["typical"] = ad.TypicalPrice,
+            ["typicalCount"] = ad.TypicalCount,
+            ["catalogNormal"] = ad.CatalogNormalPrice,
+            ["dealGrade"] = ad.DealGrade.ToString(),
+            ["pushedUp"] = ad.IsPushedUp,
+            ["category"] = ad.CategoryId,
+            ["alert"] = alert,
+            ["delayMin"] = delayMin >= 0 ? delayMin : -1,
+            ["aiVerdict"] = aiVerdict,
+            ["aiType"] = aiType,
+            ["keyboardEra"] = ad.LaptopKeyboardEra
+        };
+
+        if (safetyDiag != null)
+        {
+            data["idVsWatermark"] = safetyDiag.IdVsWatermark;
+            data["firehoseSeen"] = safetyDiag.FirehoseSeen;
+            data["firehoseSeenPrice"] = safetyDiag.FirehoseSeenPrice;
+            data["bucketCapEuros"] = safetyDiag.BucketCapEuros;
+            data["lastOverflowMinAgo"] = safetyDiag.LastOverflowMinAgo;
+            data["hoursSincePosted"] = safetyDiag.HoursSincePosted;
+        }
+
+        return data;
+    }
+
+    public static string FormatSafetyMissLogLine(Listing ad, SearchRule rule, SafetyMissDiagnostics diag)
+    {
+        string wmStr = diag.IdVsWatermark.HasValue ? diag.IdVsWatermark.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) : "n/a";
+        string seenPriceStr = diag.FirehoseSeenPrice.HasValue ? Listing.FormatEuro(diag.FirehoseSeenPrice.Value) : "none";
+        string ovStr = diag.LastOverflowMinAgo.HasValue ? $"{diag.LastOverflowMinAgo.Value.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)}m" : "none";
+        string ageStr = diag.HoursSincePosted.HasValue ? $"{diag.HoursSincePosted.Value.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)}h" : "n/a";
+        return $"safety_miss bucket={diag.BucketKey} id={ad.Id} search='{rule.Query}' price={Listing.FormatEuro(ad.Price)} " +
+               $"idVsWatermark={wmStr} firehoseSeen={diag.FirehoseSeen.ToString().ToLowerInvariant()} " +
+               $"firehoseSeenPrice={seenPriceStr} bucketCapEuros={diag.BucketCapEuros} " +
+               $"lastOverflowMinAgo={ovStr} hoursSincePosted={ageStr}";
     }
 }

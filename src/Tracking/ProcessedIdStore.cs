@@ -11,10 +11,12 @@ public class ProcessedIdStore
     public static readonly TimeSpan DefaultTtl = TimeSpan.FromHours(48);
     public const int MaxIdsPerScope = 6000;
 
+    private readonly record struct ProcessedEntry(DateTime SeenAtUtc, double Price);
+
     private readonly string? filePath;
     private readonly object syncLock = new object();
-    private readonly Dictionary<string, Dictionary<string, DateTime>> scopes =
-        new Dictionary<string, Dictionary<string, DateTime>>(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Dictionary<string, ProcessedEntry>> scopes =
+        new Dictionary<string, Dictionary<string, ProcessedEntry>>(StringComparer.OrdinalIgnoreCase);
     private DateTime lastSaveUtc = DateTime.UtcNow;
 
     public ProcessedIdStore(string? dataDir = null)
@@ -35,7 +37,7 @@ public class ProcessedIdStore
         DateTime utcNow = utcNowOverride ?? DateTime.UtcNow;
         lock (syncLock)
         {
-            if (!scopes.TryGetValue(scopeKey, out Dictionary<string, DateTime>? map))
+            if (!scopes.TryGetValue(scopeKey, out Dictionary<string, ProcessedEntry>? map))
             {
                 return false;
             }
@@ -47,6 +49,18 @@ public class ProcessedIdStore
 
     public bool Contains(string scopeKey, string adId, DateTime? utcNowOverride = null)
     {
+        return TryGetSeenInfo(scopeKey, adId, out _, out _, utcNowOverride);
+    }
+
+    public bool TryGetSeenInfo(
+        string scopeKey,
+        string adId,
+        out DateTime seenAtUtc,
+        out double seenPrice,
+        DateTime? utcNowOverride = null)
+    {
+        seenAtUtc = DateTime.MinValue;
+        seenPrice = 0;
         if (string.IsNullOrWhiteSpace(scopeKey) || string.IsNullOrWhiteSpace(adId))
         {
             return false;
@@ -55,23 +69,25 @@ public class ProcessedIdStore
         DateTime utcNow = utcNowOverride ?? DateTime.UtcNow;
         lock (syncLock)
         {
-            if (!scopes.TryGetValue(scopeKey, out Dictionary<string, DateTime>? map) ||
-                !map.TryGetValue(adId, out DateTime seenAtUtc))
+            if (!scopes.TryGetValue(scopeKey, out Dictionary<string, ProcessedEntry>? map) ||
+                !map.TryGetValue(adId, out ProcessedEntry entry))
             {
                 return false;
             }
 
-            if (utcNow - seenAtUtc > DefaultTtl)
+            if (utcNow - entry.SeenAtUtc > DefaultTtl)
             {
                 map.Remove(adId);
                 return false;
             }
 
+            seenAtUtc = entry.SeenAtUtc;
+            seenPrice = entry.Price;
             return true;
         }
     }
 
-    public void MarkProcessed(string scopeKey, string adId, DateTime? utcNowOverride = null)
+    public void MarkProcessed(string scopeKey, string adId, DateTime? utcNowOverride = null, double price = 0)
     {
         if (string.IsNullOrWhiteSpace(scopeKey) || string.IsNullOrWhiteSpace(adId))
         {
@@ -81,19 +97,22 @@ public class ProcessedIdStore
         DateTime utcNow = utcNowOverride ?? DateTime.UtcNow;
         lock (syncLock)
         {
-            if (!scopes.TryGetValue(scopeKey, out Dictionary<string, DateTime>? map))
+            if (!scopes.TryGetValue(scopeKey, out Dictionary<string, ProcessedEntry>? map))
             {
-                map = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+                map = new Dictionary<string, ProcessedEntry>(StringComparer.OrdinalIgnoreCase);
                 scopes[scopeKey] = map;
             }
 
-            map[adId] = utcNow;
+            double effectivePrice = price > 0
+                ? price
+                : (map.TryGetValue(adId, out ProcessedEntry prev) ? prev.Price : 0);
+            map[adId] = new ProcessedEntry(utcNow, effectivePrice);
             if (map.Count > MaxIdsPerScope)
             {
                 PruneScopeUnlocked(map, utcNow);
                 if (map.Count > MaxIdsPerScope)
                 {
-                    foreach (string oldest in map.OrderBy(kv => kv.Value).Take(map.Count - MaxIdsPerScope + 100).Select(kv => kv.Key).ToList())
+                    foreach (string oldest in map.OrderBy(kv => kv.Value.SeenAtUtc).Take(map.Count - MaxIdsPerScope + 100).Select(kv => kv.Key).ToList())
                     {
                         map.Remove(oldest);
                     }
@@ -111,9 +130,8 @@ public class ProcessedIdStore
 
         try
         {
-            Dictionary<string, Dictionary<string, DateTime>>? loaded =
-                JsonSerializer.Deserialize<Dictionary<string, Dictionary<string, DateTime>>>(File.ReadAllText(filePath));
-            if (loaded == null)
+            using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(filePath));
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
             {
                 return;
             }
@@ -122,28 +140,54 @@ public class ProcessedIdStore
             lock (syncLock)
             {
                 scopes.Clear();
-                foreach (var kv in loaded)
+                foreach (JsonProperty scopeProp in doc.RootElement.EnumerateObject())
                 {
-                    if (string.IsNullOrWhiteSpace(kv.Key) || kv.Value == null)
+                    if (string.IsNullOrWhiteSpace(scopeProp.Name) || scopeProp.Value.ValueKind != JsonValueKind.Object)
                     {
                         continue;
                     }
 
-                    Dictionary<string, DateTime> clean = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
-                    foreach (var entry in kv.Value)
+                    Dictionary<string, ProcessedEntry> clean = new Dictionary<string, ProcessedEntry>(StringComparer.OrdinalIgnoreCase);
+                    foreach (JsonProperty entryProp in scopeProp.Value.EnumerateObject())
                     {
-                        DateTime utc = entry.Value.Kind == DateTimeKind.Utc
-                            ? entry.Value
-                            : entry.Value.ToUniversalTime();
-                        if (!string.IsNullOrWhiteSpace(entry.Key) && utcNow - utc <= DefaultTtl)
+                        if (string.IsNullOrWhiteSpace(entryProp.Name))
                         {
-                            clean[entry.Key] = utc;
+                            continue;
+                        }
+
+                        DateTime parsedUtc = DateTime.MinValue;
+                        double parsedPrice = 0;
+
+                        if (entryProp.Value.ValueKind == JsonValueKind.String &&
+                            entryProp.Value.TryGetDateTime(out DateTime legacyDt))
+                        {
+                            parsedUtc = legacyDt.Kind == DateTimeKind.Utc ? legacyDt : legacyDt.ToUniversalTime();
+                        }
+                        else if (entryProp.Value.ValueKind == JsonValueKind.Object)
+                        {
+                            if (entryProp.Value.TryGetProperty("t", out JsonElement tEl) &&
+                                tEl.ValueKind == JsonValueKind.String &&
+                                tEl.TryGetDateTime(out DateTime objDt))
+                            {
+                                parsedUtc = objDt.Kind == DateTimeKind.Utc ? objDt : objDt.ToUniversalTime();
+                            }
+                            if (entryProp.Value.TryGetProperty("p", out JsonElement pEl) &&
+                                pEl.ValueKind == JsonValueKind.Number &&
+                                pEl.TryGetDouble(out double pVal) && pVal > 0)
+                            {
+                                parsedPrice = pVal;
+                            }
+                        }
+
+                        if (parsedUtc != DateTime.MinValue && utcNow - parsedUtc <= DefaultTtl)
+                        {
+                            clean[entryProp.Name] = new ProcessedEntry(parsedUtc, parsedPrice);
                         }
                     }
 
                     if (clean.Count > 0)
                     {
-                        scopes[kv.Key] = clean;
+                        scopes[scopeProp.Name] = clean;
                     }
                 }
             }
@@ -213,19 +257,33 @@ public class ProcessedIdStore
             Directory.CreateDirectory(dir);
         }
 
+        Dictionary<string, Dictionary<string, object>> wire =
+            new Dictionary<string, Dictionary<string, object>>(scopes.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var scopeKv in scopes)
+        {
+            Dictionary<string, object> scopeWire = new Dictionary<string, object>(scopeKv.Value.Count, StringComparer.OrdinalIgnoreCase);
+            foreach (var entryKv in scopeKv.Value)
+            {
+                scopeWire[entryKv.Key] = entryKv.Value.Price > 0
+                    ? new { t = entryKv.Value.SeenAtUtc, p = entryKv.Value.Price }
+                    : entryKv.Value.SeenAtUtc;
+            }
+            wire[scopeKv.Key] = scopeWire;
+        }
+
         string tmp = filePath + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(scopes));
+        File.WriteAllText(tmp, JsonSerializer.Serialize(wire));
         File.Move(tmp, filePath, overwrite: true);
         lastSaveUtc = utcNow;
     }
 
-    private static void PruneScopeUnlocked(Dictionary<string, DateTime> map, DateTime utcNow)
+    private static void PruneScopeUnlocked(Dictionary<string, ProcessedEntry> map, DateTime utcNow)
     {
         DateTime cutoff = utcNow - DefaultTtl;
         List<string>? expired = null;
         foreach (var kv in map)
         {
-            if (kv.Value < cutoff)
+            if (kv.Value.SeenAtUtc < cutoff)
             {
                 expired ??= new List<string>();
                 expired.Add(kv.Key);

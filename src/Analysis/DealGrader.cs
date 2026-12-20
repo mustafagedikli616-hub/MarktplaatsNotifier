@@ -39,8 +39,8 @@ public static class DealGrader
 
     public static DealGradeEvaluation Evaluate(Listing ad, SearchRule? rule, double normalPrice)
     {
-        bool isBidWithoutPrice = ad.IsAuction || (ad.Price <= 0 && !ad.PriceType.Equals("FREE", StringComparison.OrdinalIgnoreCase));
-        double askingPrice = ad.Price > 0 ? ad.Price : 0;
+        double askingPrice = ad.IsAuction ? 0 : Filters.GetEffectiveAskingPrice(ad);
+        bool isBidWithoutPrice = ad.IsAuction || (askingPrice <= 0 && !ad.PriceType.Equals("FREE", StringComparison.OrdinalIgnoreCase));
         double pctUnder = normalPrice > 0 && !isBidWithoutPrice
             ? Math.Round((normalPrice - askingPrice) / normalPrice * 100.0, 4)
             : 0;

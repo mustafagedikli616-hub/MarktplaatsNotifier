@@ -4713,6 +4713,246 @@ try
         !ramFarAllowed &&
         rtx3060FarAllowed && rtxNotice == "📦 Alleen ophalen (65 km) – vraag om verzending");
 
+    // 28.26 Item 21: Far pickup-only rescue fires for high-saving MIN_BID GPU in scam-heavy category (RTX 3070 €120 vs €270, 29 km),
+    // skips €230 and €30 DDR4 16GB while returning computed typical + saving for skipped-event logging
+    ListingHistory gpu3070Hist = new ListingHistory(Path.Combine(simDir, "gpu3070_far"));
+    for (int i = 0; i < 10; i++)
+    {
+        gpu3070Hist.Remember(new Listing
+        {
+            Id = $"m247800{i}",
+            Title = $"Gigabyte GeForce RTX 3070 8G #{i}",
+            Price = 270,
+            CategoryId = 353
+        }, "rtx 3070|322/353", uncapped: true);
+    }
+    ProductCatalog farGpuCat = new ProductCatalog();
+    SearchRule rtx3070Rule = new SearchRule { Query = "rtx 3070", MaxPrice = 200, Category = "322", SubCategory = 353, Urgent = true };
+
+    Listing rtx3070MinBid120 = new Listing
+    {
+        Id = "m2478669076",
+        Title = "Gigabyte GeForce RTX 3070 Vision OC 8G",
+        Price = 120,
+        PriceType = "MIN_BID",
+        PriceText = "Bieden vanaf €120",
+        CategoryId = 353,
+        CanShip = false,
+        DistanceKm = 29,
+        Link = "/v/m2478669076"
+    };
+    CatalogPriceResolution? rtx3070Res = farGpuCat.ResolveForListing(rtx3070MinBid120, rtx3070Rule, gpu3070Hist, null);
+    DealGradeEvaluation rtx3070Grade120 = DealGrader.Evaluate(rtx3070MinBid120, rtx3070Rule, rtx3070Res?.NormalPrice ?? 0);
+    rtx3070MinBid120.CatalogNormalPrice = rtx3070Res?.NormalPrice ?? 0;
+    rtx3070MinBid120.CatalogProductName = rtx3070Res?.ProductName ?? "";
+    rtx3070MinBid120.CatalogSampleCount = rtx3070Res?.SampleCount ?? 0;
+    rtx3070MinBid120.CatalogIsFallback = rtx3070Res?.IsFallback ?? false;
+    rtx3070MinBid120.TypicalPrice = rtx3070Res?.NormalPrice ?? 0;
+    rtx3070MinBid120.TypicalCount = rtx3070Res?.SampleCount ?? 0;
+    rtx3070MinBid120.DealGrade = rtx3070Grade120.Grade;
+    rtx3070MinBid120.DealPctUnder = rtx3070Grade120.PctUnder;
+    rtx3070MinBid120.DealSavingEuros = rtx3070Grade120.SavingEuros;
+    bool rtx3070Allowed120 = Filters.ShouldAllowFarPickupOnly(
+        rtx3070MinBid120, rtx3070Rule, "⚠️ CHECK SELLER",
+        out string rtx3070Notice120, out double rtx3070Typ120, out double rtx3070Sav120);
+    rtx3070MinBid120.FarPickupNotice = rtx3070Notice120;
+    string rtx3070Tg120 = Telegram.BuildListingMessageBody(rtx3070MinBid120, "⚠️ CHECK SELLER", dutch: false);
+    string rtx3070Disc120 = DiscordWebhookNotifier.BuildListingEmbedDescription(rtx3070MinBid120, "⚠️ CHECK SELLER", dutch: false);
+
+    // MIN_BID with priceCents=0 but MentionedPrice=120 also counts as €120
+    Listing rtx3070MentionedMinBid = new Listing
+    {
+        Title = "Gigabyte GeForce RTX 3070 Vision OC 8G",
+        Price = 0,
+        PriceType = "MIN_BID",
+        MentionedPrice = 120,
+        CategoryId = 353,
+        CanShip = false,
+        DistanceKm = 29,
+        CatalogNormalPrice = 270,
+        TypicalPrice = 270,
+        TypicalCount = 10
+    };
+    bool rtx3070MentionedAllowed = Filters.ShouldAllowFarPickupOnly(
+        rtx3070MentionedMinBid, rtx3070Rule, "", out _, out double mentTyp, out double mentSav);
+
+    // Same 3070 at €230 (saving €40 < €80) -> skipped, with typical=270 & saving=40 computed for skipped event
+    Listing rtx3070MinBid230 = new Listing
+    {
+        Id = "m2478669077",
+        Title = "Gigabyte GeForce RTX 3070 Vision OC 8G",
+        Price = 230,
+        PriceType = "MIN_BID",
+        PriceText = "Bieden vanaf €230",
+        CategoryId = 353,
+        CanShip = false,
+        DistanceKm = 29,
+        CatalogNormalPrice = rtx3070Res?.NormalPrice ?? 0,
+        TypicalPrice = rtx3070Res?.NormalPrice ?? 0,
+        TypicalCount = rtx3070Res?.SampleCount ?? 0
+    };
+    bool rtx3070Allowed230 = Filters.ShouldAllowFarPickupOnly(
+        rtx3070MinBid230, rtx3070Rule, "", out _, out double rtx3070Typ230, out double rtx3070Sav230);
+
+    // Explicit scam phrase still blocks rescue even with big saving
+    Listing rtx3070ScamText = new Listing
+    {
+        Title = "Gigabyte GeForce RTX 3070 Vision OC 8G",
+        Description = "Stuur me een bericht via whatsapp voor snelle deal",
+        Price = 120,
+        PriceType = "MIN_BID",
+        CategoryId = 353,
+        CanShip = false,
+        DistanceKm = 29,
+        CatalogNormalPrice = 270,
+        TypicalPrice = 270,
+        TypicalCount = 10
+    };
+    bool rtx3070ScamBlocked = !Filters.ShouldAllowFarPickupOnly(rtx3070ScamText, rtx3070Rule, "", out _, out _, out _);
+
+    // DDR4 16GB €30 at 80 km -> skipped with typical=85, saving=55
+    bool ramFarAllowed21 = Filters.ShouldAllowFarPickupOnly(
+        ramFarCheap, ramStrictKmRule, "STEAL", out _, out double ramTyp21, out double ramSav21);
+
+    Check("28.26 Item 21: RTX 3070 MIN_BID €120 at 29 km (typical €270, scam-heavy cat 353) rescues silently with 📦 tag; €230 & DDR4 €30 skip with computed typical/saving; scam phrases stay blocked",
+        rtx3070Res != null && Math.Abs(rtx3070Res.NormalPrice - 270) < 1 &&
+        rtx3070Grade120.Grade == DealGrade.Check &&
+        rtx3070Allowed120 &&
+        Math.Abs(rtx3070Typ120 - 270) < 1 && Math.Abs(rtx3070Sav120 - 150) < 1 &&
+        rtx3070Notice120 == "📦 Alleen ophalen (29 km) – vraag om verzending" &&
+        Telegram.ShouldSendSilently(rtx3070MinBid120, night: false, alert: "⚠️ CHECK SELLER") &&
+        Telegram.ShouldSendSilently(rtx3070MinBid120, night: false, alert: "URGENT") &&
+        !DiscordWebhookNotifier.ShouldPing(rtx3070MinBid120, night: false, alert: "⚠️ CHECK SELLER") &&
+        rtx3070Tg120.Contains("📦 Alleen ophalen (29 km) – vraag om verzending") &&
+        rtx3070Disc120.Contains("📦 Alleen ophalen (29 km) – vraag om verzending") &&
+        rtx3070MentionedAllowed && Math.Abs(mentTyp - 270) < 1 && Math.Abs(mentSav - 150) < 1 &&
+        !rtx3070Allowed230 && Math.Abs(rtx3070Typ230 - 270) < 1 && Math.Abs(rtx3070Sav230 - 40) < 1 &&
+        !ramFarAllowed21 && Math.Abs(ramTyp21 - 85) < 1 && Math.Abs(ramSav21 - 55) < 1 &&
+        rtx3070ScamBlocked);
+
+    // 28.27 Item 22: Safety-miss diagnostics (firehoseSeen + firehoseSeenPrice + idVsWatermark + cap + overflow + age),
+    // legacy ProcessedIdStore backward compatibility, zero extra fields on feed/keyword events, and >6h old-post tag
+    string diagStoreDir = Path.Combine(simDir, "safety_diag_store");
+    Directory.CreateDirectory(diagStoreDir);
+    DateTime diagNowUtc = new DateTime(2026, 12, 20, 15, 0, 0, DateTimeKind.Utc);
+    // Write a legacy string-only entry to verify seamless migration on Load()
+    File.WriteAllText(
+        Path.Combine(diagStoreDir, "processed_ids.json"),
+        $$$"""{"cat:322/353":{"m2478000100":"{{{diagNowUtc.AddHours(-2):O}}}"}}""");
+    ProcessedIdStore diagStore = new ProcessedIdStore(diagStoreDir);
+    diagStore.Load();
+    bool legacyLoaded = diagStore.TryGetSeenInfo("cat:322/353", "m2478000100", out _, out double legacyPrice, diagNowUtc) &&
+                        legacyPrice == 0;
+
+    // Firehose fetches m2478005000 at €300 (rule max €200, bucket cap €350), saves & reloads
+    await SearchScheduler.RunFirehoseWithCatchUpAsync(
+        fetchPageAsync: _ => Task.FromResult<(List<Listing>, bool)>((new List<Listing>
+        {
+            new Listing { Id = "m2478005000", Title = "RTX 3070 8GB", Price = 300, CategoryId = 353, PostedAtUtc = diagNowUtc.AddHours(-30) },
+            new Listing { Id = "m2478000100", Title = "Old GPU", Price = 250, CategoryId = 353 }
+        }, false)),
+        currentWatermark: 2478000100L,
+        onNormalAdAsync: (_, _, _) => Task.CompletedTask,
+        processedIds: diagStore,
+        scopeKey: "cat:322/353",
+        utcNowOverride: diagNowUtc.AddHours(-1));
+    diagStore.Save();
+
+    ProcessedIdStore diagStoreReloaded = new ProcessedIdStore(diagStoreDir);
+    diagStoreReloaded.Load();
+
+    Listing safetyPriceDropAd = new Listing
+    {
+        Id = "m2478005000",
+        Title = "RTX 3070 8GB",
+        Price = 180,
+        PriceText = "€180",
+        CategoryId = 353,
+        FoundVia = "safety",
+        PostedAtUtc = diagNowUtc.AddHours(-30),
+        Link = "/v/m2478005000"
+    };
+    SearchScheduler.SafetyMissDiagnostics seenDropDiag = SearchScheduler.BuildSafetyMissDiagnostics(
+        safetyPriceDropAd,
+        bucketKey: "322/353",
+        bucketWatermark: 2478006000L,
+        bucketCapEuros: 350,
+        processedIds: diagStoreReloaded,
+        lastOverflowUtc: diagNowUtc.AddMinutes(-12.5),
+        utcNowOverride: diagNowUtc);
+    Dictionary<string, object?> safetySentEvent = SearchScheduler.BuildSentEventData(
+        "userhash", safetyPriceDropAd, rtx3070Rule, "safety", "", 1800, "BUY", "gpu", seenDropDiag);
+    string safetyLogLine = SearchScheduler.FormatSafetyMissLogLine(safetyPriceDropAd, rtx3070Rule, seenDropDiag);
+
+    // Ad never seen in firehose store with ID far below watermark
+    Listing neverSeenOldAd = new Listing
+    {
+        Id = "m2477100000",
+        Title = "RTX 3070 Founders",
+        Price = 190,
+        PriceText = "€190",
+        CategoryId = 353,
+        FoundVia = "safety",
+        PostedAtUtc = diagNowUtc.AddDays(-3),
+        Link = "/v/m2477100000"
+    };
+    SearchScheduler.SafetyMissDiagnostics neverSeenDiag = SearchScheduler.BuildSafetyMissDiagnostics(
+        neverSeenOldAd,
+        bucketKey: "322/353",
+        bucketWatermark: 2478006000L,
+        bucketCapEuros: 350,
+        processedIds: diagStoreReloaded,
+        lastOverflowUtc: null,
+        utcNowOverride: diagNowUtc);
+
+    // Feed and keyword alerts carry NO safety-miss diagnostic fields
+    Dictionary<string, object?> feedSentEvent = SearchScheduler.BuildSentEventData(
+        "userhash", safetyPriceDropAd, rtx3070Rule, "feed", "", 1.5, "BUY", "gpu", safetyDiag: null);
+    Dictionary<string, object?> keywordSentEvent = SearchScheduler.BuildSentEventData(
+        "userhash", safetyPriceDropAd, rtx3070Rule, "keyword", "", 2.0, "BUY", "gpu", safetyDiag: null);
+
+    // Old-post tag (>6h on safety alerts only)
+    string oldTag3Days = Filters.FormatSafetyOldPostNotice(neverSeenOldAd, diagNowUtc);
+    string oldTag10Hours = Filters.FormatSafetyOldPostNotice(
+        new Listing { FoundVia = "safety", PostedAtUtc = diagNowUtc.AddHours(-10) }, diagNowUtc);
+    string oldTag3Hours = Filters.FormatSafetyOldPostNotice(
+        new Listing { FoundVia = "safety", PostedAtUtc = diagNowUtc.AddHours(-3) }, diagNowUtc);
+    string oldTagFeed = Filters.FormatSafetyOldPostNotice(
+        new Listing { FoundVia = "feed", PostedAtUtc = diagNowUtc.AddDays(-3) }, diagNowUtc);
+    neverSeenOldAd.SafetyOldPostNote = oldTag3Days;
+    string oldTagTg = Telegram.BuildListingMessageBody(neverSeenOldAd, "", dutch: true);
+    string oldTagDisc = DiscordWebhookNotifier.BuildListingEmbedDescription(neverSeenOldAd, "", dutch: true);
+
+    Check("28.27 Item 22: Safety-miss diagnostics capture firehoseSeen+price, negative idVsWatermark, cap/overflow/age, safety_miss BotLog, omit fields on feed/keyword, and tag >6h safety alerts",
+        legacyLoaded &&
+        seenDropDiag.FirehoseSeen &&
+        seenDropDiag.FirehoseSeenPrice.HasValue && Math.Abs(seenDropDiag.FirehoseSeenPrice.Value - 300) < 0.01 &&
+        seenDropDiag.IdVsWatermark == -1000L &&
+        seenDropDiag.BucketCapEuros == 350 &&
+        seenDropDiag.LastOverflowMinAgo.HasValue && Math.Abs(seenDropDiag.LastOverflowMinAgo.Value - 12.5) < 0.1 &&
+        seenDropDiag.HoursSincePosted.HasValue && Math.Abs(seenDropDiag.HoursSincePosted.Value - 30.0) < 0.1 &&
+        safetySentEvent.ContainsKey("idVsWatermark") &&
+        (bool)safetySentEvent["firehoseSeen"]! &&
+        Math.Abs((double)safetySentEvent["firehoseSeenPrice"]! - 300) < 0.01 &&
+        (int)safetySentEvent["bucketCapEuros"]! == 350 &&
+        safetySentEvent.ContainsKey("lastOverflowMinAgo") &&
+        safetySentEvent.ContainsKey("hoursSincePosted") &&
+        safetyLogLine.StartsWith("safety_miss ", StringComparison.Ordinal) &&
+        safetyLogLine.Contains("firehoseSeen=true") &&
+        safetyLogLine.Contains("firehoseSeenPrice=€300") &&
+        !neverSeenDiag.FirehoseSeen &&
+        neverSeenDiag.FirehoseSeenPrice == null &&
+        neverSeenDiag.IdVsWatermark == -906000L &&
+        neverSeenDiag.LastOverflowMinAgo == null &&
+        !feedSentEvent.ContainsKey("firehoseSeen") && !feedSentEvent.ContainsKey("idVsWatermark") &&
+        !keywordSentEvent.ContainsKey("firehoseSeen") && !keywordSentEvent.ContainsKey("idVsWatermark") &&
+        oldTag3Days == "🔁 ouder bericht (3 dagen)" &&
+        oldTag10Hours == "🔁 ouder bericht (10 uur)" &&
+        oldTag3Hours == "" &&
+        oldTagFeed == "" &&
+        oldTagTg.Contains("🔁 ouder bericht (3 dagen)") &&
+        oldTagDisc.Contains("🔁 ouder bericht (3 dagen)"));
+
     Console.WriteLine($"\n=== RESULT: {passed} passed, {failed} failed ===");
     Environment.Exit(failed == 0 ? 0 : 1);
 }

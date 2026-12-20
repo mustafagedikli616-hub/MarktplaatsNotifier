@@ -586,7 +586,14 @@ public class Telegram : IAlertNotifier, ICommandTransport
 
         sb.Append($"<b>{Encode(ad.Title)}</b>\n");
 
-        if (ad.IsPushedUp)
+        if (!string.IsNullOrEmpty(ad.SafetyOldPostNote))
+        {
+            string oldNote = ad.SafetyOldPostNote.StartsWith("🔁 ", StringComparison.Ordinal)
+                ? $"🔁 {Encode(ad.SafetyOldPostNote.Substring("🔁 ".Length))}"
+                : Encode(ad.SafetyOldPostNote);
+            sb.Append($"<b>{oldNote}</b>\n");
+        }
+        else if (ad.IsPushedUp)
         {
             sb.Append(dutch
                 ? "🔁 <b>pushed up</b> (oudere advertentie)\n"

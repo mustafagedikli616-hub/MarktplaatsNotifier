@@ -284,7 +284,11 @@ public sealed class DiscordWebhookNotifier : IAlertNotifier
                 : $"🚨 **{alert}** 🚨\n");
         }
 
-        if (ad.IsPushedUp)
+        if (!string.IsNullOrEmpty(ad.SafetyOldPostNote))
+        {
+            sb.Append($"**{ad.SafetyOldPostNote}**\n");
+        }
+        else if (ad.IsPushedUp)
         {
             sb.Append(dutch
                 ? "🔁 **pushed up** (oudere advertentie)\n"
