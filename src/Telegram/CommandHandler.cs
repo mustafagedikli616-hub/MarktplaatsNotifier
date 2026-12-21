@@ -396,6 +396,26 @@ public partial class CommandHandler
         {
             await SendFlipsMenu();
         }
+        else if (text == "/inv" || text == "/inventory")
+        {
+            await ui.SendText(session.Inventory.BuildInventorySummaryHtml(session.Settings.IsDutch), HomeButtonMarkup(), parseMode: "HTML");
+        }
+        else if (text == "/cash" || text.StartsWith("/cash "))
+        {
+            await HandleCashCommand(text);
+        }
+        else if (text == "/listed" || text.StartsWith("/listed "))
+        {
+            await HandleListedCommand(text);
+        }
+        else if (text == "/bid" || text.StartsWith("/bid "))
+        {
+            await HandleBidCommand(text);
+        }
+        else if (text == "/builds" || text == "/build")
+        {
+            await HandleBuildsCommand();
+        }
         else if (text == "/budget" || text.StartsWith("/budget "))
         {
             await HandleBudgetCommand(text);

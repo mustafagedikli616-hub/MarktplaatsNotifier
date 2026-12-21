@@ -243,13 +243,47 @@ public class ProductCatalog
         SoldTracker? soldTracker,
         int minLiveSamples = DefaultMinLiveSamples)
     {
-        VariantInfo? variant = MatchStrict(ad.Title, rule?.Query ?? "", ad.Description);
+        // #41: For motherboard + CPU combos in subcategory 335, use the BundleValuator sum
+        // (board + CPU + RAM) as the normal price instead of a loose standalone CPU price.
+        bool isMotherboardCategory = ad.CategoryId == 335 || rule?.SubCategory == 335;
+        if (isMotherboardCategory &&
+            !Filters.IsCompatibilityOnlyCpuMention(ad.Title ?? "", ad.Description ?? "") &&
+            HardwareLot.Detect(ad.Title ?? "", ad.Description ?? "", ad.PriceType ?? "") == null)
+        {
+            BundleValuationResult bundle = BundleValuator.EvaluateListing(ad, this, history, soldTracker);
+            List<BundleComponentEstimate> comboParts = bundle.Components
+                .Where(c => c.Slot is "motherboard" or "cpu" or "ram")
+                .ToList();
+            bool hasBoard = comboParts.Any(c => c.Slot == "motherboard");
+            bool hasCpu = comboParts.Any(c => c.Slot == "cpu");
+            if (hasBoard && hasCpu)
+            {
+                double comboNormal = Math.Round(comboParts.Sum(c => c.AskingEstimate), 2);
+                if (comboNormal > 0)
+                {
+                    string comboCond = VariantClassifier.ClassifyConditionBand(ad.Condition ?? "", ad.Title ?? "", ad.Description ?? "");
+                    return new CatalogPriceResolution(
+                        VariantKey: "combo-" + string.Join("+", comboParts.Select(c => c.VariantKey)),
+                        ProductName: string.Join(" + ", comboParts.Select(c => c.Label)),
+                        ConditionBand: comboCond,
+                        NormalPrice: comboNormal,
+                        SampleCount: comboParts.Min(c => c.SampleCount),
+                        IsFallback: comboParts.Any(c => c.IsThinData),
+                        Source: "bundle components",
+                        LastUpdated: DateTime.Now,
+                        MinPrice: Math.Round(comboParts.Sum(c => c.LowEstimate), 2),
+                        MaxPrice: Math.Round(comboParts.Sum(c => c.HighEstimate), 2));
+                }
+            }
+        }
+
+        VariantInfo? variant = MatchStrict(ad.Title ?? "", rule?.Query ?? "", ad.Description ?? "");
         if (variant == null)
         {
             return null;
         }
 
-        string cond = VariantClassifier.ClassifyConditionBand(ad.Condition, ad.Title, ad.Description);
+        string cond = VariantClassifier.ClassifyConditionBand(ad.Condition ?? "", ad.Title ?? "", ad.Description ?? "");
         return ResolveNormalPrice(variant.Key, cond, history, soldTracker, variant.Label, minLiveSamples);
     }
 
@@ -311,8 +345,9 @@ public class ProductCatalog
         Add("gpu-rtx-5080", "RTX 5080", 1050, 1220, "gpu");
         Add("gpu-rtx-5090", "RTX 5090", 2100, 2450, "gpu");
 
-        // AMD Radeon & Intel Arc GPUs (strict: 6800 != 6800 XT, 7900 != 7900 XT != 7900 XTX)
+        // AMD Radeon & Intel Arc GPUs (strict: 6800 != 6800 XT, 7900 != 7900 XT != 7900 XTX, 6600 != 6600M != 6600 XT)
         Add("gpu-rx-6600", "RX 6600", 140, 200, "gpu");
+        Add("gpu-rx-6600-m", "RX 6600M", 125, 175, "gpu");
         Add("gpu-rx-6600-xt", "RX 6600 XT", 165, 230, "gpu");
         Add("gpu-rx-6650-xt", "RX 6650 XT", 180, 245, "gpu");
         Add("gpu-rx-6700-xt", "RX 6700 XT", 230, 320, "gpu");
@@ -393,6 +428,8 @@ public class ProductCatalog
         Add("iphone-16-pro", "iPhone 16 Pro", 890, 1129, "phone");
 
         // CPUs (strict suffix split: 5600 != 5600X, 5700X != 5700X3D, 9950X3D != 9950X3D2, 245K != 245KF, 250K != 250K Plus)
+        Add("cpu-ryzen-3600", "Ryzen 3600", 55, 85, "cpu");
+        Add("cpu-ryzen-5500", "Ryzen 5500", 65, 95, "cpu");
         Add("cpu-ryzen-5600", "Ryzen 5600", 80, 115, "cpu");
         Add("cpu-ryzen-5600x", "Ryzen 5600X", 95, 130, "cpu");
         Add("cpu-ryzen-5700x", "Ryzen 5700X", 125, 165, "cpu");
@@ -419,6 +456,10 @@ public class ProductCatalog
         Add("cpu-ryzen-9950x", "Ryzen 9950X", 400, 530, "cpu");
         Add("cpu-ryzen-9950x3d", "Ryzen 9950X3D", 500, 599, "cpu");
         Add("cpu-ryzen-9950x3d2", "Ryzen 9950X3D2", 680, 820, "cpu");
+        Add("cpu-intel-10400", "Core i5-10400", 65, 105, "cpu");
+        Add("cpu-intel-10400f", "Core i5-10400F", 60, 95, "cpu");
+        Add("cpu-intel-11400", "Core i5-11400", 75, 120, "cpu");
+        Add("cpu-intel-11400f", "Core i5-11400F", 70, 110, "cpu");
         Add("cpu-intel-12400f", "Core i5-12400F", 80, 115, "cpu");
         Add("cpu-intel-12600k", "Core i5-12600K", 135, 185, "cpu");
         Add("cpu-intel-12700k", "Core i7-12700K", 185, 250, "cpu");

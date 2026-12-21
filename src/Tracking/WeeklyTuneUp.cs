@@ -193,6 +193,8 @@ public class WeeklyTuneUp
         {
             if (data.TryGetProperty("firehoseInitiallyOld", out var old) && old.ValueKind == JsonValueKind.True)
                 return "marked old";
+            if (data.TryGetProperty("hadPriorSkip", out var priorSkip) && priorSkip.ValueKind == JsonValueKind.True)
+                return "delayed after rejection";
             return "seen, unclear";
         }
 
@@ -367,6 +369,26 @@ public class WeeklyTuneUp
         }
 
         sb.AppendLine($"💰 <b>Weekly flip profit:</b> {FlipTracker.FormatSignedEuro(weekProfit)} ({soldThisWeek.Count} sold)");
+        InventoryFinancialSnapshot invSnap = user.Inventory.GetFinancialSnapshot();
+        if (invSnap.OpenItemCount > 0 || invSnap.SoldItemCount > 0 || invSnap.ActiveBidCount > 0)
+        {
+            string cashSegment = invSnap.CashConfigured ? $"Cash {Listing.FormatEuro(invSnap.CashBalance)} · " : "";
+            sb.AppendLine($"📦 <b>Ledger:</b> {cashSegment}Stock {Listing.FormatEuro(invSnap.InventoryCost)} · Bids {Listing.FormatEuro(invSnap.PendingBidsTotal)} · Realised {FlipTracker.FormatSignedEuro(invSnap.RealisedProfit)}");
+        }
+        Dictionary<string, DateTime> ruleFirstTrackedUtc = user.Stats.GetRuleFirstTrackedUtcMap();
+        List<RuleAttributionSummary> attrRows = user.Attribution.BuildRuleReport(rules, ruleFirstTrackedUtc, user.Inventory);
+        List<RuleAttributionSummary> profitRules = attrRows.Where(r => r.PurchasesCount > 0).OrderByDescending(r => r.RealisedProfitEuros).Take(3).ToList();
+        if (profitRules.Count > 0)
+        {
+            string topProfit = string.Join(" · ", profitRules.Select(r => $"{r.RuleKey}: {FlipTracker.FormatSignedEuro(r.RealisedProfitEuros)} ({r.PurchasesCount})"));
+            sb.AppendLine($"📈 <b>Realised profit by rule:</b> {Encode(topProfit)}");
+        }
+        int newRulesCount = attrRows.Count(r => r.IsRecentlyAdded);
+        int oldZeroSendCount = attrRows.Count(r => r.HasNoSendsAndOld);
+        if (oldZeroSendCount > 0)
+        {
+            sb.AppendLine($"🧭 <b>Rule activity:</b> {oldZeroSendCount} older rules with 0 sends · {newRulesCount} added &lt;7d");
+        }
         if (user.Settings.IsBudgetActive)
         {
             sb.AppendLine($"👛 <b>Budget left:</b> {Listing.FormatEuro(user.Settings.BudgetEuros)}");

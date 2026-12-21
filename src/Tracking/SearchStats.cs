@@ -164,6 +164,26 @@ public class SearchStats
         lock (syncLock) { stats.Remove(query); }
     }
 
+    // Returns each tracked rule key's FirstTrackedAt timestamp in UTC for attribution & new-vs-quiet reporting.
+    public Dictionary<string, DateTime> GetRuleFirstTrackedUtcMap()
+    {
+        Dictionary<string, DateTime> map = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        lock (syncLock)
+        {
+            foreach (var kv in stats)
+            {
+                if (kv.Value.FirstTrackedAt != DateTime.MinValue)
+                {
+                    DateTime utc = kv.Value.FirstTrackedAt.Kind == DateTimeKind.Utc
+                        ? kv.Value.FirstTrackedAt
+                        : kv.Value.FirstTrackedAt.ToUniversalTime();
+                    map[kv.Key] = utc;
+                }
+            }
+        }
+        return map;
+    }
+
     public void RecordAlertSpeed(string source, double delayMinutes, DateTime? recordedAtUtc = null)
     {
         if (string.IsNullOrWhiteSpace(source) || delayMinutes < 0 || delayMinutes > 1440)

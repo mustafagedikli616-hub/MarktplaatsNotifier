@@ -335,8 +335,7 @@ public partial class CommandHandler
             }
 
             step = "";
-            FlipItem item = session.FlipTracker.AddPurchase(pendingFlipName, buyPrice);
-            session.AdjustBudget(-buyPrice);
+            var (item, _) = session.RecordFlipPurchase(pendingFlipName, buyPrice);
             await ui.SendText(
                 $"🛒 Logged #{item.Id}: <b>{Encode(item.Name)}</b> ({Listing.FormatEuro(item.BuyPrice)}).",
                 parseMode: "HTML");
@@ -351,14 +350,13 @@ public partial class CommandHandler
             }
 
             step = "";
-            FlipItem? item = session.FlipTracker.AddParts($"#{editFlipId}", cost);
+            FlipItem? item = session.RecordFlipParts($"#{editFlipId}", cost);
             if (item == null)
             {
                 await ui.SendText("⚠️ That flip no longer exists.");
                 return;
             }
 
-            session.AdjustBudget(-cost);
             await SendFlipDetail(item);
         }
         else if (step == "flip_sold")
@@ -370,14 +368,13 @@ public partial class CommandHandler
             }
 
             step = "";
-            FlipItem? item = session.FlipTracker.MarkSold($"#{editFlipId}", sellPrice, out double? prevSellPrice);
+            FlipItem? item = session.RecordFlipSold($"#{editFlipId}", sellPrice);
             if (item == null)
             {
                 await ui.SendText("⚠️ That flip no longer exists.");
                 return;
             }
 
-            session.AdjustBudget(sellPrice - (prevSellPrice ?? 0));
             await SendSaleCelebration(item);
         }
         else if (step == "watch_target")

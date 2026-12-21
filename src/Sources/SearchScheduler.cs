@@ -995,6 +995,33 @@ public class SearchScheduler
             : bucket.MinRulePriceEuros;
     }
 
+    // Returns true when a #hi bucket has no healthy low sibling (and the low feed isn't marked blind),
+    // so we also run one focused under-floor page (0..MinRulePriceEuros) to ensure cheaper steals
+    // aren't crowded out of the wider 0..MaxRulePriceEuros sweep.
+    public static bool ShouldPollUnderFloorPass(
+        FirehoseBucket bucket,
+        IReadOnlySet<string>? healthyFeedKeys,
+        IReadOnlySet<string>? blindFeedKeys = null)
+    {
+        if (!bucket.IsHighBand || bucket.MinRulePriceEuros <= 0)
+        {
+            return false;
+        }
+
+        string lowFeedKey = $"{bucket.L1Category}/{bucket.L2SubCategory}";
+        if (healthyFeedKeys != null && healthyFeedKeys.Contains(lowFeedKey))
+        {
+            return false;
+        }
+
+        if (blindFeedKeys != null && blindFeedKeys.Contains(lowFeedKey))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
     // Single source of truth for healthy (non-blind) firehose buckets including each bucket's price-band cap.
     public static Dictionary<string, FirehoseBucket> GetCoveredBuckets(
         IEnumerable<SearchRule> allRules,
@@ -2062,15 +2089,32 @@ public class SearchScheduler
             {
                 continue;
             }
+            bool isCrossCategory = false;
             if (isMarktplaats && r.SubCategory != 0 && ad.CategoryId != 0 && r.SubCategory != ad.CategoryId)
             {
-                continue;
+                if (Filters.IsAllowedCrossCategoryMatch(ad, r))
+                {
+                    isCrossCategory = true;
+                }
+                else
+                {
+                    continue;
+                }
             }
 
             bool matches = isMarktplaats
                 ? Filters.MatchesListing(r.Query, ad)
                 : Filters.MatchesSearch(r.Query, ad);
             if (!matches)
+            {
+                continue;
+            }
+
+            // For cross-category recovery (#27), require the alternate rule's own exclusions & CPU-included check
+            // before considering it an eligible alternate candidate.
+            if (isCrossCategory &&
+                (!Filters.HasCpuIncludedEvidence(ad, r, out _) ||
+                 Filters.FindAccessoryWord(ad.Title, r.Query) != ""))
             {
                 continue;
             }
@@ -2088,7 +2132,14 @@ public class SearchScheduler
             .OrderByDescending(r =>
             {
                 int effMax = EffectiveRuleMax(r, getEffectiveMax);
-                return ad.Price <= 0 || effMax <= 0 || ad.Price <= effMax ? 1 : 0;
+                bool underMax = ad.Price <= 0 || effMax <= 0 || ad.Price <= effMax;
+                bool aboveMin = ad.Price <= 0 || r.MinPrice <= 0 || ad.Price >= r.MinPrice;
+                return underMax && aboveMin ? 1 : 0;
+            })
+            .ThenByDescending(r =>
+            {
+                // Prefer direct same-category matches over cross-category alternate rules when both accept.
+                return !isMarktplaats || r.SubCategory == 0 || ad.CategoryId == 0 || r.SubCategory == ad.CategoryId ? 1 : 0;
             })
             .ThenByDescending(r => QueryWordCount(r.Query))
             .ThenByDescending(r => EffectiveRuleMax(r, getEffectiveMax))
@@ -2196,7 +2247,10 @@ public class SearchScheduler
         double delayMin,
         string aiVerdict,
         string aiType,
-        SafetyMissDiagnostics? safetyDiag = null)
+        SafetyMissDiagnostics? safetyDiag = null,
+        string configVersion = "",
+        ListingLifecycleRecord? lifecycle = null,
+        bool isRetry = false)
     {
         Dictionary<string, object?> data = new Dictionary<string, object?>
         {
@@ -2222,6 +2276,47 @@ public class SearchScheduler
             ["aiType"] = aiType,
             ["keyboardEra"] = ad.LaptopKeyboardEra
         };
+
+        if (!string.IsNullOrEmpty(ad.MatchedAlias))
+        {
+            data["matchedAlias"] = ad.MatchedAlias;
+        }
+        if (!string.IsNullOrEmpty(configVersion))
+        {
+            data["configVersion"] = configVersion;
+        }
+        if (!string.IsNullOrEmpty(ad.CrossCategoryAlternateRule))
+        {
+            data["crossCategoryFrom"] = ad.CrossCategorySourceId > 0 ? ad.CrossCategorySourceId : ad.CategoryId;
+            data["crossCategoryAlternateRule"] = ad.CrossCategoryAlternateRule;
+        }
+        if (isRetry)
+        {
+            data["isRetry"] = true;
+        }
+        if (lifecycle != null)
+        {
+            if (lifecycle.FirstDiscoveredUtc != DateTime.MinValue)
+            {
+                data["firstDiscoveredUtc"] = lifecycle.FirstDiscoveredUtc.ToString("o");
+                data["discoveryRuleKey"] = lifecycle.DiscoveryRuleKey;
+                data["discoveryRoute"] = lifecycle.DiscoveryRoute;
+            }
+            if (lifecycle.MatchedRuleKeys.Count > 0)
+            {
+                data["matchedRules"] = lifecycle.MatchedRuleKeys;
+            }
+            if (lifecycle.HadPriorSkipBeforeSend)
+            {
+                data["hadPriorSkip"] = true;
+                data["firstSkipRuleKey"] = lifecycle.FirstSkipRuleKey;
+                data["firstSkipReason"] = lifecycle.FirstSkipReason;
+                if (lifecycle.SkipToSendMinutes.HasValue)
+                {
+                    data["firstSkipToSendMin"] = lifecycle.SkipToSendMinutes.Value;
+                }
+            }
+        }
 
         if (safetyDiag != null)
         {

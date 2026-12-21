@@ -120,12 +120,7 @@ public partial class CommandHandler
         {
             FlipItem restore = lastDeletedFlip;
             lastDeletedFlip = null;
-            session.FlipTracker.Restore(restore);
-            double reapplyDelta = (restore.SellPrice ?? 0) - restore.TotalCost;
-            if (Math.Abs(reapplyDelta) > 0.001)
-            {
-                session.AdjustBudget(reapplyDelta);
-            }
+            session.RestoreFlip(restore);
             await ui.AnswerCallbackQuery(callbackId, "Restored!");
             await SendFlipsMenu(messageId);
         }

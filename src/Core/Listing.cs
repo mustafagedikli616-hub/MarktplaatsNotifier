@@ -57,8 +57,12 @@ public class Listing
     public bool SellerProfileCached { get; set; } = false;
     public int PhotoCount { get; set; } = 0;
     public string MatchedVia { get; set; } = "";
+    public string MatchedAlias { get; set; } = "";
     public string MatchedSearch { get; set; } = "";
     public string MatchedSearchKey { get; set; } = "";
+    public string CrossCategoryAlternateRule { get; set; } = "";
+    public int CrossCategorySourceId { get; set; } = 0;
+    public List<string> MatchedRuleKeys { get; set; } = new List<string>();
     public string PriceType { get; set; } = "";
     public int Views { get; set; } = -1;
     public int Saves { get; set; } = -1;
@@ -84,9 +88,17 @@ public class Listing
     public int CatalogSampleCount { get; set; } = 0;
     public bool CatalogIsFallback { get; set; } = false;
     public DealGrade DealGrade { get; set; } = DealGrade.None;
+    public DealGrade PriceDealGrade { get; set; } = DealGrade.None;
     public double DealPctUnder { get; set; } = 0;
     public double DealSavingEuros { get; set; } = 0;
     public string DealGradeReason { get; set; } = "";
+    public string SellerRiskWarning { get; set; } = "";
+    public bool SellerDataKnown => SellerYears >= 0 || SellerReviewCount >= 0 || SellerRating >= 0 || SellerVerificationKnown;
+    public string BundleValuationSummary { get; set; } = "";
+    public bool LowPriorityAccessory { get; set; } = false;
+    public string LowPriorityReason { get; set; } = "";
+    public string LikelyRepostLinkId { get; set; } = "";
+    public bool IsLikelyRepostSilent { get; set; } = false;
     public double EstimatedRepairCost { get; set; } = 0;
     public string RepairCostSummary { get; set; } = "";
     public int BatteryHealthPct { get; set; } = -1;
@@ -532,6 +544,7 @@ public class Listing
     {
         Listing copy = (Listing)MemberwiseClone();
         copy.PhotoUrls = PhotoUrls != null ? new List<string>(PhotoUrls) : new List<string>();
+        copy.MatchedRuleKeys = MatchedRuleKeys != null ? new List<string>(MatchedRuleKeys) : new List<string>();
         copy.Attributes = Attributes != null
             ? new Dictionary<string, string>(Attributes, StringComparer.OrdinalIgnoreCase)
             : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);

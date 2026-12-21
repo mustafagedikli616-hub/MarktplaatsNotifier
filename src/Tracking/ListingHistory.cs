@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.RegularExpressions;
 
 namespace MarktplaatsNotifier;
 
@@ -15,6 +16,7 @@ public class HistoryEntry
     public string Seller { get; set; } = "";
     public string PhotoHash { get; set; } = "";
     public string DescriptionFingerprint { get; set; } = "";
+    public string ConfigSignature { get; set; } = "";
     public string VariantKey { get; set; } = "";
     public string VariantLabel { get; set; } = "";
     public bool VariantStrict { get; set; } = false;
@@ -149,6 +151,14 @@ public class ListingHistory
                     {
                         entry.DescriptionFingerprint = parts[13].Trim();
                     }
+                    if (parts.Length > 14 && !string.IsNullOrWhiteSpace(parts[14]))
+                    {
+                        entry.ConfigSignature = parts[14].Trim();
+                    }
+                    else
+                    {
+                        entry.ConfigSignature = BuildConfigSignature(entry.Title, "");
+                    }
                     if (isUncapped && !string.IsNullOrWhiteSpace(entry.Search))
                     {
                         entry.UncappedSearches.Add(entry.Search);
@@ -219,16 +229,19 @@ public class ListingHistory
         }
 
         string fp = ComputeDescriptionFingerprint(description);
-        if (fp == "")
-        {
-            return;
-        }
-
         lock (listLock)
         {
-            if (entries.TryGetValue(itemId, out HistoryEntry? entry) && fp.Length > entry.DescriptionFingerprint.Length)
+            if (entries.TryGetValue(itemId, out HistoryEntry? entry))
             {
-                entry.DescriptionFingerprint = fp;
+                if (fp != "" && fp.Length > entry.DescriptionFingerprint.Length)
+                {
+                    entry.DescriptionFingerprint = fp;
+                }
+                string mergedCfg = BuildConfigSignature(entry.Title, description);
+                if (mergedCfg.Length > entry.ConfigSignature.Length)
+                {
+                    entry.ConfigSignature = mergedCfg;
+                }
             }
         }
     }
@@ -240,6 +253,7 @@ public class ListingHistory
         VariantInfo? adVariant = VariantClassifier.Extract(ad.Title, ExtractBaseQuery(cleanSearch), ad.Description);
         string adCondBand = VariantClassifier.ClassifyConditionBand(ad.Condition, ad.Title, ad.Description);
         string adDescFp = ComputeDescriptionFingerprint(ad.Description);
+        string adConfigSig = BuildConfigSignature(ad.Title, ad.Description);
         if (entries.TryGetValue(ad.Id, out HistoryEntry? entry))
         {
             entry.LastSeen = now;
@@ -247,6 +261,10 @@ public class ListingHistory
             if (adDescFp.Length > entry.DescriptionFingerprint.Length)
             {
                 entry.DescriptionFingerprint = adDescFp;
+            }
+            if (adConfigSig.Length > entry.ConfigSignature.Length)
+            {
+                entry.ConfigSignature = adConfigSig;
             }
             if (!string.IsNullOrEmpty(ad.Condition) || adCondBand == VariantClassifier.ConditionNew)
             {
@@ -305,6 +323,7 @@ public class ListingHistory
             Title = Clean(ad.Title),
             PhotoHash = Clean(ad.PhotoHash),
             DescriptionFingerprint = adDescFp,
+            ConfigSignature = adConfigSig,
             ConditionBand = adCondBand,
             Uncapped = uncapped,
             LastUncappedSeen = uncapped ? now : DateTime.MinValue
@@ -1117,6 +1136,194 @@ public class ListingHistory
 
     public HistoryEntry? FindRepost(Listing ad) => FindRepost(ad, out _, out _);
 
+    public enum RepostKind
+    {
+        None = 0,
+        LikelyRepostSameSeller = 1,
+        LikelyRepostCrossSeller = 2,
+        GenuinePriceDrop = 3,
+        ExpandedOrSecondUnit = 4
+    }
+
+    public sealed record RepostAssessment(
+        RepostKind Kind,
+        HistoryEntry? PreviousEntry,
+        bool MatchedByPhoto,
+        bool SameSeller,
+        string Reason,
+        bool ShouldTagSilently);
+
+    private static readonly Regex SecondUnitMarkerRegex = new Regex(
+        @"\b(?:2e\s+(?:stuk|exemplaar|unit|machine|laptop|pc)|tweede\s+(?:stuk|exemplaar)|nog\s+(?:een|1|één)|meerdere\s+op\s+voorraad|another\s+one|second\s+unit)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex ConfigSpecTokenRegex = new Regex(
+        @"\b(?:\d{1,4}\s*(?:gb|tb)|rtx\s*\d{4}(?:\s*(?:ti|super))?|gtx\s*\d{4}(?:\s*(?:ti|super))?|rx\s*\d{4}(?:\s*(?:xt|xtx|m))?|ryzen\s*\d(?:\s*\d{4}[a-z0-9]*)?|i[3579](?:[\s\-]\d{4,5}[a-z]*)?|m[1-5](?:\s+(?:pro|max))?|ddr[45])\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static string BuildConfigSignature(string title, string description)
+    {
+        string text = string.IsNullOrWhiteSpace(description) ? (title ?? "") : $"{title} {description}";
+        List<string> specs = ConfigSpecTokenRegex.Matches(text)
+            .Select(m => Regex.Replace(m.Value.ToLowerInvariant(), @"\s+", ""))
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(s => s, StringComparer.Ordinal)
+            .ToList();
+        return string.Join("|", specs);
+    }
+
+    // Structured repost assessment (#34): compares seller, normalized title, model/variant, config specs,
+    // lot quantity, price, and photo hash. Same-seller likely reposts get a silent tag (linked to earlier ID),
+    // different sellers with only title+price match stay separate, and genuine price drops or expanded/2nd units stay visible.
+    public RepostAssessment AssessLikelyRepost(Listing ad)
+    {
+        string normTitle = NormalizeTitleForRepost(ad.Title);
+        string seller = Clean(ad.SellerName).ToLowerInvariant();
+        string photoHash = ad.PhotoHash ?? "";
+        string adDescFp = ComputeDescriptionFingerprint(ad.Description);
+        string adVariantKey = VariantClassifier.Extract(ad.Title, ad.MatchedSearch, ad.Description)?.Key ?? "";
+        string adConfig = BuildConfigSignature(ad.Title, ad.Description);
+        HardwareLot? adLot = HardwareLot.Detect(ad.Title, ad.Description, ad.PriceType);
+        bool explicitSecondUnit = SecondUnitMarkerRegex.IsMatch((ad.Title ?? "") + " " + (ad.Description ?? ""));
+
+        HistoryEntry? bestMatch = null;
+        RepostKind bestKind = RepostKind.None;
+        bool bestPhoto = false;
+        bool bestSameSeller = false;
+        string bestReason = "";
+
+        lock (listLock)
+        {
+            foreach (HistoryEntry entry in entries.Values)
+            {
+                if (entry.Id.Equals(ad.Id, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                double ageHours = (DateTime.Now - entry.FirstSeen).TotalHours;
+                if (ageHours < -1 || ageHours > 24 * 14)
+                {
+                    continue;
+                }
+
+                bool sameCategory = ad.CategoryId == 0 || entry.Category == 0 || entry.Category == ad.CategoryId;
+                if (!sameCategory)
+                {
+                    continue;
+                }
+
+                string entrySeller = (entry.Seller ?? "").Trim().ToLowerInvariant();
+                bool bothHaveSeller = seller != "" && entrySeller != "";
+                bool sameSeller = bothHaveSeller && seller == entrySeller;
+                bool differentSeller = bothHaveSeller && seller != entrySeller;
+
+                string entryNorm = NormalizeTitleForRepost(entry.Title);
+                bool sameNormTitle = normTitle != "" && entryNorm == normTitle;
+                bool photoMatch = photoHash != "" && entry.PhotoHash != "" && ImageHasher.AreSimilar(photoHash, entry.PhotoHash);
+                bool descMatch = adDescFp != "" && entry.DescriptionFingerprint != "" &&
+                                 DescriptionsMatchForRepost(adDescFp, entry.DescriptionFingerprint, sameNormTitle);
+
+                string entryVariant = !string.IsNullOrEmpty(entry.VariantKey)
+                    ? entry.VariantKey
+                    : (VariantClassifier.Extract(entry.Title, entry.Search)?.Key ?? "");
+                bool sameModel = adVariantKey != "" && entryVariant != "" &&
+                                 adVariantKey.Equals(entryVariant, StringComparison.OrdinalIgnoreCase);
+
+                string entryConfig = !string.IsNullOrEmpty(entry.ConfigSignature)
+                    ? entry.ConfigSignature
+                    : BuildConfigSignature(entry.Title, "");
+                bool sameConfig = adConfig == "" || entryConfig == "" || adConfig == entryConfig;
+
+                HardwareLot? entryLot = HardwareLot.Detect(entry.Title);
+                bool expandedLot = (adLot != null && entryLot == null) ||
+                                   (adLot != null && entryLot != null && adLot.Count > entryLot.Count && entryLot.Count > 0);
+                bool changedQuantity = adLot != null && entryLot != null && adLot.Count != entryLot.Count && adLot.Count > 0 && entryLot.Count > 0;
+
+                bool genuinePriceDrop = entry.Price > 0 && ad.Price > 0 && ad.Price <= entry.Price * 0.90;
+                bool similarPrice = entry.Price <= 0 || ad.Price <= 0 || Math.Abs(ad.Price - entry.Price) <= Math.Max(5.0, entry.Price * 0.05);
+
+                // Different seller sharing ONLY title + price is a separate ad (never a repost!).
+                if (differentSeller)
+                {
+                    bool crossStrong = photoMatch || descMatch || (sameNormTitle && IsLongUniqueTitle(normTitle));
+                    if (!crossStrong)
+                    {
+                        continue;
+                    }
+                    if (bestMatch == null || entry.FirstSeen < bestMatch.FirstSeen)
+                    {
+                        bestMatch = entry;
+                        bestKind = RepostKind.LikelyRepostCrossSeller;
+                        bestPhoto = photoMatch;
+                        bestSameSeller = false;
+                        bestReason = photoMatch ? "same photo from different seller" : "copied listing from different seller";
+                    }
+                    continue;
+                }
+
+                // Same seller checks (different specs in description e.g. 16GB/512GB vs 32GB/1TB = separate unit)
+                if (sameSeller)
+                {
+                    bool strongIdentity = (photoMatch && sameConfig) ||
+                                          (sameNormTitle && sameConfig) ||
+                                          (sameModel && sameConfig && descMatch);
+                    if (!strongIdentity)
+                    {
+                        continue;
+                    }
+
+                    if (expandedLot || changedQuantity || explicitSecondUnit)
+                    {
+                        if (bestMatch == null || bestKind == RepostKind.None)
+                        {
+                            bestMatch = entry;
+                            bestKind = RepostKind.ExpandedOrSecondUnit;
+                            bestPhoto = photoMatch;
+                            bestSameSeller = true;
+                            bestReason = expandedLot || changedQuantity
+                                ? "expanded/changed lot quantity"
+                                : "second identical unit";
+                        }
+                        continue;
+                    }
+
+                    if (genuinePriceDrop)
+                    {
+                        bestMatch = entry;
+                        bestKind = RepostKind.GenuinePriceDrop;
+                        bestPhoto = photoMatch;
+                        bestSameSeller = true;
+                        bestReason = $"relisted with price drop ({Listing.FormatEuro(entry.Price)} -> {Listing.FormatEuro(ad.Price)})";
+                        continue;
+                    }
+
+                    if (similarPrice && (photoMatch || sameNormTitle || descMatch))
+                    {
+                        if (bestMatch == null || bestKind != RepostKind.LikelyRepostSameSeller || entry.FirstSeen < bestMatch.FirstSeen)
+                        {
+                            bestMatch = entry;
+                            bestKind = RepostKind.LikelyRepostSameSeller;
+                            bestPhoto = photoMatch;
+                            bestSameSeller = true;
+                            bestReason = photoMatch
+                                ? "same seller, photo & price under new ID"
+                                : "same seller, specs & price under new ID";
+                        }
+                    }
+                }
+            }
+        }
+
+        if (bestMatch == null || bestKind == RepostKind.None)
+        {
+            return new RepostAssessment(RepostKind.None, null, false, false, "", false);
+        }
+
+        bool silentTag = bestKind == RepostKind.LikelyRepostSameSeller;
+        return new RepostAssessment(bestKind, bestMatch, bestPhoto, bestSameSeller, bestReason, silentTag);
+    }
+
     // Finds still-active listings sitting unsold for at least minDays, slightly above maxPrice (prime negotiation targets).
     public List<(HistoryEntry Entry, int MaxPrice, int DaysOld)> FindStaleListings(
         SearchList searchList, Blocklist blocklist, int minDays = 7, double maxOverBudgetRatio = 1.35, AutoPriceStore? autoPrices = null)
@@ -1241,7 +1448,8 @@ public class ListingHistory
                     : "",
                 Clean(entry.VariantKey),
                 Clean(string.IsNullOrEmpty(entry.ConditionBand) ? VariantClassifier.ConditionUsed : entry.ConditionBand),
-                Clean(entry.DescriptionFingerprint)));
+                Clean(entry.DescriptionFingerprint),
+                Clean(entry.ConfigSignature)));
         }
 
         foreach (string id in tooOld)

@@ -10,12 +10,24 @@ public enum DealGrade
     Steal = 5
 }
 
+public enum SellerRiskLevel
+{
+    None = 0,
+    Unknown = 1,
+    Caution = 2,
+    High = 3
+}
+
 public sealed record DealGradeEvaluation(
     DealGrade Grade,
     double NormalPrice,
     double PctUnder,
     double SavingEuros,
-    string Reason);
+    string Reason,
+    DealGrade PriceGrade = DealGrade.None,
+    SellerRiskLevel SellerRisk = SellerRiskLevel.None,
+    string SellerRiskReason = "",
+    bool SellerDataKnown = false);
 
 // Deterministic deal grading based on % under normal market price, minimum € saving threshold,
 // warning-sign checks, and downgrade-only AI integration (AI can only downgrade, never upgrade).
@@ -48,39 +60,74 @@ public static class DealGrader
             ? Math.Round(normalPrice - askingPrice, 2)
             : 0;
 
-        // Warning signs ALWAYS downgrade to Check (new account, scam phrases/WhatsApp, repost, stock photo, fallback parse, too cheap)
+        // Compute pure price-based deal quality SEPARATELY from seller risk (#32) so both signals stay visible together.
+        DealGrade priceGrade;
+        string priceReason;
+        if (isBidWithoutPrice)
+        {
+            priceGrade = DealGrade.Bidding;
+            priceReason = "Bid ad without fixed price";
+        }
+        else if (normalPrice <= 0)
+        {
+            priceGrade = DealGrade.None;
+            priceReason = "";
+        }
+        else if (pctUnder >= StealMinPct)
+        {
+            priceGrade = DealGrade.Steal;
+            priceReason = $"{pctUnder:0.#}% under normal";
+        }
+        else if (pctUnder >= BargainMinPct)
+        {
+            priceGrade = DealGrade.Bargain;
+            priceReason = $"{pctUnder:0.#}% under normal";
+        }
+        else if (pctUnder >= GoodMinPct)
+        {
+            priceGrade = DealGrade.Good;
+            priceReason = $"{pctUnder:0.#}% under normal";
+        }
+        else
+        {
+            priceGrade = DealGrade.None;
+            priceReason = "";
+        }
+
+        bool sellerDataKnown = ad.SellerDataKnown;
         string warningReason = FindWarningReason(ad, rule, normalPrice, askingPrice, isBidWithoutPrice);
         if (warningReason != "")
         {
-            return new DealGradeEvaluation(DealGrade.Check, normalPrice, pctUnder, saving, warningReason);
+            SellerRiskLevel riskLevel = warningReason.Contains("New unverified", StringComparison.OrdinalIgnoreCase) ||
+                                        warningReason.Contains("Too cheap", StringComparison.OrdinalIgnoreCase) ||
+                                        warningReason.Contains("Suspiciously cheap", StringComparison.OrdinalIgnoreCase) ||
+                                        warningReason.Contains("repost", StringComparison.OrdinalIgnoreCase)
+                ? SellerRiskLevel.High
+                : SellerRiskLevel.Caution;
+            // Keep Grade = Check for silent notification safety while preserving PriceGrade so alerts show BOTH deal estimate & risk warning.
+            return new DealGradeEvaluation(
+                Grade: DealGrade.Check,
+                NormalPrice: normalPrice,
+                PctUnder: pctUnder,
+                SavingEuros: saving,
+                Reason: warningReason,
+                PriceGrade: priceGrade,
+                SellerRisk: riskLevel,
+                SellerRiskReason: warningReason,
+                SellerDataKnown: sellerDataKnown);
         }
 
-        if (isBidWithoutPrice)
-        {
-            return new DealGradeEvaluation(DealGrade.Bidding, normalPrice, 0, 0, "Bid ad without fixed price");
-        }
-
-        if (normalPrice <= 0)
-        {
-            return new DealGradeEvaluation(DealGrade.None, 0, 0, 0, "");
-        }
-
-        if (pctUnder >= StealMinPct)
-        {
-            return new DealGradeEvaluation(DealGrade.Steal, normalPrice, pctUnder, saving, $"{pctUnder:0.#}% under normal");
-        }
-
-        if (pctUnder >= BargainMinPct)
-        {
-            return new DealGradeEvaluation(DealGrade.Bargain, normalPrice, pctUnder, saving, $"{pctUnder:0.#}% under normal");
-        }
-
-        if (pctUnder >= GoodMinPct)
-        {
-            return new DealGradeEvaluation(DealGrade.Good, normalPrice, pctUnder, saving, $"{pctUnder:0.#}% under normal");
-        }
-
-        return new DealGradeEvaluation(DealGrade.None, normalPrice, pctUnder, saving, "");
+        SellerRiskLevel baselineRisk = sellerDataKnown ? SellerRiskLevel.None : SellerRiskLevel.Unknown;
+        return new DealGradeEvaluation(
+            Grade: priceGrade,
+            NormalPrice: normalPrice,
+            PctUnder: pctUnder,
+            SavingEuros: saving,
+            Reason: priceReason,
+            PriceGrade: priceGrade,
+            SellerRisk: baselineRisk,
+            SellerRiskReason: "",
+            SellerDataKnown: sellerDataKnown);
     }
 
     private static string FindWarningReason(Listing ad, SearchRule? rule, double normalPrice, double askingPrice, bool isBidWithoutPrice)

@@ -44,6 +44,10 @@ pending_crash.txt
 users/
 data/
 events/
+replay/
+lifecycle.json
+inventory.json
+attribution.json
 
 # Backups
 *.bak

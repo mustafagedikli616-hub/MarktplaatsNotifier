@@ -91,20 +91,42 @@ public partial class CommandHandler
             return true;
         }
 
-        if (lower.StartsWith("bought "))
+        if (lower.StartsWith("bought ") || lower.StartsWith("gekocht "))
         {
-            string priceArg = lower.Substring(7).Trim();
+            string priceArg = lower.StartsWith("bought ") ? lower.Substring(7).Trim() : lower.Substring(8).Trim();
             if (!TryParseEuro(priceArg, out double buyPrice) || buyPrice < 0)
             {
                 await ui.SendText("❌ Reply with <code>bought 50</code> to log the purchase price.", parseMode: "HTML");
                 return true;
             }
 
-            FlipItem flip = session.FlipTracker.AddPurchase(listing.Title, buyPrice);
-            session.AdjustBudget(-buyPrice);
+            string ruleKey = !string.IsNullOrEmpty(listing.MatchedSearchKey) ? listing.MatchedSearchKey : listing.MatchedSearch;
+            var (flip, invItem) = session.RecordFlipPurchase(
+                listing.Title,
+                buyPrice,
+                listingId: listing.Id,
+                ruleKey: ruleKey,
+                source: listing.Source);
             await ui.SendText(
-                $"🛒 Logged purchase #{flip.Id}: <b>{Encode(flip.Name)}</b> for {Listing.FormatEuro(flip.BuyPrice)}.",
+                $"🛒 Logged purchase #{flip.Id} (inv #{invItem.Id}): <b>{Encode(flip.Name)}</b> for {Listing.FormatEuro(flip.BuyPrice)}.",
                 Telegram.InlineKeyboard(new[] { new[] { Telegram.CallbackButton("💰 Open Flips", "flip:home") } }),
+                parseMode: "HTML");
+            return true;
+        }
+
+        if (lower.StartsWith("bid ") || lower.StartsWith("bod "))
+        {
+            string bidArg = lower.Substring(4).Trim();
+            if (!TryParseEuro(bidArg, out double bidAmount) || bidAmount <= 0)
+            {
+                await ui.SendText("❌ Reply with <code>bid 35</code> to track a pending bid (cash unchanged).", parseMode: "HTML");
+                return true;
+            }
+
+            string bidRuleKey = !string.IsNullOrEmpty(listing.MatchedSearchKey) ? listing.MatchedSearchKey : listing.MatchedSearch;
+            PendingBidRecord bid = session.Inventory.AddPendingBid(listing.Title, bidAmount, listing.Id, bidRuleKey);
+            await ui.SendText(
+                $"⏳ Pending bid #{bid.Id}: <b>{Encode(bid.Name)}</b> for {Listing.FormatEuro(bid.BidAmount)} (cash unchanged).",
                 parseMode: "HTML");
             return true;
         }

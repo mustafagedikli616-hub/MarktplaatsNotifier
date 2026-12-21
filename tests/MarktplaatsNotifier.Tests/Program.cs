@@ -4954,6 +4954,7 @@ try
         oldTagDisc.Contains("🔁 ouder bericht (3 dagen)"));
 
     await AlertRegressionTests.Run(simDir, tuUser, Check);
+    await Roadmap24To37Tests.Run(simDir, repoRoot, Check);
     Console.WriteLine($"\n=== RESULT: {passed} passed, {failed} failed ===");
     Environment.Exit(failed == 0 ? 0 : 1);
 }

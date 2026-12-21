@@ -284,9 +284,16 @@ public sealed class DiscordWebhookNotifier : IAlertNotifier
                 : $"🚨 **{alert}** 🚨\n");
         }
 
-        if (HardwareLot.Detect(ad.Title, ad.Description) is { } lot)
+        if (HardwareLot.Detect(ad.Title, ad.Description, ad.PriceType) is { } lot)
         {
             sb.AppendLine(lot.Notice(ad, dutch));
+        }
+        if (ad.LowPriorityAccessory)
+        {
+            string lpDetail = ad.LowPriorityReason != "" ? $" ({ad.LowPriorityReason})" : "";
+            sb.Append(dutch
+                ? $"📎 **Lage prioriteit** — lijkt accessoire{lpDetail}\n"
+                : $"📎 **Low priority** — accessory-only phrasing{lpDetail}\n");
         }
         if (!string.IsNullOrEmpty(ad.SafetyOldPostNote))
         {
@@ -345,7 +352,17 @@ public sealed class DiscordWebhookNotifier : IAlertNotifier
             }
             else if (ad.DealGrade == DealGrade.Check)
             {
-                string why = ad.DealGradeReason != "" ? $" · {ad.DealGradeReason}" : "";
+                if (reliableTypical && ad.CatalogNormalPrice > 0 &&
+                    ad.PriceDealGrade is DealGrade.Steal or DealGrade.Bargain or DealGrade.Good)
+                {
+                    string priceBadge = DealGrader.FormatGradeBadge(ad.PriceDealGrade, dutch);
+                    int pctDisplay = (int)Math.Round(ad.DealPctUnder);
+                    string prodTag = ad.CatalogProductName != "" ? $"{ad.CatalogProductName} " : "";
+                    string srcTag = ad.CatalogIsFallback ? "catalog" : $"{ad.CatalogSampleCount} ads";
+                    sb.Append($"**{priceBadge}** · {pctDisplay}% under {prodTag}normal {Listing.FormatEuro(ad.CatalogNormalPrice)} ({srcTag}) · save **{Listing.FormatEuro(ad.DealSavingEuros)}**\n");
+                }
+                string whyText = !string.IsNullOrEmpty(ad.SellerRiskWarning) ? ad.SellerRiskWarning : ad.DealGradeReason;
+                string why = whyText != "" ? $" · {whyText}" : "";
                 sb.Append($"**{gradeBadge}**{why}\n");
             }
             else if (ad.DealGrade == DealGrade.Bidding)
@@ -376,6 +393,10 @@ public sealed class DiscordWebhookNotifier : IAlertNotifier
             sb.Append($" · 🏷️ {ad.Condition}");
         }
         sb.Append('\n');
+        if (!string.IsNullOrEmpty(ad.BundleValuationSummary))
+        {
+            sb.Append($"{ad.BundleValuationSummary}\n");
+        }
 
         if (ad.OldPrice > 0)
         {

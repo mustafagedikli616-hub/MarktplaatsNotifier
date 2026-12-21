@@ -10,6 +10,18 @@ using System.Text.RegularExpressions;
 using System.Threading.Channels;
 using MarktplaatsNotifier;
 
+// Offline filter replay CLI (#29): --replay <snapshots.jsonl> <old-searches.txt> <new-searches.txt>
+if (args.Length >= 4 && args[0].Equals("--replay", StringComparison.OrdinalIgnoreCase))
+{
+    List<DecisionSnapshot> snapshots = DecisionSnapshotStore.LoadFromFile(args[1]);
+    List<SearchRule> oldRules = SearchList.ParseRulesFromText(File.ReadAllText(args[2]), out _);
+    List<SearchRule> newRules = SearchList.ParseRulesFromText(File.ReadAllText(args[3]), out _);
+    ReplayOptions replayOpts = new ReplayOptions { Catalog = new ProductCatalog() };
+    ReplayReport report = OfflineReplayEngine.Compare(snapshots, oldRules, newRules, replayOpts);
+    Console.WriteLine(report.FormatSummary());
+    return;
+}
+
 bool isHeadless = Console.IsInputRedirected;
 
 AppDomain.CurrentDomain.UnhandledException += (sender, e) =>
@@ -297,6 +309,7 @@ RepairHints hints = new RepairHints();
 hints.Load();
 ProductCatalog productCatalog = new ProductCatalog(AppFiles.DataDirectory);
 EventLog.Init(AppFiles.DataDirectory);
+DecisionSnapshotStore.Init(AppFiles.DataDirectory, keepDays: 14);
 Filters.LoadCustomAliases(AppFiles.DataDirectory);
 AdaptiveHtmlExtractor.Init(AppFiles.DataDirectory);
 ParserHealthMonitor parserHealth = new ParserHealthMonitor(AppFiles.DataDirectory);
@@ -2349,6 +2362,9 @@ async Task<bool> TrySend(
     // Reset per-evaluation fields so a previous search/user attempt never leaks onto this alert
     ad.MatchedSearch = "";
     ad.MatchedSearchKey = "";
+    ad.MatchedAlias = "";
+    ad.CrossCategoryAlternateRule = "";
+    ad.CrossCategorySourceId = 0;
     ad.MentionedPrice = 0;
     ad.Hint = "";
     ad.HintQuestion = "";
@@ -2360,9 +2376,16 @@ async Task<bool> TrySend(
     ad.CatalogSampleCount = 0;
     ad.CatalogIsFallback = false;
     ad.DealGrade = DealGrade.None;
+    ad.PriceDealGrade = DealGrade.None;
     ad.DealPctUnder = 0;
     ad.DealSavingEuros = 0;
     ad.DealGradeReason = "";
+    ad.SellerRiskWarning = "";
+    ad.BundleValuationSummary = "";
+    ad.LowPriorityAccessory = false;
+    ad.LowPriorityReason = "";
+    ad.LikelyRepostLinkId = "";
+    ad.IsLikelyRepostSilent = false;
     ad.EstimatedRepairCost = 0;
     ad.RepairCostSummary = "";
     ad.BatteryHealthPct = -1;
@@ -2418,6 +2441,10 @@ async Task<bool> TrySend(
         {
             BotLog.Write(logLine);
         }
+        string cfgVer = user.SearchList.ComputeConfigVersion();
+        string skipRoute = !string.IsNullOrWhiteSpace(ad.FoundVia) ? ad.FoundVia : ad.Source;
+        user.Lifecycle.RecordSkip(ad, rule.Key, skipRoute, reason, cfgVer);
+        user.Lifecycle.SaveIfNeeded();
         user.Digest.RecordFilteredOut();
         user.Stats.RecordFiltered(rule.Key);
         user.Feed.RecordSkipped(ad, rule.Query, reason, category);
@@ -2426,8 +2453,10 @@ async Task<bool> TrySend(
             user = EventLog.HashUser(user.ChatId),
             id = ad.Id,
             source = ad.Source,
+            route = skipRoute,
             search = rule.Query,
             searchKey = rule.Key,
+            configVersion = cfgVer,
             title = ad.Title,
             price = ad.Price,
             priceType = ad.PriceType,
@@ -2435,6 +2464,7 @@ async Task<bool> TrySend(
             typical = skipTypical,
             saving = skipSaving,
             matchedVia = ad.MatchedVia,
+            matchedAlias = ad.MatchedAlias,
             reason
         });
         return false;
@@ -2444,8 +2474,10 @@ async Task<bool> TrySend(
     Task<ImageAnalysis?>? thumbnail = null;
     string[] globalSkip = user.Blocklist.GetGlobalSkipWordsArray();
     string via = "search";
-    bool coreMatch = !isMarktplaats || Filters.MatchesListing(rule.Query, ad, out via);
+    string matchedAlias = "";
+    bool coreMatch = !isMarktplaats || Filters.MatchesListing(rule.Query, ad, out via, out matchedAlias);
     ad.MatchedVia = via;
+    ad.MatchedAlias = matchedAlias;
 
     // Cross-search dedupe by ad ID: never send the same ad twice unless it's a >=10% price drop
     if (forcedAlert != "PRICE DROP" && user.HasSeen(ad.Id))
@@ -2457,9 +2489,17 @@ async Task<bool> TrySend(
         return false;
     }
 
-    if (isMarktplaats && rule.SubCategory != 0 && ad.CategoryId != rule.SubCategory)
+    if (isMarktplaats && rule.SubCategory != 0 && ad.CategoryId != 0 && ad.CategoryId != rule.SubCategory)
     {
-        return Skip($"Wrong subcategory ({ad.CategoryId})");
+        if (Filters.IsAllowedCrossCategoryMatch(ad, rule))
+        {
+            ad.CrossCategoryAlternateRule = rule.Key;
+            ad.CrossCategorySourceId = ad.CategoryId;
+        }
+        else
+        {
+            return Skip($"Wrong subcategory ({ad.CategoryId})");
+        }
     }
 
     if (user.Blocklist.IsSellerBlocked(ad.SellerName))
@@ -2488,9 +2528,36 @@ async Task<bool> TrySend(
             return Skip("Title missing core search words");
         }
     }
-    else if (!Filters.MatchesSearch(rule.Query, ad))
+    else if (!Filters.MatchesSearch(rule.Query, ad, out string nonMpAlias))
     {
         return Skip("Title/snippet doesn't match search");
+    }
+    else if (nonMpAlias != "")
+    {
+        ad.MatchedAlias = nonMpAlias;
+    }
+
+    if (Filters.IsIncompleteRx6600M(ad, rule))
+    {
+        return Skip("Incomplete mobile RX 6600M (not complete PCIe card)", "other");
+    }
+
+    if (!Filters.HasCpuIncludedEvidence(ad, rule, out string cpuIncludedReason))
+    {
+        return Skip(cpuIncludedReason, "other");
+    }
+
+    string emptyBoxPhrase = Filters.FindEmptyBoxPhrase(ad.Title, ad.Description);
+    if (emptyBoxPhrase != "")
+    {
+        return Skip($"Empty box: {emptyBoxPhrase}", "skipWord", $"Skipped (empty box '{emptyBoxPhrase}'): {ad.Title}");
+    }
+
+    string lowPriorityPhrase = Filters.FindAccessoryOnlyLowPriorityPhrase(ad.Title, rule.Query);
+    if (lowPriorityPhrase != "")
+    {
+        ad.LowPriorityAccessory = true;
+        ad.LowPriorityReason = lowPriorityPhrase;
     }
 
     string accessoryWord = Filters.FindAccessoryWord(ad.Title, rule.Query);
@@ -2517,7 +2584,8 @@ async Task<bool> TrySend(
 
     bool earlyBonusBoost = false;
     int bonusSubCat = ad.CategoryId > 0 ? ad.CategoryId : rule.SubCategory;
-    if (!rule.IsCarRule)
+    HardwareLot? earlyLot = HardwareLot.Detect(ad.Title, ad.Description, ad.PriceType);
+    if (!rule.IsCarRule && !(earlyLot?.SuppressesLotBonus ?? false))
     {
         ad.BonusInfo = Filters.FindBundleBonus(ad.Title + "\n" + ad.Description, rule.Query, out earlyBonusBoost, rule.Category, bonusSubCat);
     }
@@ -2767,7 +2835,8 @@ async Task<bool> TrySend(
     }
 
     bool allowBonusBoost = false;
-    if (!rule.IsCarRule)
+    HardwareLot? lateLot = HardwareLot.Detect(ad.Title, ad.Description, ad.PriceType);
+    if (!rule.IsCarRule && !(lateLot?.SuppressesLotBonus ?? false))
     {
         ad.BonusInfo = Filters.FindBundleBonus(ad.Title + "\n" + ad.Description, rule.Query, out allowBonusBoost, rule.Category, ad.CategoryId > 0 ? ad.CategoryId : rule.SubCategory);
     }
@@ -3004,27 +3073,48 @@ async Task<bool> TrySend(
         }
     }
 
-    HistoryEntry? earlier = user.History.FindRepost(ad, out bool matchedByPhoto, out bool crossSeller);
-    if (earlier != null)
+    ListingHistory.RepostAssessment repostAssess = user.History.AssessLikelyRepost(ad);
+    if (repostAssess.Kind == ListingHistory.RepostKind.LikelyRepostSameSeller && repostAssess.PreviousEntry != null)
     {
-        ad.CrossSellerRepost = crossSeller;
-        string prevDate = earlier.FirstSeen.ToString("d MMM", CultureInfo.InvariantCulture);
-        if (crossSeller)
+        ad.LikelyRepostLinkId = repostAssess.PreviousEntry.Id;
+        ad.IsLikelyRepostSilent = repostAssess.ShouldTagSilently;
+        string prevDate = repostAssess.PreviousEntry.FirstSeen.ToString("d MMM", CultureInfo.InvariantCulture);
+        ad.RepostInfo = $"Likely repost of {repostAssess.PreviousEntry.Id} from {prevDate} ({repostAssess.Reason})";
+        if (repostAssess.PreviousEntry.Price > 0)
         {
-            string prevSeller = earlier.Seller != "" ? $" (was {earlier.Seller})" : "";
-            ad.RepostInfo = matchedByPhoto
-                ? $"Same photo on {prevDate}{prevSeller}"
-                : $"Repost under new ID since {prevDate}{prevSeller}";
+            ad.RepostInfo += $" at {Listing.FormatEuro(repostAssess.PreviousEntry.Price)}";
         }
-        else
+    }
+    else if (repostAssess.Kind == ListingHistory.RepostKind.GenuinePriceDrop && repostAssess.PreviousEntry != null)
+    {
+        ad.LikelyRepostLinkId = repostAssess.PreviousEntry.Id;
+        ad.RepostInfo = $"Relisted cheaper than {repostAssess.PreviousEntry.Id} ({Listing.FormatEuro(repostAssess.PreviousEntry.Price)} → {Listing.FormatEuro(ad.Price)})";
+    }
+    else if (repostAssess.Kind != ListingHistory.RepostKind.ExpandedOrSecondUnit)
+    {
+        HistoryEntry? earlier = user.History.FindRepost(ad, out bool matchedByPhoto, out bool crossSeller);
+        if (earlier != null)
         {
-            ad.RepostInfo = matchedByPhoto
-                ? $"Same photo posted on {prevDate} (\"{earlier.Title}\")"
-                : $"Posted before on {prevDate}";
-        }
-        if (earlier.Price > 0)
-        {
-            ad.RepostInfo += $" for {Listing.FormatEuro(earlier.Price)}";
+            ad.CrossSellerRepost = crossSeller;
+            ad.LikelyRepostLinkId = earlier.Id;
+            string prevDate = earlier.FirstSeen.ToString("d MMM", CultureInfo.InvariantCulture);
+            if (crossSeller)
+            {
+                string prevSeller = earlier.Seller != "" ? $" (was {earlier.Seller})" : "";
+                ad.RepostInfo = matchedByPhoto
+                    ? $"Same photo on {prevDate}{prevSeller}"
+                    : $"Repost under new ID since {prevDate}{prevSeller}";
+            }
+            else
+            {
+                ad.RepostInfo = matchedByPhoto
+                    ? $"Same photo posted on {prevDate} (\"{earlier.Title}\")"
+                    : $"Posted before on {prevDate}";
+            }
+            if (earlier.Price > 0)
+            {
+                ad.RepostInfo += $" for {Listing.FormatEuro(earlier.Price)}";
+            }
         }
     }
 
@@ -3049,13 +3139,25 @@ async Task<bool> TrySend(
         alert = "URGENT";
     }
 
+    if ((ad.CategoryId is 328 or 335 or 343 || rule.SubCategory is 328 or 335 or 343) &&
+        !rule.IsCarRule && HardwareLot.Detect(ad.Title, ad.Description, ad.PriceType) == null)
+    {
+        BundleValuationResult bundleVal = BundleValuator.EvaluateListing(ad, productCatalog, user.History, user.SoldTracker, user.FlipTracker);
+        if (!string.IsNullOrEmpty(bundleVal.SummaryLine))
+        {
+            ad.BundleValuationSummary = bundleVal.SummaryLine;
+        }
+    }
+
     if (catalogPrice != null)
     {
         DealGradeEvaluation gradeEval = DealGrader.Evaluate(ad, rule, catalogPrice.NormalPrice);
         ad.DealGrade = gradeEval.Grade;
+        ad.PriceDealGrade = gradeEval.PriceGrade;
         ad.DealPctUnder = gradeEval.PctUnder;
         ad.DealSavingEuros = gradeEval.SavingEuros;
         ad.DealGradeReason = gradeEval.Reason;
+        ad.SellerRiskWarning = gradeEval.SellerRiskReason;
 
         if (ad.DealGrade == DealGrade.Check && forcedAlert != "PRICE ERROR")
         {
@@ -3073,6 +3175,10 @@ async Task<bool> TrySend(
         {
             alert = "";
         }
+    }
+    if (ad.LowPriorityAccessory && alert is "URGENT" or "SUPER DEAL" or "STEAL" or "BARGAIN")
+    {
+        alert = "";
     }
 
     if (isFarPickupOnly)
@@ -3312,6 +3418,20 @@ async Task<bool> TrySend(
         user.Stats.RecordPathSpeed(foundVia, delayMin);
     }
 
+    string sendConfigVersion = user.SearchList.ComputeConfigVersion();
+    ListingLifecycleRecord sentLifecycle = user.Lifecycle.RecordSent(ad, rule.Key, foundVia, sendConfigVersion, forcedAlert);
+    user.Lifecycle.SaveIfNeeded();
+    user.Attribution.RecordAlertSent(
+        EventLog.HashUser(user.ChatId),
+        ad.Source,
+        ad.Id,
+        rule.Key,
+        ad.MatchedRuleKeys,
+        forcedAlert,
+        isRetry: false,
+        configVersion: sendConfigVersion);
+    user.Attribution.SaveIfNeeded();
+
     user.MarkSeen(ad.Id);
     user.RememberSentMessage(ad, sentMessageId);
     if (long.TryParse(sendResult.DiscordMessageId, out long discSentMsgId) && discSentMsgId > 0)
@@ -3334,11 +3454,16 @@ async Task<bool> TrySend(
         delayMin,
         instantUrgentAi ? "PENDING" : ad.AiVerdict,
         aiGrade?.ItemType ?? "",
-        safetyDiag));
+        safetyDiag,
+        configVersion: sendConfigVersion,
+        lifecycle: sentLifecycle));
     webDashboard.BroadcastUpdate();
     user.Stats.RecordSent(rule.Key, ad.Price);
     user.IncrementListingsSent();
-    BotLog.Write($"Sent ({user.Name} / {rule.Query} via {foundVia}): {ad.Title}");
+    string extraTags = "";
+    if (ad.MatchedAlias != "") extraTags += $" [alias:{ad.MatchedAlias}]";
+    if (ad.CrossCategoryAlternateRule != "") extraTags += $" [cross-cat {ad.CrossCategorySourceId}->{rule.SubCategory}]";
+    BotLog.Write($"Sent ({user.Name} / {rule.Query} via {foundVia}{extraTags}): {ad.Title}");
     if (safetyDiag != null)
     {
         BotLog.Write(SearchScheduler.FormatSafetyMissLogLine(ad, rule, safetyDiag));
@@ -3716,15 +3841,36 @@ async Task RunAlertWorkerAsync(int workerId)
                 !userManager.AllUsers.Contains(item.User)))
                 continue;
 
+            List<SearchRule> userRulesSnap = item.User.SearchList.GetRulesSnapshot();
+            string workerConfigVersion = SearchList.ComputeConfigVersion(userRulesSnap);
+            string discoveryRoute = !string.IsNullOrWhiteSpace(item.Ad.FoundVia) ? item.Ad.FoundVia : item.Ad.Source;
+
             // Multi-rule matching: expand across all matching rules in the user's search list
             // (ordered most-specific & accepting-price first, e.g. "macbook air m1; 450" before "macbook air; 250"),
             // and send the ad if ANY matching rule accepts it without polluting the skip feed.
             List<string> candidateKeys = item.Retry != null ? item.RuleKeys : SearchScheduler.OrderCandidateRulesForListing(
                 item.Ad,
-                item.User.SearchList.GetRulesSnapshot(),
+                userRulesSnap,
                 item.RuleKeys,
                 r => item.User.AutoPrices.GetEffectiveMaxPrice(r),
                 isRuleExcluded: key => item.User.HasRuleWarmupNeeded(key));
+
+            if (item.Retry == null && candidateKeys.Count > 0)
+            {
+                string seedKey = item.RuleKeys.Count > 0 ? item.RuleKeys[0] : candidateKeys[0];
+                item.User.Lifecycle.RecordDiscovery(item.Ad, seedKey, discoveryRoute, workerConfigVersion, candidateKeys);
+                item.User.Attribution.RecordDiscovery(
+                    EventLog.HashUser(item.User.ChatId),
+                    item.Ad.Source,
+                    item.Ad.Id,
+                    seedKey,
+                    candidateKeys,
+                    workerConfigVersion);
+                if (item.User.IsOwner)
+                {
+                    DecisionSnapshotStore.Record(DecisionSnapshot.FromListing(item.Ad, discoveryRoute, workerConfigVersion, seedKey));
+                }
+            }
 
             List<(string SearchKey, string Query, string Reason, string Category, string? LogLine, double Typical, double Saving, string MatchedVia)> deferredSkips = new();
             bool anySent = false;
@@ -3733,6 +3879,7 @@ async Task RunAlertWorkerAsync(int workerId)
             foreach (string ruleKey in candidateKeys)
             {
                 Listing attemptAd = sharedAd.Clone();
+                attemptAd.MatchedRuleKeys = new List<string>(candidateKeys);
                 bool sent = await TrySend(item.User, attemptAd, ruleKey, item.ForcedAlert, deferredSkips);
 
                 // Carry forward fetched detail-page & photo-hash state so subsequent overlapping rules never re-fetch
@@ -3795,6 +3942,8 @@ async Task RunAlertWorkerAsync(int workerId)
                 {
                     BotLog.Write(primary.LogLine);
                 }
+                item.User.Lifecycle.RecordSkip(sharedAd, primary.SearchKey, discoveryRoute, primary.Reason, workerConfigVersion);
+                item.User.Lifecycle.SaveIfNeeded();
                 item.User.Digest.RecordFilteredOut();
                 item.User.Stats.RecordFiltered(primary.SearchKey);
                 item.User.Feed.RecordSkipped(sharedAd, primary.Query, primary.Reason, primary.Category);
@@ -3803,8 +3952,10 @@ async Task RunAlertWorkerAsync(int workerId)
                     user = EventLog.HashUser(item.User.ChatId),
                     id = sharedAd.Id,
                     source = sharedAd.Source,
+                    route = discoveryRoute,
                     search = primary.Query,
                     searchKey = primary.SearchKey,
+                    configVersion = workerConfigVersion,
                     title = sharedAd.Title,
                     price = sharedAd.Price,
                     priceType = sharedAd.PriceType,
@@ -3812,6 +3963,7 @@ async Task RunAlertWorkerAsync(int workerId)
                     typical = primary.Typical,
                     saving = primary.Saving,
                     matchedVia = primary.MatchedVia,
+                    matchedAlias = sharedAd.MatchedAlias,
                     reason = primary.Reason
                 });
             }
@@ -4091,6 +4243,29 @@ async Task<bool> CheckCategoryFirehose()
                         matchedKeys.Add(rule.Key);
                     }
 
+                    // Cross-category recovery (#27): if a listing clearly belongs to a related subcategory
+                    // (e.g. a laptop bundle posted in 322/328 or a Ryzen CPU posted in 322/353), evaluate
+                    // matching rules in that related subcategory while preserving the original ad.CategoryId.
+                    if (!alreadySeen && matchedKeys == null && dropKeys == null &&
+                        ad.CategoryId > 0 && Filters.DetectClearProductSubCategory(ad, out _) is int targetSub &&
+                        targetSub > 0 && targetSub != ad.CategoryId &&
+                        Filters.GetRelatedSubCategories(ad.CategoryId).Contains(targetSub))
+                    {
+                        foreach (SearchRule altRule in u.SearchList.GetRulesSnapshot())
+                        {
+                            if (altRule.SubCategory != targetSub || u.HasRuleWarmupNeeded(altRule.Key))
+                            {
+                                continue;
+                            }
+                            if (!Filters.MatchesListing(altRule.Query, ad) && !Filters.MatchesSearch(altRule.Query, ad))
+                            {
+                                continue;
+                            }
+                            matchedKeys ??= new List<string>();
+                            matchedKeys.Add(altRule.Key);
+                        }
+                    }
+
                     if (dropKeys != null || matchedKeys != null)
                     {
                         Listing adForUser = ad.Clone();
@@ -4160,6 +4335,59 @@ async Task<bool> CheckCategoryFirehose()
                 if (pageOutcome.PageNumber >= 2)
                 {
                     BotLog.Write($"Category {feedKey} catch-up page {pageOutcome.PageNumber}: {pageOutcome.NormalNew} new ads");
+                }
+            }
+
+            // Orphan #hi bucket safeguard: if a subcategory has a #hi bucket with no low bucket (and low isn't blind),
+            // run one focused under-floor page (0..MinRulePriceEuros) so cheap steals cannot be pushed off page 1
+            // by higher-priced listings in the main sweep.
+            if (!catchUp.AbortedDueToPause &&
+                DateTime.Now >= limiter.PausedUntil &&
+                SearchScheduler.ShouldPollUnderFloorPass(bucket, healthyFeedKeys, blindFeedKeys))
+            {
+                string underFloorUrl =
+                    $"https://www.marktplaats.nl/lrp/api/search?l1CategoryId={bucket.L1Category}&l2CategoryIds={bucket.L2SubCategory}&limit=30&sortBy=SORT_INDEX&sortOrder=DECREASING&postcode={Uri.EscapeDataString(owner.Postcode)}" +
+                    SearchScheduler.BuildPriceRangeQueryParam(bucket.MinRulePriceEuros, 0);
+                string underFloorCacheKey = $"cat|{feedKey}|{owner.Postcode}|underfloor:{bucket.MinRulePriceEuros}";
+                var (underFloorAds, underFloorPaused) = await FetchListingsWithStatus(
+                    underFloorUrl,
+                    underFloorCacheKey,
+                    bypassCache: true,
+                    requestKind: "firehose");
+                if (!underFloorPaused && underFloorAds.Count > 0)
+                {
+                    string scopeKey = $"cat:{feedKey}";
+                    DateTime underFloorUtc = DateTime.UtcNow;
+                    int underFloorNew = 0;
+                    foreach (Listing ufAd in underFloorAds)
+                    {
+                        if (ufAd.IsBumped)
+                        {
+                            continue;
+                        }
+                        if (!string.IsNullOrEmpty(ufAd.Id) && !seenRawIdsThisRun.Add(ufAd.Id))
+                        {
+                            continue;
+                        }
+                        allFetchedAds.Add(ufAd);
+                        bool alreadyHandled = !string.IsNullOrEmpty(ufAd.Id) &&
+                                              processedIds.Contains(scopeKey, ufAd.Id, underFloorUtc);
+                        bool ufOld = quiet || alreadyHandled;
+                        if (!string.IsNullOrEmpty(ufAd.Id))
+                        {
+                            processedIds.MarkProcessed(scopeKey, ufAd.Id, underFloorUtc, ufAd.Price, ufOld);
+                        }
+                        if (!ufOld)
+                        {
+                            underFloorNew++;
+                        }
+                        await ProcessFirehoseNormalAdAsync(ufAd, 1, ufOld);
+                    }
+                    processedIds.SaveIfNeeded();
+                    if (underFloorNew > 0)
+                    {
+                        BotLog.Write($"Category {feedKey} under-floor pass (<=€{bucket.MinRulePriceEuros}): {underFloorNew} new ads");
+                    }
                 }
             }
 

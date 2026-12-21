@@ -71,8 +71,7 @@ public partial class CommandHandler
             return;
         }
 
-        FlipItem item = session.FlipTracker.AddPurchase(parts[0], price);
-        session.AdjustBudget(-price);
+        var (item, _) = session.RecordFlipPurchase(parts[0], price);
         string budgetNote = session.Settings.IsBudgetActive ? $"\n👛 Budget left: {Listing.FormatEuro(session.Settings.BudgetEuros)}" : "";
         await ui.SendText(
             $"🛒 Logged #{item.Id}: <b>{Encode(item.Name)}</b> bought for {Listing.FormatEuro(item.BuyPrice)}.{budgetNote}",
@@ -89,14 +88,13 @@ public partial class CommandHandler
             return;
         }
 
-        FlipItem? item = session.FlipTracker.AddParts(parts[0], cost);
+        FlipItem? item = session.RecordFlipParts(parts[0], cost);
         if (item == null)
         {
             await ui.SendText($"❌ Couldn't find flip \"{parts[0]}\". Send /profit to see your open items.");
             return;
         }
 
-        session.AdjustBudget(-cost);
         await ui.SendText(
             $"🔧 Added {Listing.FormatEuro(cost)} parts to #{item.Id} <b>{Encode(item.Name)}</b> (total cost: {Listing.FormatEuro(item.TotalCost)}).",
             parseMode: "HTML");
@@ -111,15 +109,94 @@ public partial class CommandHandler
             return;
         }
 
-        FlipItem? item = session.FlipTracker.MarkSold(parts[0], sellPrice, out double? prevSellPrice);
+        FlipItem? item = session.RecordFlipSold(parts[0], sellPrice);
         if (item == null)
         {
             await ui.SendText($"❌ Couldn't find flip \"{parts[0]}\". Send /profit to see your open items.");
             return;
         }
 
-        session.AdjustBudget(sellPrice - (prevSellPrice ?? 0));
         await SendSaleCelebration(item);
+    }
+
+    private async Task HandleCashCommand(string text)
+    {
+        string arg = text.Length > 5 ? text.Substring(5).Trim() : "";
+        if (arg == "")
+        {
+            InventoryFinancialSnapshot snap = session.Inventory.GetFinancialSnapshot();
+            string msg = snap.CashConfigured
+                ? $"💵 <b>Ledger cash:</b> <b>{Listing.FormatEuro(snap.CashBalance)}</b>\nUse <code>/cash 500</code> to adjust starting cash or <code>/cash off</code> to hide cash tracking."
+                : "💵 <b>Ledger cash tracking is OFF.</b>\nSet your starting cash with e.g. <code>/cash 500</code>.";
+            await ui.SendText(msg, HomeButtonMarkup(), parseMode: "HTML");
+            return;
+        }
+
+        if (arg.Equals("off", StringComparison.OrdinalIgnoreCase))
+        {
+            session.Inventory.DisableCashTracking();
+            await ui.SendText("💵 Ledger cash tracking hidden.");
+            return;
+        }
+
+        if (!TryParseEuro(arg, out double amount) || amount < 0)
+        {
+            await ui.SendText("❌ Use <code>/cash 500</code> or <code>/cash off</code>.", parseMode: "HTML");
+            return;
+        }
+
+        session.Inventory.SetStartingCash(amount);
+        InventoryFinancialSnapshot updated = session.Inventory.GetFinancialSnapshot();
+        await ui.SendText(
+            $"💵 Ledger cash set to <b>{Listing.FormatEuro(updated.CashBalance)}</b> (updates automatically on purchases, parts, and sales).",
+            parseMode: "HTML");
+    }
+
+    private async Task HandleListedCommand(string text)
+    {
+        string rest = text.Length > 7 ? text.Substring(7).Trim() : "";
+        string[] parts = rest.Split(';', StringSplitOptions.TrimEntries);
+        if (parts.Length < 2 || !int.TryParse(parts[0].TrimStart('#'), out int id) || !TryParseEuro(parts[1], out double ask) || ask < 0)
+        {
+            await ui.SendText("Use <code>/listed #1;179</code> to mark an inventory item as listed (no profit booked until sold).", parseMode: "HTML");
+            return;
+        }
+
+        InventoryItem? updated = session.Inventory.MarkListed(id, ask);
+        if (updated == null)
+        {
+            await ui.SendText($"❌ Couldn't find open inventory item #{id}. Send /inv to inspect stock.");
+            return;
+        }
+
+        await ui.SendText(
+            $"📝 Listed #{updated.Id} <b>{Encode(updated.Name)}</b> at {Listing.FormatEuro(ask)} (realised profit unchanged until sold).",
+            parseMode: "HTML");
+    }
+
+    private async Task HandleBidCommand(string text)
+    {
+        string rest = text.Length > 4 ? text.Substring(4).Trim() : "";
+        string[] parts = rest.Split(';', StringSplitOptions.TrimEntries);
+        if (parts.Length < 2 || parts[0] == "" || !TryParseEuro(parts[1], out double bidAmount) || bidAmount <= 0)
+        {
+            await ui.SendText("Use <code>/bid DDR4 16GB;35</code> to record a pending bid (cash stays unchanged).", parseMode: "HTML");
+            return;
+        }
+
+        PendingBidRecord bid = session.Inventory.AddPendingBid(parts[0], bidAmount);
+        InventoryFinancialSnapshot snap = session.Inventory.GetFinancialSnapshot();
+        await ui.SendText(
+            $"⏳ Recorded pending bid #{bid.Id}: <b>{Encode(bid.Name)}</b> for {Listing.FormatEuro(bid.BidAmount)}.\n" +
+            $"Pending bids total: {Listing.FormatEuro(snap.PendingBidsTotal)} · Cash unchanged ({Listing.FormatEuro(snap.CashBalance)}).",
+            parseMode: "HTML");
+    }
+
+    private async Task HandleBuildsCommand()
+    {
+        ProductCatalog catalog = new ProductCatalog(session.DataDir);
+        List<BuildSuggestion> suggestions = PcBuildAdvisor.SuggestBuildsFromInventory(session.Inventory, catalog);
+        await ui.SendText(PcBuildAdvisor.FormatSuggestionsHtml(suggestions), HomeButtonMarkup(), parseMode: "HTML");
     }
     private async Task SendSaleCelebration(FlipItem item)
     {
@@ -181,19 +258,12 @@ public partial class CommandHandler
         }
         else if (sub == "del" && parts.Length >= 3 && int.TryParse(parts[2], out int delId))
         {
-            FlipItem? deleted = session.FlipTracker.Delete(delId);
+            FlipItem? deleted = session.DeleteFlip(delId);
             if (deleted == null)
             {
                 await ui.AnswerCallbackQuery(callbackId, "Already deleted");
                 await SendFlipsMenu(messageId);
                 return;
-            }
-
-            // Reverse the deleted flip's budget impact (refund cost, undo any recorded sale proceeds)
-            double refundDelta = deleted.TotalCost - (deleted.SellPrice ?? 0);
-            if (Math.Abs(refundDelta) > 0.001)
-            {
-                session.AdjustBudget(refundDelta);
             }
 
             lastDeletedFlip = deleted;

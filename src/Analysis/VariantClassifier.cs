@@ -85,7 +85,7 @@ public static class VariantClassifier
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly Regex GpuModelRegex = new Regex(
-        @"\b(rtx|gtx|rx)\s*([1-9]\d{3})\s*(ti\s*super|super|ti|xtx|xt|gre)?\b",
+        @"\b(rtx|gtx|rx)\s*([1-9]\d{3})\s*(ti\s*super|super|ti|xtx|xt|gre|m)?\b",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly Regex IntelArcGpuRegex = new Regex(
@@ -105,11 +105,11 @@ public static class VariantClassifier
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly Regex RyzenCpuRegex = new Regex(
-        @"\bryzen\s*(?:[3579]\s+)?([35789]\d{3}(?:x3d2|x3d|xt|gt|x|g|f)?)\b",
+        @"\b(?:ryzen|rijzen|rysen|ryzn)\s*(?:[3579]\s+)?([35789]\d{3}(?:x3d2|x3d|xt|gt|x|g|f)?)\b",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly Regex IntelDesktopCpuRegex = new Regex(
-        @"\b(?:core\s*)?i([3579])[\s\-](1[234]\d{3}(?:ks|kf|k|f|t)?)\b",
+        @"\b(?:core\s*)?i([3579])[\s\-](1[0-4]\d{3}(?:ks|kf|k|f|t)?)\b",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     // Intel Core Ultra 200S / 200S Plus desktop LGA 1851 CPUs (excludes mobile H/HX/U/V parts and non-CPU "Ultra" devices).
@@ -520,9 +520,11 @@ public static class VariantClassifier
             }
         }
 
-        // 9b. Standalone CPUs (AMD Ryzen, Intel Core 12th-14th gen & Core Ultra 200S/Plus; never on whole PC/laptop)
+        // 9b. Standalone CPUs (AMD Ryzen incl. spelling aliases, Intel Core 10th-14th gen & Core Ultra 200S/Plus;
+        // never on whole PC/laptop, and never when a motherboard only mentions CPU compatibility like "geschikt voor Ryzen 5600")
         if (!Filters.IsWholeComputerQuery(qLower) && !IsWholePcTitle(tLower) &&
-            !IsStandaloneAccessoryTitle(title, tLower, HardwarePartAccessoryTerms, qLower))
+            !IsStandaloneAccessoryTitle(title, tLower, HardwarePartAccessoryTerms, qLower) &&
+            !Filters.IsCompatibilityOnlyCpuMention(title, description))
         {
             Match rzm = RyzenCpuRegex.Match(tLower);
             if (rzm.Success)

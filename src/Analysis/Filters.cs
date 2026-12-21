@@ -1724,7 +1724,306 @@ public static class Filters
         return "";
     }
 
-    // Detects sold, deleted, expired, or unavailable listings on HTTP 200 detail pages (Marktplaats / 2dehands / eBay).
+    // ---------- #33 / #38 / #39 Empty-box hard-skip + Accessory-only low-priority + Phrase hit tracking ----------
+    // Title-only empty-box patterns: never trigger on "doos zonder <accessory>" (e.g. "in doos zonder kabels/controller").
+    private static readonly (string Phrase, Regex Pattern)[] TitleEmptyBoxPhrasePatterns =
+    {
+        ("lege doos", new Regex(@"(?<!\b(?:met|incl\.?|inclusief|de)\s+)\blege\s+(?:originele\s+)?doos\b(?!\s*(?:zit\s+er|erbij|er\s+bij|inbegrepen|meegeleverd))", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("alleen doos", new Regex(@"\b(?:alleen|enkel|uitsluitend)\s+(?:de\s+|een\s+)?(?:originele\s+)?doos\b(?!\s*(?:ontbreekt|mist|heb\s+ik\s+niet|is\s+weg|kwijt|niet\s+meer))", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("doos zonder inhoud", new Regex(@"\bdoos\s+zonder\s+(?:de\s+|het\s+|een\s+)?(?:inhoud|console|kaart|videokaart|gpu|cpu|processor|product|apparaat|toestel|telefoon|iphone|ipad|laptop|macbook|ps[45]|xbox|switch|monitor|speaker|camera|machine)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("leere verpackung", new Regex(@"(?<!\b(?:mit|inkl\.?|inklusive)\s+)\bleere[rn]?\s+(?:original\s*)?(?:verpackung|ovp|karton|box)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("nur verpackung", new Regex(@"\bnur\s+(?:die\s+)?(?:original\s*)?(?:verpackung|ovp|karton)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("ovp ohne inhalt", new Regex(@"\b(?:ovp|karton|verpackung)\s+ohne\s+(?:inhalt|karte|grafikkarte|konsole|ger[äa]t|produkt|gpu|cpu|laptop|handy|ps[45]|xbox|switch)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("boîte vide", new Regex(@"\bbo[îi]te\s+vide\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("boîte seule", new Regex(@"\bbo[îi]te\s+seule\b|\bemballage\s+vide\b|\bcarton\s+vide\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("solo scatola", new Regex(@"\bsolo\s+scatola\b|\bscatola\s+vuota\b|\bconfezione\s+vuota\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("empty box", new Regex(@"\b(?:empty\s+(?:original\s+)?box|box\s+only|packaging\s+only|original\s+box\s+only)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+    };
+
+    // Description empty-box patterns (#38): ONLY explicit empty-box-for-sale statements.
+    // Never skip "Compleet in originele doos zonder controller", "De lege doos zit er ook bij",
+    // "Alleen doos ontbreekt", or "Alleen de doos heb ik niet meer".
+    private static readonly (string Phrase, Regex Pattern)[] DescriptionEmptyBoxPhrasePatterns =
+    {
+        ("alleen de doos te koop", new Regex(@"\b(?:alleen|enkel|uitsluitend)\s+(?:de\s+|een\s+)?(?:lege\s+|originele\s+)?doos\s+te\s+koop\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("je koopt alleen de doos", new Regex(@"\b(?:je|u)\s+(?:koopt|biedt\s+op)\s+(?:alleen|enkel|uitsluitend)\s+(?:de\s+|een\s+)?(?:lege\s+|originele\s+)?doos\b|\b(?:het\s+gaat|betreft|verkoop)\s+(?:alleen|enkel|uitsluitend)\s+(?:om\s+)?(?:de\s+|een\s+)?(?:lege\s+|originele\s+)?doos\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("doos zonder inhoud", new Regex(@"\bdoos\s+zonder\s+(?:de\s+|het\s+|een\s+)?(?:inhoud|console|kaart|videokaart|gpu|cpu|processor|product|apparaat|toestel|telefoon|iphone|ipad|laptop|macbook|ps[45]|xbox|switch|monitor|speaker|camera|machine)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("nur leere verpackung", new Regex(@"\b(?:nur\s+(?:die\s+)?leere\s+(?:original\s*)?(?:verpackung|ovp|karton)|sie\s+kaufen\s+nur\s+die\s+(?:verpackung|ovp)|(?:ovp|verpackung|karton)\s+ohne\s+(?:inhalt|grafikkarte|konsole|ger[äa]t|produkt))\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("boîte vide sans contenu", new Regex(@"\b(?:bo[îi]te\s+vide\s+sans\s+(?:contenu|console|carte|produit)|uniquement\s+la\s+bo[îi]te\s+vide)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("solo scatola vuota", new Regex(@"\b(?:solo\s+scatola\s+vuota|vendo\s+solo\s+la\s+scatola)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("empty box only", new Regex(@"\b(?:empty\s+box\s+only|you\s+are\s+buying\s+(?:only\s+)?the\s+(?:empty\s+)?box|only\s+the\s+empty\s+box\s+for\s+sale)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+    };
+
+    private static readonly Regex DoosZonderAccessoryRegex = new(
+        @"\bdoos\s+zonder\s+(?:de\s+|het\s+|een\s+)?(?:controllers?|joy[\s\-]?cons?|opladers?|laders?|adapters?|kabels?|hdmi|stroomkabel|voedingskabel|handleiding(?:en)?|boekjes?|manuals?|accessoires?|accessories|voet|standaard|muis|toetsenbord|keyboard|headset|oordopjes|oortjes|games?|spellen?|koffer|tas|hoes(?:je)?|bon|factuur|aankoopbon|kassabon|garantie|accu|batterij|insert|inlay|schuim|piepschuim)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    // Product sold WITH its original box ("met originele doos", "in OVP", "avec boîte", "con scatola originale") must NOT be skipped.
+    private static readonly Regex WithOriginalBoxSafeRegex = new(
+        @"\b(?:met|incl\.?|inclusief|in|mit|inkl\.?|avec|con|with)\s+(?:de\s+|zijn\s+|haar\s+|de\s+originele\s+|originele\s+|original\s+|sa\s+|la\s+)?(?:doos|ovp|verpackung|bo[îi]te|scatola|box)\b(?!\s*(?:zonder\s+(?:inhoud|console|kaart|videokaart|product|apparaat)|ohne\s+(?:inhalt|karte|konsole|produkt)|sans\s+contenu|senza\s+contenuto|without\s+content|vide|vuota|empty|alleen|only|seule)\b)",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly (string Phrase, Regex Pattern)[] AccessoryOnlyLowPriorityPatterns =
+    {
+        ("geschikt voor", new Regex(@"\bgeschikt\s+voor\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("passend voor", new Regex(@"\bpassend\s+(?:voor|op|bij)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("passend für", new Regex(@"\bpassend\s+f[üu]r\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("compatibel met", new Regex(@"\bcompatibel\s+met\b|\bcompatible\s+(?:with|avec|con)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("voor", new Regex(@"\b(?:voor|for|f[üu]r|pour)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+    };
+
+    // Whole-device/machine nouns (distinct from loose components/accessories) used so titles like
+    // "Nette laptop (geschikt) voor school Lenovo ThinkPad T14" or "Krachtige pc voor gaming met RTX 3070"
+    // are never muted as accessories (#39, #43).
+    private static readonly Regex WholeDeviceBeforeForRegex = new(
+        @"\b(?:laptop|notebook|macbook|chromebook|ultrabook|thinkpad|optiplex|elitebook|latitude|probook|ideapad|desktop|computer|systeem|workstation|gaming\s*pc|game\s*pc|pc|console|spelcomputer|boormachine|schroefmachine|klopboor|slagschroevendraaier|slagmoersleutel|slijptol|haakse\s+slijper|decoupeerzaag|cirkelzaag|reciprozaag|multitool|combihamer|boorhamer|bovenfrees|bladblazer|kettingzaag|stofzuiger|telefoon|smartphone|tablet|ipad|monitor|televisie|tv)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    // Accessory / spare-part nouns that genuinely indicate an accessory-only listing when appearing
+    // as the subject BEFORE bare "voor/for/für/pour" (e.g. "Oplader voor MacBook", "Hoesje voor Switch").
+    private static readonly Regex AccessoryNounBeforeForRegex = new(
+        @"\b(?:opladers?|laders?|snelladers?|chargers?|ladeger[äa]te?|adapters?|voeding(?:en)?|netsnoer(?:en)?|stroomkabels?|laadkabels?|usb[\s\-]?kabels?|hdmi[\s\-]?kabels?|displayport[\s\-]?kabels?|kabels?|cables?|docks?|docking(?:\s*stations?)?|laadstations?|oplaadstations?|laadcases?|oplaadcases?|powerbanks?|accu['’]?s?|batterij(?:en)?|batter(?:y|ies)|hoes(?:je|jes)?|beschermhoes(?:je|jes)?|covers?|backcovers?|cases?|sleeves?|etuis?|laptoptas(?:sen)?|draagtas(?:sen)?|reistas(?:sen)?|opbergtas(?:sen)?|tassen|tas|rugzak(?:ken)?|koffers?|opbergkoffers?|bumpers?|skins?|stickers?|screenprotectors?|glasplaatjes?|protectors?|faceplates?|sideplates?|shells?|behuizing(?:en)?|kappen|kap|deksels?|klep(?:je|jes)?|beugels?|muurbeugels?|wandbeugels?|houders?|standaards?|standaarden|stands?|voet(?:en)?|poot(?:jes)?|steun(?:en)?|brackets?|mounts?|statie(?:f|ven)|grips?|koelers?|ventilator(?:en)?|fans?|waterbloks?|waterblocks?|backplates?|risers?|koelblok(?:ken)?|heatsinks?|blaasbuis|blaasbuizen|opzetstuk(?:ken)?|mondstuk(?:ken)?|spuitmond(?:en)?|hulpstuk(?:ken)?|borstels?|zuigmond(?:en)?|stofzak(?:ken)?|filters?|luchtfilters?|zaagblad(?:en)?|boortjes?|borensets?|bitsets?|schuurschij(?:f|ven)|slijpschij(?:f|ven)|koolborstels?|geleiderails?|afstandsbediening(?:en)?|remotes?|stylus(?:sen)?|pencils?|toetsenborden|toetsenbord|keyboards?|muis|muizen|trackpads?|scharnier(?:en)?|schroeven(?:set)?|thumbsticks?|joysticks?|bandjes?|polsband(?:jes)?|horlogeband(?:jes)?|earpads|oorkussens?|accessoires?|accessor(?:y|ies)|onderdeel|onderdelen|reserveonderde(?:el|len)|vervangingsonderde(?:el|len)|handleiding(?:en)?|boekjes?|manuals?|brochures?|amiibo)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static bool HasUnbundledAccessoryBeforeFor(string before, string searchQuery)
+    {
+        if (string.IsNullOrWhiteSpace(before))
+        {
+            return false;
+        }
+
+        string qLower = (searchQuery ?? "").ToLowerInvariant();
+        foreach (Match acc in AccessoryNounBeforeForRegex.Matches(before))
+        {
+            string matchedWord = acc.Value.ToLowerInvariant();
+            if (qLower != "" && qLower.Contains(matchedWord, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            string beforeAcc = before.Substring(0, acc.Index);
+            // Ignore accessories bundled WITH a main device ("Mooie laptop met oplader voor school")
+            if (BundleWordRegex.IsMatch(beforeAcc) && WholeDeviceBeforeForRegex.IsMatch(beforeAcc))
+            {
+                continue;
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
+    private static readonly ConcurrentDictionary<string, int> PhraseHitCounts = new(StringComparer.OrdinalIgnoreCase);
+
+    public static void RecordPhraseHit(string phrase)
+    {
+        if (string.IsNullOrWhiteSpace(phrase)) return;
+        PhraseHitCounts.AddOrUpdate(phrase.Trim().ToLowerInvariant(), 1, (_, c) => c + 1);
+    }
+
+    public static Dictionary<string, int> GetPhraseHitCountsSnapshot()
+    {
+        return PhraseHitCounts.ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.OrdinalIgnoreCase);
+    }
+
+    public static void ResetPhraseHitCounts() => PhraseHitCounts.Clear();
+
+    // Detects empty-box listings across NL/DE/FR/IT/EN while keeping real products (#33, #38):
+    // - Title: hard-skips clear empty-box titles, never "doos zonder <accessory>" or "met originele doos".
+    // - Description: skips ONLY on explicit empty-box-for-sale phrases ("alleen de doos te koop",
+    //   "je koopt alleen de doos", "doos zonder inhoud/console/kaart/product").
+    public static string FindEmptyBoxPhrase(string title, string description = "", bool recordHit = true)
+    {
+        string t = title ?? "";
+        string d = description ?? "";
+        if (string.IsNullOrWhiteSpace(t) && string.IsNullOrWhiteSpace(d))
+        {
+            return "";
+        }
+
+        // 1. Title check (never skip "in doos zonder <accessory>" or "met originele doos",
+        //    while still catching "Lege doos PS5 zonder controller").
+        if (!string.IsNullOrWhiteSpace(t))
+        {
+            bool titleWithBoxAndNoEmpty = WithOriginalBoxSafeRegex.IsMatch(t) &&
+                                          !Regex.IsMatch(t, @"\b(?:lege\s+(?:originele\s+)?doos|alleen\s+(?:de\s+)?doos|empty\s+box|box\s+only|leere\s+verpackung|bo[îi]te\s+vide|solo\s+scatola)\b", RegexOptions.IgnoreCase);
+            if (!titleWithBoxAndNoEmpty)
+            {
+                string titleCleaned = DoosZonderAccessoryRegex.Replace(t, "doos");
+                foreach (var (phrase, rx) in TitleEmptyBoxPhrasePatterns)
+                {
+                    if (rx.IsMatch(titleCleaned))
+                    {
+                        if (recordHit) RecordPhraseHit(phrase);
+                        return phrase;
+                    }
+                }
+            }
+        }
+
+        // 2. Description check: ONLY explicit empty-box sale phrases (never "De lege doos zit er ook bij",
+        //    "Alleen doos ontbreekt", "Alleen de doos heb ik niet meer", or "doos zonder controller/kabels").
+        if (!string.IsNullOrWhiteSpace(d))
+        {
+            string descCleaned = DoosZonderAccessoryRegex.Replace(d, "doos");
+            foreach (var (phrase, rx) in DescriptionEmptyBoxPhrasePatterns)
+            {
+                if (rx.IsMatch(descCleaned))
+                {
+                    if (recordHit) RecordPhraseHit(phrase);
+                    return phrase;
+                }
+            }
+        }
+
+        return "";
+    }
+
+    private static readonly Regex PureCapacityOrSpecTokenRegex = new(
+        @"^\d+(?:gb|tb|mb|ghz|mhz|hz|w|watt|inch|mm|cm)$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static bool QueryProductAppearsInSegment(string segment, string searchQuery)
+    {
+        if (string.IsNullOrWhiteSpace(segment) || string.IsNullOrWhiteSpace(searchQuery))
+        {
+            return false;
+        }
+
+        string segLower = segment.ToLowerInvariant();
+        if (MainProductPresentIn(segLower, searchQuery) || MatchesTitle(searchQuery, segment))
+        {
+            return true;
+        }
+
+        // Also check normalized spacing / core tokens (e.g. "2x16GB DDR4" matching "ddr4 32gb" or "Optiplex" matching "optiplex")
+        string normSeg = NormalizeHardwareSpacing(segment).ToLowerInvariant();
+        string normQ = NormalizeHardwareSpacing(searchQuery).ToLowerInvariant();
+        if (MainProductPresentIn(normSeg, normQ) || MatchesTitle(normQ, normSeg))
+        {
+            return true;
+        }
+
+        CachedQueryTokens q = GetCachedQuery(normQ);
+        if (q.CoreWords.Length > 0)
+        {
+            var (segWords, segSquashed) = Listing.SplitTokens(normSeg, WordSeparators);
+            int hits = 0;
+            bool primaryHit = false;
+            foreach (string cw in q.CoreWords)
+            {
+                bool matchedWord =
+                    segWords.Any(sw => sw.StartsWith(cw, StringComparison.Ordinal) || (HasAnyDigit(sw) && sw.Contains(cw, StringComparison.Ordinal))) ||
+                    (cw.Length >= 4 && segSquashed.Contains(cw, StringComparison.Ordinal));
+                if (!matchedWord && TitleAliases.TryGetValue(cw, out string[]? aliases) &&
+                    aliases.Any(a => segSquashed.Contains(a.Replace(" ", ""), StringComparison.Ordinal)))
+                {
+                    matchedWord = true;
+                }
+
+                if (matchedWord)
+                {
+                    hits++;
+                    if (!PureCapacityOrSpecTokenRegex.IsMatch(cw) && (!HasAnyDigit(cw) || cw.Any(char.IsLetter)))
+                    {
+                        primaryHit = true;
+                    }
+                }
+            }
+            // If all core words (or at least the primary product token like "ddr4", "ssd", "optiplex", "thinkpad") appear before the phrase, the product itself is the subject.
+            if (hits == q.CoreWords.Length || (primaryHit && hits >= 1 && q.CoreWords.Length <= 2))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // Detects clearly accessory-only titles ("Korte blaasbuis geschikt voor Milwaukee M18", "Oplader voor MacBook")
+    // for low-priority/silent delivery while keeping real products at normal priority (#33, #39, #43):
+    // - If the searched product (searchQuery) appears BEFORE the phrase, always keep normal priority ("").
+    // - Bare "voor"/"for"/"für"/"pour" ONLY flags when an unbundled accessory word precedes it (so
+    //   "Nette laptop voor school Lenovo Thinkpad T14" and "Krachtige pc voor gaming met RTX 3070" stay normal priority).
+    // - Explicit compatibility phrases ("geschikt voor"/"passend voor"/"compatibel met") ignore whole-device subjects
+    //   unless an unbundled accessory precedes them.
+    public static string FindAccessoryOnlyLowPriorityPhrase(string title, string searchQuery = "", bool recordHit = true)
+    {
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            return "";
+        }
+
+        string t = title.Trim();
+        bool hasQuery = !string.IsNullOrWhiteSpace(searchQuery);
+
+        foreach (var (phrase, rx) in AccessoryOnlyLowPriorityPatterns)
+        {
+            Match m = rx.Match(t);
+            if (!m.Success)
+            {
+                continue;
+            }
+
+            string before = t.Substring(0, m.Index);
+            string after = t.Substring(m.Index + m.Length);
+            bool isBareFor = phrase == "voor";
+            bool hasAccessoryBefore = HasUnbundledAccessoryBeforeFor(before, searchQuery);
+
+            if (hasQuery)
+            {
+                // Real product named BEFORE the compatibility phrase ("Gaming PC geschikt voor Fortnite",
+                // "Samsung SSD 1TB geschikt voor PS5", "Set 2x16GB DDR4 3200 ram voor desktop") -> normal priority!
+                if (QueryProductAppearsInSegment(before, searchQuery))
+                {
+                    return "";
+                }
+
+                // Bare "voor" ONLY mutes when an unbundled accessory word comes first (e.g. "Oplader voor MacBook"),
+                // never on "Nette laptop voor school Lenovo Thinkpad T14" or "Krachtige pc voor gaming met RTX 3070".
+                if (isBareFor && !hasAccessoryBefore)
+                {
+                    continue;
+                }
+
+                // Explicit compatibility phrase on a whole-device subject ("Nette laptop geschikt voor school ThinkPad T14")
+                // without an unbundled accessory noun is a real device, not an accessory.
+                if (!isBareFor && !hasAccessoryBefore && WholeDeviceBeforeForRegex.IsMatch(before))
+                {
+                    continue;
+                }
+
+                // Only flag low priority when the searched product comes AFTER the phrase (accessory FOR the searched product).
+                if (QueryProductAppearsInSegment(after, searchQuery))
+                {
+                    if (recordHit) RecordPhraseHit(phrase);
+                    return phrase;
+                }
+
+                continue;
+            }
+
+            // Query-less fallback:
+            // - Bare "voor" only when an unbundled accessory precedes it and a target follows.
+            // - Explicit compatibility phrases when not preceded by a whole device (unless an unbundled accessory leads).
+            if (isBareFor)
+            {
+                if (hasAccessoryBefore && !string.IsNullOrWhiteSpace(after))
+                {
+                    if (recordHit) RecordPhraseHit(phrase);
+                    return phrase;
+                }
+            }
+            else if (hasAccessoryBefore || !WholeDeviceBeforeForRegex.IsMatch(before))
+            {
+                if (recordHit) RecordPhraseHit(phrase);
+                return phrase;
+            }
+        }
+
+        return "";
+    }
     private static readonly Regex DetailUnavailableJsonStatusRegex = new Regex(
         @"""(?:listingStatus|adStatus|itemStatus|status|state)""\s*:\s*""(SOLD|DELETED|REMOVED|EXPIRED|CLOSED|INACTIVE|UNAVAILABLE|WITHDRAWN|PAUSED|RESERVED_SOLD|NOT_FOUND)""",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
@@ -1817,7 +2116,83 @@ public static class Filters
         ["16gb"] = new[] { "2x8gb" },
         ["32gb"] = new[] { "2x16gb" },
         ["64gb"] = new[] { "2x32gb" },
+        ["moederbord"] = new[] { "moederbod", "moederboard" },
     };
+
+    // Context-gated spelling aliases (#25): accepted ONLY when hardware context is present in the title
+    // so unrelated Dutch words (e.g. "rijzen" in baking/travel) never trigger false matches.
+    private static readonly Dictionary<string, string[]> ContextSpellingAliases = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["ryzen"] = new[] { "rijzen", "rysen", "ryzn" }
+    };
+
+    private static readonly HashSet<string> RyzenHardwareContextTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "amd", "cpu", "processor", "am4", "am5", "ddr4", "ddr5", "ram", "geheugen",
+        "moederbord", "moederbod", "moederboard", "mainboard", "motherboard",
+        "a320", "a520", "a620", "b350", "b450", "b550", "b650", "b850", "x370", "x470", "x570", "x670", "x870",
+        "pc", "gamepc", "gaming", "desktop", "laptop", "rtx", "gtx", "rx", "radeon", "geforce",
+        "ssd", "nvme", "m2", "ghz", "cooler", "koeler", "bundel", "combo", "upgrade"
+    };
+
+    private static readonly Regex RyzenModelTokenRegex = new(
+        @"^(?:[1-9]\d{3}(?:x3d2|x3d|xt|gt|x|g|f)?|[a-z]?(?:320|450|520|550|570|620|650|670|850|870)[a-z0-9]*|\d{1,3}(?:gb|gig|tb))$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex SpacingGpuRegex = new(
+        @"\b(rtx|gtx|rx)(\d{4})(ti|xt|xtx|super|gre|m)?\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex SpacingCapacityGbRegex = new(
+        @"\b(\d{1,4})\s*(?:gig(?:abyte)?s?|gb)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex SpacingCapacityTbRegex = new(
+        @"\b(\d{1,2})\s*tb\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    // Normalizes common hardware spacing/units strictly for matching (original ad text is preserved for display).
+    public static string NormalizeHardwareSpacing(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return "";
+        }
+
+        string s = SpacingGpuRegex.Replace(text, m =>
+            m.Groups[3].Success
+                ? $"{m.Groups[1].Value} {m.Groups[2].Value} {m.Groups[3].Value}"
+                : $"{m.Groups[1].Value} {m.Groups[2].Value}");
+        s = SpacingCapacityGbRegex.Replace(s, "$1gb");
+        s = SpacingCapacityTbRegex.Replace(s, "$1tb");
+        return s;
+    }
+
+    private static bool HasHardwareContextForSpellingAlias(string targetWord, string matchedAlias, string[] titleWords, string squashedTitle)
+    {
+        if (!targetWord.Equals("ryzen", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        foreach (string tw in titleWords)
+        {
+            if (tw.Equals(matchedAlias, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            if (RyzenHardwareContextTokens.Contains(tw) || RyzenModelTokenRegex.IsMatch(tw))
+            {
+                return true;
+            }
+        }
+
+        return squashedTitle.Contains("ddr4", StringComparison.Ordinal) ||
+               squashedTitle.Contains("ddr5", StringComparison.Ordinal) ||
+               squashedTitle.Contains("moederbord", StringComparison.Ordinal) ||
+               squashedTitle.Contains("moederbod", StringComparison.Ordinal) ||
+               squashedTitle.Contains("moederboard", StringComparison.Ordinal);
+    }
 
     private static readonly object AliasLock = new object();
     private static readonly Dictionary<string, List<string>> CustomTitleAliases = new(StringComparer.OrdinalIgnoreCase);
@@ -2002,18 +2377,34 @@ public static class Filters
     }
 
     public static bool MatchesTitle(string searchText, string title) =>
-        MatchCoreWords(searchText, title, null, out _);
+        MatchCoreWords(searchText, title, null, out _, out _);
+
+    public static bool MatchesTitle(string searchText, string title, out string matchedAlias) =>
+        MatchCoreWords(searchText, title, null, out _, out matchedAlias);
 
     public static bool MatchesListing(string searchText, Listing ad) =>
-        MatchesListing(searchText, ad, out _);
+        MatchesListing(searchText, ad, out _, out _);
 
     public static bool MatchesListing(string searchText, Listing ad, out string matchedVia) =>
-        MatchCoreWords(searchText, ad.Title, ad, out matchedVia);
+        MatchCoreWords(searchText, ad.Title, ad, out matchedVia, out _);
 
-    // Only a truncated trailing token may be cut short. Never infer a model number
-    // from a prefix (e.g. 3070 must not turn a 307 into a match).
+    public static bool MatchesListing(string searchText, Listing ad, out string matchedVia, out string matchedAlias) =>
+        MatchCoreWords(searchText, ad.Title, ad, out matchedVia, out matchedAlias);
+
+    // Common standalone complete words that must never be mistaken for a truncated prefix of a longer compound word
+    // (e.g. "video" must not match "videokaart", "play" must not match "playstation").
+    private static readonly HashSet<string> CompleteWordsNeverCutPrefix = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "video", "play", "game", "tele", "comp", "hand", "mini", "micro", "super", "ultra",
+        "power", "multi", "smart", "auto", "audio", "photo", "foto", "card", "kaart", "hard",
+        "soft", "screen", "back", "over", "onder", "voor", "home", "work", "profi", "lite"
+    };
+
+    // Only a truncated trailing title token may be cut short. Never infer a model number
+    // from a prefix (e.g. 3070 must not turn a 307 into a match) and never cut a complete standalone word like "video".
     private static bool IsCutWord(string token, string word) =>
         token.Length >= 4 && token.Length < word.Length && !HasAnyDigit(word) &&
+        !CompleteWordsNeverCutPrefix.Contains(token) &&
         word.StartsWith(token, StringComparison.Ordinal);
 
     // Reject description mentions that clearly talk about upgrading to, replacing with, or comparing against
@@ -2032,26 +2423,27 @@ public static class Filters
     private static bool DescriptionMentionsWordAsSubject(Listing ad, string word)
     {
         if (string.IsNullOrWhiteSpace(ad.Description)) return false;
-        string[] descWords = ad.GetDescriptionTokens(WordSeparators).Words;
+        string normalizedDesc = NormalizeHardwareSpacing(ad.Description);
+        var (descWords, _) = Listing.SplitTokens(normalizedDesc, WordSeparators);
         if (descWords.Length == 0) return false;
 
         bool matchedToken = false;
         for (int i = 0; i < descWords.Length; i++)
         {
             string token = descWords[i];
-            // Only the final description token may be cut short by a snippet truncation;
-            // never match interior 4-char words like "onder" -> "onderdelen" or "video" -> "videokaart".
+            // Only the final truncated snippet token (and never a complete standalone word like "video") may be cut short.
             bool isMatch = token.StartsWith(word, StringComparison.Ordinal) ||
                            (i == descWords.Length - 1 && IsCutWord(token, word));
-            if (!isMatch) continue;
-
-            matchedToken = true;
-            break;
+            if (isMatch)
+            {
+                matchedToken = true;
+                break;
+            }
         }
 
         if (!matchedToken) return false;
 
-        string descLower = ad.Description.ToLowerInvariant();
+        string descLower = normalizedDesc.ToLowerInvariant();
         string probe = descWords[^1];
         int pos = descLower.IndexOf(word, StringComparison.Ordinal);
         if (pos < 0 && IsCutWord(probe, word))
@@ -2079,7 +2471,7 @@ public static class Filters
     private static bool SuppliesMissingWord(Listing ad, string word, bool hasDigit, out bool fromTitleCut)
     {
         fromTitleCut = false;
-        string[] title = ad.GetTitleTokens(WordSeparators).Words;
+        string[] title = Listing.SplitTokens(NormalizeHardwareSpacing(ad.Title ?? ""), WordSeparators).Words;
         if (title.Length > 0 && IsCutWord(title[^1], word))
         {
             fromTitleCut = true;
@@ -2107,20 +2499,22 @@ public static class Filters
         return false;
     }
 
-    private static bool MatchCoreWords(string searchText, string title, Listing? ad, out string matchedVia)
+    private static bool MatchCoreWords(string searchText, string title, Listing? ad, out string matchedVia, out string matchedAlias)
     {
         matchedVia = "title";
-        CachedQueryTokens q = GetCachedQuery(searchText);
+        matchedAlias = "";
+        string normalizedQuery = NormalizeHardwareSpacing(searchText);
+        CachedQueryTokens q = GetCachedQuery(normalizedQuery);
         if (q.CoreWords.Length == 0)
         {
             return true;
         }
 
-        var (titleWords, squashedTitle) = ad != null
-            ? ad.GetTitleTokens(WordSeparators)
-            : Listing.SplitTokens(title, WordSeparators);
+        string normalizedTitle = NormalizeHardwareSpacing(title ?? "");
+        var (titleWords, squashedTitle) = Listing.SplitTokens(normalizedTitle, WordSeparators);
 
         int matchedInTitle = 0;
+        List<string>? aliasesUsed = null;
         for (int wi = 0; wi < q.CoreWords.Length; wi++)
         {
             string word = q.CoreWords[wi];
@@ -2142,14 +2536,34 @@ public static class Filters
 
             if (!foundInTitle && q.CoreBuiltInSquashedAliases[wi].Length > 0)
             {
-                foreach (string alias in q.CoreBuiltInSquashedAliases[wi])
+                string[] rawBuiltIns = TitleAliases.TryGetValue(word, out string[]? b) ? b : Array.Empty<string>();
+                for (int ai = 0; ai < q.CoreBuiltInSquashedAliases[wi].Length; ai++)
                 {
+                    string alias = q.CoreBuiltInSquashedAliases[wi][ai];
                     // Short aliases like "pc" must match a whole word so "top conditie" doesn't match "computer"
                     if (alias.Length <= 3
                         ? titleWords.Any(tw => tw.Equals(alias, StringComparison.Ordinal))
                         : squashedTitle.Contains(alias, StringComparison.Ordinal))
                     {
                         foundInTitle = true;
+                        string rawAlias = ai < rawBuiltIns.Length ? rawBuiltIns[ai] : alias;
+                        aliasesUsed ??= new List<string>();
+                        aliasesUsed.Add($"{word}<-{rawAlias}");
+                        break;
+                    }
+                }
+            }
+
+            if (!foundInTitle && ContextSpellingAliases.TryGetValue(word, out string[]? spellingAliases))
+            {
+                foreach (string spAlias in spellingAliases)
+                {
+                    bool present = titleWords.Any(tw => tw.Equals(spAlias, StringComparison.Ordinal));
+                    if (present && HasHardwareContextForSpellingAlias(word, spAlias, titleWords, squashedTitle))
+                    {
+                        foundInTitle = true;
+                        aliasesUsed ??= new List<string>();
+                        aliasesUsed.Add($"{word}<-{spAlias}");
                         break;
                     }
                 }
@@ -2180,6 +2594,8 @@ public static class Filters
                             : squashedTitle.Contains(squashedAlias, StringComparison.Ordinal))
                         {
                             foundInTitle = true;
+                            aliasesUsed ??= new List<string>();
+                            aliasesUsed.Add($"{word}<-{alias}");
                             break;
                         }
                     }
@@ -2213,6 +2629,7 @@ public static class Filters
             if (!found)
             {
                 matchedVia = "";
+                matchedAlias = "";
                 return false;
             }
         }
@@ -2222,7 +2639,13 @@ public static class Filters
             !(q.CoreWords.Length == 1 && HasSingleWordTitleEvidence(q.CoreWords[0], titleWords, squashedTitle)))
         {
             matchedVia = "";
+            matchedAlias = "";
             return false;
+        }
+
+        if (aliasesUsed != null && aliasesUsed.Count > 0)
+        {
+            matchedAlias = string.Join(",", aliasesUsed);
         }
 
         return true;
@@ -2234,17 +2657,28 @@ public static class Filters
     };
 
     // Matches a search query locally against a listing (used for Category Firehose, eBay.de & Tweakers V&A).
-    // Uses cached query tokens + cached listing tokens + built-in aliases (e.g. ps5 <-> playstation 5).
-    public static bool MatchesSearch(string searchText, Listing ad)
+    // Uses cached query tokens + normalized spacing + built-in/context-gated spelling aliases.
+    public static bool MatchesSearch(string searchText, Listing ad) =>
+        MatchesSearch(searchText, ad, out _);
+
+    public static bool MatchesSearch(string searchText, Listing ad, out string matchedAlias)
     {
-        CachedQueryTokens q = GetCachedQuery(searchText);
+        matchedAlias = "";
+        string normalizedQuery = NormalizeHardwareSpacing(searchText);
+        CachedQueryTokens q = GetCachedQuery(normalizedQuery);
         if (q.AllWords.Length == 0)
         {
             return false;
         }
 
-        var (textWords, squashedText) = ad.GetSearchTokens(WordSeparators);
+        string normTitle = NormalizeHardwareSpacing(ad.Title ?? "");
+        string normDesc = NormalizeHardwareSpacing(ad.Description ?? "");
+        var (titleWords, squashedTitle) = Listing.SplitTokens(normTitle, WordSeparators);
+        var (descWords, squashedDesc) = Listing.SplitTokens(normDesc, WordSeparators);
+        string[] textWords = descWords.Length == 0 ? titleWords : [.. titleWords, .. descWords];
+        string squashedText = squashedTitle + squashedDesc;
         bool isGermanSource = ad.Source.Equals("eBay.de", StringComparison.OrdinalIgnoreCase);
+        List<string>? aliasesUsed = null;
 
         for (int i = 0; i < q.AllWords.Length; i++)
         {
@@ -2283,6 +2717,23 @@ public static class Filters
                         : squashedText.Contains(sqAlias, StringComparison.Ordinal))
                     {
                         found = true;
+                        aliasesUsed ??= new List<string>();
+                        aliasesUsed.Add($"{searchWord}<-{alias}");
+                        break;
+                    }
+                }
+            }
+
+            if (!found && ContextSpellingAliases.TryGetValue(searchWord, out string[]? spellingAliases))
+            {
+                foreach (string spAlias in spellingAliases)
+                {
+                    bool present = titleWords.Any(tw => tw.Equals(spAlias, StringComparison.Ordinal));
+                    if (present && HasHardwareContextForSpellingAlias(searchWord, spAlias, titleWords, squashedTitle))
+                    {
+                        found = true;
+                        aliasesUsed ??= new List<string>();
+                        aliasesUsed.Add($"{searchWord}<-{spAlias}");
                         break;
                     }
                 }
@@ -2295,11 +2746,262 @@ public static class Filters
             }
             if (!found)
             {
+                matchedAlias = "";
                 return false;
             }
         }
 
+        if (aliasesUsed != null && aliasesUsed.Count > 0)
+        {
+            matchedAlias = string.Join(",", aliasesUsed);
+        }
+
         return true;
+    }
+
+    // ---------- #24 CPU-included evidence for motherboard combo rules ----------
+    private static readonly Regex ComboRuleCpuQueryRegex = new(
+        @"\b(?:ryzen|intel|core|cpu|processor|i[3579]|(?:36|55|56|57|58|59|75|76|77|78|79|96|97|98|99)00[a-z0-9]*|1[0-4]\d{3}[a-z]*)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex BoardOnlyExclusionRegex = new(
+        @"\b(?:zonder\s+(?:cpu|processor)|alleen\s+(?:het\s+)?moederbord|enkel\s+(?:het\s+)?moederbord|los\s+moederbord|excl(?:usief|\.?)\s*(?:cpu|processor)|without\s+cpu|no\s+cpu)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex CpuCompatOnlyFramingRegex = new(
+        @"\b(?:geschikt\s+voor|ondersteunt|ondersteuning\s+voor|supports?|ready\s+for|compatibel\s+met|compatible\s+with|bios\s+(?:update\s+)?voor|voorbereid\s+op|voor\s+(?:amd\s+)?(?:ryzen|intel|core|i[3579]|am[45]|lga))\b[^.!?\n;]{0,60}\b(?:ryzen|rijzen|rysen|ryzn|intel|core\s*i[3579]|i[3579][\s\-]?\d{4,5}|[35789]\d{3}(?:x3d|x|g|f)?|1[0-4]\d{3}[a-z]*)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex CpuIncludedPositiveRegex = new(
+        @"(?:\+|&|\b(?:met(?:\s+een)?|incl(?:usief|\.?)|inclusief|bundel|combo|kit|set|upgrade\s*(?:set|kit)|en\s+(?:een\s+)?)\b)\s*(?:(?:een|de|het|goede|werkende|snelle)\s+){0,2}(?:amd\s+|intel\s+)?(?:(?:ryzen|rijzen|rysen|ryzn)(?:\s+[3579])?(?:\s+[1-9]\d{3}[a-z0-9]*)?|(?:core\s*)?i[3579][\s\-]?\d{4,5}[a-z]*|(?:5600|5600x|3600|5700x|5800x|5800x3d|7600|7600x|7800x3d|10400f?|11400f?|12400f?|12600k|13600k|14600k)\b|cpu|processor)",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex CpuThenBoardComboRegex = new(
+        @"\b(?:(?:ryzen|rijzen|rysen|ryzn)(?:\s+[3579])?\s+[1-9]\d{3}[a-z0-9]*|(?:core\s*)?i[3579][\s\-]\d{4,5}[a-z]*)\b[^.!?\n;]{0,24}(?:\+|&|\bmet\b|\ben\b|\bincl\.?\b)[^.!?\n;]{0,36}\b(?:moederbord|moederbod|moederboard|mainboard|motherboard|[abx][3-8]\d0[a-z0-9\-]*|[bz][4-8]\d0[a-z0-9\-]*)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    public static bool IsMotherboardCpuComboRule(SearchRule? rule)
+    {
+        if (rule == null || rule.SubCategory != 335)
+        {
+            return false;
+        }
+        return ComboRuleCpuQueryRegex.IsMatch(rule.Query ?? "");
+    }
+
+    // Returns true when a CPU model is only mentioned as supported/compatible with a motherboard (not included).
+    public static bool IsCompatibilityOnlyCpuMention(string title, string description = "")
+    {
+        string combined = string.IsNullOrWhiteSpace(description) ? (title ?? "") : $"{title}. {description}";
+        if (string.IsNullOrWhiteSpace(combined))
+        {
+            return false;
+        }
+        if (BoardOnlyExclusionRegex.IsMatch(combined))
+        {
+            return true;
+        }
+        if (CpuCompatOnlyFramingRegex.IsMatch(combined) &&
+            !CpuIncludedPositiveRegex.IsMatch(combined) &&
+            !CpuThenBoardComboRegex.IsMatch(combined))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    // Requires concrete evidence that a CPU is actually included when matching a motherboard CPU-combo rule (#24).
+    public static bool HasCpuIncludedEvidence(Listing ad, SearchRule rule, out string reason)
+    {
+        reason = "";
+        if (!IsMotherboardCpuComboRule(rule))
+        {
+            return true;
+        }
+
+        string combined = string.IsNullOrWhiteSpace(ad.Description) ? (ad.Title ?? "") : $"{ad.Title}. {ad.Description}";
+        if (BoardOnlyExclusionRegex.IsMatch(combined))
+        {
+            reason = "No CPU included (board only)";
+            return false;
+        }
+
+        if (CpuIncludedPositiveRegex.IsMatch(combined) || CpuThenBoardComboRegex.IsMatch(combined))
+        {
+            return true;
+        }
+
+        if (CpuCompatOnlyFramingRegex.IsMatch(combined))
+        {
+            reason = "No CPU included (compatibility mention only)";
+            return false;
+        }
+
+        // Plain title mentioning a board chipset AND a CPU model without compatibility-only wording
+        // (e.g. "B450 Pro4 Ryzen 5 5600X") counts as included only if a motherboard keyword/chipset isn't purely "voor <cpu>".
+        bool hasSpecificCpuModel = Regex.IsMatch(combined,
+            @"\b(?:(?:ryzen|rijzen|rysen|ryzn)\s*(?:[3579]\s+)?[1-9]\d{3}[a-z0-9]*|(?:core\s*)?i[3579][\s\-]\d{4,5}[a-z]*)\b",
+            RegexOptions.IgnoreCase);
+        if (hasSpecificCpuModel && !Regex.IsMatch(combined, @"\b(?:voor|for)\s+(?:amd\s+)?(?:ryzen|rijzen|rysen|ryzn|intel|core)\b", RegexOptions.IgnoreCase))
+        {
+            return true;
+        }
+
+        reason = "No CPU included evidence for combo rule";
+        return false;
+    }
+
+    // ---------- #26 RX 6600M complete PCIe card guard ----------
+    private static readonly Regex BareMobileGpuRegex = new(
+        @"\b(?:mxm|laptop\s*(?:gpu|videokaart|chip)|mobile\s*module|alleen\s*chip|losse\s*chip|bga)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    public static bool IsIncompleteRx6600M(Listing ad, SearchRule rule)
+    {
+        if (rule.SubCategory != 353)
+        {
+            return false;
+        }
+        string combined = $"{ad.Title} {ad.Description}";
+        if (!Regex.IsMatch(combined, @"\b6600m\b", RegexOptions.IgnoreCase))
+        {
+            return false;
+        }
+        return BareMobileGpuRegex.IsMatch(combined);
+    }
+
+    // ---------- #27 Cross-category hardware recovery ----------
+    private static readonly Dictionary<int, int[]> RelatedHardwareSubCategories = new()
+    {
+        [328] = new[] { 339, 353, 343, 335 }, // Desktops <-> Laptops, GPUs, CPUs, Motherboards
+        [353] = new[] { 343, 335, 328 },      // GPUs <-> CPUs, Motherboards, Desktops
+        [343] = new[] { 335, 353, 328 },      // CPUs <-> Motherboards, GPUs, Desktops
+        [335] = new[] { 343, 328 },           // Motherboards <-> CPUs, Desktops
+        [339] = new[] { 328, 325 },           // Laptops <-> Desktops, MacBooks
+        [325] = new[] { 339, 328 },           // MacBooks <-> Laptops, Desktops
+        [333] = new[] { 331 },                // Storage <-> RAM
+        [331] = new[] { 333 },                // RAM <-> Storage
+    };
+
+    private static readonly Regex ClearWholePcTitleRegex = new(
+        @"\b(?:game\s*pc|gaming\s*pc|gamepc|desktop\s*pc|mini\s*pc|workstation|computer\s+met|pc\s+met|complete\s+pc|pc\s+compleet|optiplex|elitedesk|prodesk|thinkcentre|thinkstation|precision\s*\d{4})\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex ClearLaptopTitleRegex = new(
+        @"\b(?:laptops?|notebooks?|thinkpad|elitebook|latitude|probook|zenbook|vivobook|chromebook|ideapad)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex ClearLaptopPartTitleRegex = new(
+        @"\b(?:laptoptas|tas|hoes|sleeve|lader|oplader|adapter|accu|batterij|scherm|toetsenbord|keyboard|sodimm|so-dimm|ram|geheugen|ssd|hdd|scharnier|dock|onderdelen|koelpad)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex ClearMotherboardTitleRegex = new(
+        @"\b(?:moederbord|moederbod|moederboard|motherboard|mainboard|a320m?|a520m?|a620m?|b450m?|b550m?|b650[em]?|b660m?|b760m?|b850m?|b860m?|x570[s]?|x670e?|x870e?|z690|z790|z890)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex ClearStandaloneCpuTitleRegex = new(
+        @"\b(?:(?:amd\s+)?(?:ryzen|rijzen|rysen|ryzn)\s*(?:[3579]\s+)?[1-9]\d{3}(?:x3d2|x3d|xt|gt|x|g|f)?|(?:intel\s+)?(?:core\s*)?i[3579][\s\-]1?\d{3,4}(?:ks|kf|k|f|t)?|(?:core\s*)?ultra\s*[579]\s*2\d{2}[a-z]*)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex ClearStandaloneGpuTitleRegex = new(
+        @"\b(?:(?:rtx|gtx)\s*[1-5]\d{3}(?:\s*(?:ti\s*super|super|ti))?|rx\s*[5-9]\d{3}(?:\s*(?:xtx|xt|gre|m))?|arc\s*[ab][357]\d{2})\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex ClearHardwareAccessoryOnlyTitleRegex = new(
+        @"\b(?:koeler|cooler|waterblok|waterblock|backplate|riser|ventilator|fan|bracket|lege\s+doos|alleen\s+doos|empty\s+box|leere\s+verpackung|bo[îi]te\s+vide|solo\s+scatola)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    public static int[] GetRelatedSubCategories(int subCategoryId)
+    {
+        return RelatedHardwareSubCategories.TryGetValue(subCategoryId, out int[]? related)
+            ? related
+            : Array.Empty<int>();
+    }
+
+    // Detects the clear target L2 subcategory (within 322) when a hardware listing was posted in the wrong subcategory.
+    // Returns 0 whenever the title is ambiguous, an accessory/box, or cannot be confidently classified.
+    public static int DetectClearProductSubCategory(Listing ad, out string detectedKind)
+    {
+        detectedKind = "";
+        string title = (ad.Title ?? "").Trim();
+        if (title == "")
+        {
+            return 0;
+        }
+
+        string tLower = title.ToLowerInvariant();
+        if (ClearHardwareAccessoryOnlyTitleRegex.IsMatch(tLower) &&
+            !Regex.IsMatch(tLower, @"(?:\+|&|\bmet\b|\bincl\.?\b)\s*(?:koeler|cooler|fan|doos)\b", RegexOptions.IgnoreCase))
+        {
+            return 0;
+        }
+
+        // Complete desktop/gaming PC ALWAYS stays 328 (never triggers standalone CPU/GPU rules!).
+        if (ClearWholePcTitleRegex.IsMatch(tLower))
+        {
+            detectedKind = "desktop_pc";
+            return 328;
+        }
+
+        // MacBooks -> 325
+        if (tLower.Contains("macbook", StringComparison.Ordinal) && !ClearLaptopPartTitleRegex.IsMatch(tLower))
+        {
+            detectedKind = "macbook";
+            return 325;
+        }
+
+        // Laptops or laptop bundles/lots -> 339 (reject standalone laptop parts/accessories)
+        if (ClearLaptopTitleRegex.IsMatch(tLower))
+        {
+            bool looksLikeLaptopLot = HardwareLot.Detect(title, ad.Description)?.Kind == "computers" ||
+                                      Regex.IsMatch(tLower, @"\b(?:bundel|partij|kavel|lot|\d+\s*x?)\b.{0,24}\blaptops?\b", RegexOptions.IgnoreCase);
+            if (looksLikeLaptopLot || !ClearLaptopPartTitleRegex.IsMatch(tLower))
+            {
+                detectedKind = looksLikeLaptopLot ? "laptop_lot" : "laptop";
+                return 339;
+            }
+            return 0;
+        }
+
+        // Motherboards (including board + CPU combos) -> 335
+        if (ClearMotherboardTitleRegex.IsMatch(tLower))
+        {
+            detectedKind = "motherboard";
+            return 335;
+        }
+
+        // Standalone CPUs -> 343 (only when no discrete GPU is in the title)
+        if (ClearStandaloneCpuTitleRegex.IsMatch(tLower) && !ClearStandaloneGpuTitleRegex.IsMatch(tLower))
+        {
+            detectedKind = "cpu";
+            return 343;
+        }
+
+        // Standalone discrete GPUs -> 353
+        if (ClearStandaloneGpuTitleRegex.IsMatch(tLower))
+        {
+            detectedKind = "gpu";
+            return 353;
+        }
+
+        return 0;
+    }
+
+    public static bool IsAllowedCrossCategoryMatch(Listing ad, SearchRule rule)
+    {
+        if (ad.CategoryId <= 0 || rule.SubCategory <= 0 || ad.CategoryId == rule.SubCategory)
+        {
+            return false;
+        }
+
+        int[] related = GetRelatedSubCategories(ad.CategoryId);
+        if (related.Length == 0 || !related.Contains(rule.SubCategory))
+        {
+            return false;
+        }
+
+        int clearTarget = DetectClearProductSubCategory(ad, out _);
+        return clearTarget == rule.SubCategory;
     }
 
     public static bool IsNotForSale(string title)

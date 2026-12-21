@@ -604,8 +604,7 @@ public class WebDashboard : IDisposable
                     await WriteJsonAsync(res, new { ok = false, error = "Buy price must be 0 or higher" });
                     return;
                 }
-                FlipItem created = owner.FlipTracker.AddPurchase(name, buyPrice);
-                owner.AdjustBudget(-buyPrice);
+                var (created, _) = owner.RecordFlipPurchase(name, buyPrice);
                 BroadcastUpdate();
                 await WriteJsonAsync(res, new { ok = true, id = created.Id });
                 return;
@@ -626,13 +625,12 @@ public class WebDashboard : IDisposable
                             await WriteJsonAsync(res, new { ok = false, error = "Parts cost must be 0 or higher" });
                             return;
                         }
-                        if (owner.FlipTracker.AddParts($"#{flipId}", cost) == null)
+                        if (owner.RecordFlipParts($"#{flipId}", cost) == null)
                         {
                             res.StatusCode = 404;
                             await WriteJsonAsync(res, new { ok = false, error = "Flip not found" });
                             return;
                         }
-                        owner.AdjustBudget(-cost);
                         BroadcastUpdate();
                         await WriteJsonAsync(res, new { ok = true });
                         return;
@@ -648,13 +646,12 @@ public class WebDashboard : IDisposable
                             await WriteJsonAsync(res, new { ok = false, error = "Sale price must be 0 or higher" });
                             return;
                         }
-                        if (owner.FlipTracker.MarkSold($"#{flipId}", sellPrice, out double? prevSellPrice) == null)
+                        if (owner.RecordFlipSold($"#{flipId}", sellPrice) == null)
                         {
                             res.StatusCode = 404;
                             await WriteJsonAsync(res, new { ok = false, error = "Flip not found" });
                             return;
                         }
-                        owner.AdjustBudget(sellPrice - (prevSellPrice ?? 0));
                         BroadcastUpdate();
                         await WriteJsonAsync(res, new { ok = true });
                         return;
@@ -662,17 +659,12 @@ public class WebDashboard : IDisposable
 
                     if (segs.Length == 3 && method == "DELETE")
                     {
-                        FlipItem? deleted = owner.FlipTracker.Delete(flipId);
+                        FlipItem? deleted = owner.DeleteFlip(flipId);
                         if (deleted == null)
                         {
                             res.StatusCode = 404;
                             await WriteJsonAsync(res, new { ok = false, error = "Flip not found" });
                             return;
-                        }
-                        double refundDelta = deleted.TotalCost - (deleted.SellPrice ?? 0);
-                        if (Math.Abs(refundDelta) > 0.001)
-                        {
-                            owner.AdjustBudget(refundDelta);
                         }
                         BroadcastUpdate();
                         await WriteJsonAsync(res, new { ok = true });

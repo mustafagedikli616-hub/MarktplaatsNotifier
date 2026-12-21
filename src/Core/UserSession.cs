@@ -50,6 +50,7 @@ public class SentListingRef
     public int BidCount { get; set; }
     public string SellerName { get; set; } = "";
     public string MatchedSearch { get; set; } = "";
+    public string MatchedSearchKey { get; set; } = "";
     public int CategoryId { get; set; }
     public bool CanShip { get; set; }
     public string HintQuestion { get; set; } = "";
@@ -65,7 +66,7 @@ public class UserSession
     private static readonly string[] BackupFileNames =
     {
         "searches.txt", "hints.txt", "settings.json", "blocklist.json",
-        "watchlist.json", "flips.json", "stats.json", "history.txt", "profile.json",
+        "watchlist.json", "flips.json", "inventory.json", "stats.json", "history.txt", "profile.json",
         "auto_prices.json", "aliases.json"
     };
 
@@ -179,10 +180,13 @@ public class UserSession
     public SearchScheduler Scheduler { get; } = new SearchScheduler();
     public BotSettings Settings { get; }
     public ListingHistory History { get; }
+    public ListingLifecycleTracker Lifecycle { get; }
     public AlertRetryQueue AlertRetries { get; }
     public Blocklist Blocklist { get; }
     public Watchlist Watchlist { get; }
     public FlipTracker FlipTracker { get; }
+    public InventoryLedger Inventory { get; }
+    public SearchAttributionStore Attribution { get; }
     public SearchStats Stats { get; }
     public AutoPriceStore AutoPrices { get; }
     public SoldTracker SoldTracker { get; }
@@ -270,10 +274,13 @@ public class UserSession
             }
         }
         History = new ListingHistory(dataDir);
+        Lifecycle = new ListingLifecycleTracker(dataDir);
         AlertRetries = new AlertRetryQueue(dataDir);
         Blocklist = new Blocklist(dataDir);
         Watchlist = new Watchlist(dataDir);
         FlipTracker = new FlipTracker(dataDir);
+        Inventory = new InventoryLedger(dataDir);
+        Attribution = new SearchAttributionStore(dataDir);
         Stats = new SearchStats(dataDir);
         AutoPrices = new AutoPriceStore(dataDir);
         SoldTracker = new SoldTracker(dataDir);
@@ -290,9 +297,13 @@ public class UserSession
         }
 
         History.Load();
+        Lifecycle.Load();
         Blocklist.Load();
         Watchlist.Load();
         FlipTracker.Load();
+        Inventory.Load();
+        Inventory.ImportLegacyFlipsOnce(FlipTracker.AllItems);
+        Attribution.Load();
         Stats.Load();
         AutoPrices.Load();
         SoldTracker.Load();
@@ -747,6 +758,7 @@ public class UserSession
             BidCount = ad.BidCount,
             SellerName = ad.SellerName,
             MatchedSearch = ad.MatchedSearch,
+            MatchedSearchKey = ad.MatchedSearchKey,
             CategoryId = ad.CategoryId,
             CanShip = ad.CanShip,
             HintQuestion = ad.HintQuestion,
@@ -1037,6 +1049,8 @@ public class UserSession
             Blocklist.Load();
             Watchlist.Load();
             FlipTracker.Load();
+            Inventory.Load();
+            Inventory.ImportLegacyFlipsOnce(FlipTracker.AllItems);
             Stats.Load();
             History.Load();
             AutoPrices.Load();
@@ -1050,6 +1064,103 @@ public class UserSession
         {
             error = $"Couldn't read that .zip file: {ex.Message}";
             return false;
+        }
+    }
+
+    // Shared single-source-of-truth flip + inventory + budget + attribution operations (#40)
+    // so Telegram commands, inline buttons, reply shortcuts, and Web Dashboard never drift out of sync.
+    public (FlipItem Flip, InventoryItem InventoryItem) RecordFlipPurchase(
+        string name,
+        double buyPrice,
+        string listingId = "",
+        string ruleKey = "",
+        string source = "Marktplaats")
+    {
+        FlipItem flip = FlipTracker.AddPurchase(name, buyPrice);
+        InventoryItem inv = Inventory.RecordPurchase(
+            name,
+            buyPrice,
+            listingId: listingId,
+            ruleKey: ruleKey,
+            source: source,
+            flipId: flip.Id);
+        if (!string.IsNullOrEmpty(listingId))
+        {
+            Attribution.LinkPurchaseAndProfit(
+                EventLog.HashUser(ChatId),
+                string.IsNullOrWhiteSpace(source) ? "Marktplaats" : source,
+                listingId,
+                inv.Id,
+                realisedProfitEuros: 0,
+                isRealisedSale: false);
+            Attribution.SaveIfNeeded();
+        }
+        AdjustBudget(-flip.BuyPrice);
+        return (flip, inv);
+    }
+
+    public FlipItem? RecordFlipParts(string queryOrFlipId, double partsCost)
+    {
+        FlipItem? item = FlipTracker.AddParts(queryOrFlipId, partsCost);
+        if (item == null)
+        {
+            return null;
+        }
+        if (Inventory.AddExpensesByFlipId(item.Id, parts: partsCost) == null)
+        {
+            Inventory.RestoreFromFlip(item);
+        }
+        AdjustBudget(-partsCost);
+        return item;
+    }
+
+    public FlipItem? RecordFlipSold(string queryOrFlipId, double sellPrice)
+    {
+        FlipItem? item = FlipTracker.MarkSold(queryOrFlipId, sellPrice, out double? prevSellPrice);
+        if (item == null)
+        {
+            return null;
+        }
+        InventoryItem? soldInv = Inventory.MarkSoldByFlipId(item.Id, sellPrice) ?? Inventory.RestoreFromFlip(item);
+        if (soldInv != null && !string.IsNullOrEmpty(soldInv.ListingId))
+        {
+            Attribution.LinkPurchaseAndProfit(
+                EventLog.HashUser(ChatId),
+                soldInv.Source,
+                soldInv.ListingId,
+                soldInv.Id,
+                soldInv.RealisedProfit,
+                isRealisedSale: true);
+            Attribution.SaveIfNeeded();
+        }
+        AdjustBudget(sellPrice - (prevSellPrice ?? 0));
+        return item;
+    }
+
+    public FlipItem? DeleteFlip(int flipId)
+    {
+        FlipItem? deleted = FlipTracker.Delete(flipId);
+        if (deleted == null)
+        {
+            return null;
+        }
+        Inventory.DeleteByFlipId(deleted.Id);
+        double refundDelta = deleted.TotalCost - (deleted.SellPrice ?? 0);
+        if (Math.Abs(refundDelta) > 0.001)
+        {
+            AdjustBudget(refundDelta);
+        }
+        return deleted;
+    }
+
+    public void RestoreFlip(FlipItem flip)
+    {
+        FlipTracker.Restore(flip);
+        Inventory.RestoreFromFlip(flip);
+        double reapplyDelta = (flip.SellPrice ?? 0) - flip.TotalCost;
+        if (Math.Abs(reapplyDelta) > 0.001)
+        {
+            AdjustBudget(reapplyDelta);
         }
     }
 

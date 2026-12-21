@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace MarktplaatsNotifier;
@@ -215,6 +216,68 @@ public class SearchList
             return Rules.Values.Select(r => r.Clone()).ToList();
         }
     }
+
+    // Short deterministic fingerprint of the active ruleset for lifecycle, replay, and attribution logs.
+    public string ComputeConfigVersion()
+    {
+        lock (rulesLock)
+        {
+            return ComputeConfigVersion(Rules.Values);
+        }
+    }
+
+    public static string ComputeConfigVersion(IEnumerable<SearchRule> rules)
+    {
+        string joined = string.Join("\n", rules
+            .Select(r => r.ContentSignature())
+            .OrderBy(s => s, StringComparer.Ordinal));
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(joined));
+        return Convert.ToHexString(hash)[..8].ToLowerInvariant();
+    }
+
+    // Parses a searches.txt text snapshot completely in memory (used by offline replay & verification tests).
+    public static List<SearchRule> ParseRulesFromText(string content, out List<string> warnings)
+    {
+        warnings = new List<string>();
+        List<SearchRule> parsed = new List<SearchRule>();
+        HashSet<string> seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int id = 1;
+        string[] lines = (content ?? "").Replace("\r\n", "\n").Split('\n');
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string line = lines[i].Trim();
+            if (line == "" || line.StartsWith('#'))
+            {
+                continue;
+            }
+            if (!TryParseLine(line, $"Line {i + 1}: ", out SearchRule? rule, out string err) || rule == null)
+            {
+                warnings.Add(err);
+                continue;
+            }
+            if (!seenKeys.Add(rule.Key))
+            {
+                warnings.Add($"Line {i + 1}: Duplicate rule key '{rule.Key}' skipped.");
+                continue;
+            }
+            rule.Id = id++;
+            parsed.Add(rule);
+        }
+        return parsed;
+    }
+
+    // Eight budget PC / combo / misplaced-laptop additions (#24, #26, #27).
+    public static readonly string[] BudgetPcGapAdditions =
+    {
+        "ryzen 3600;45;322/343;waterschade,defect,kapot,defekt,gezocht,onderdelen,lege doos,alleen doos,laptop,notebook,koeler;slow,min=15,minsave=0,intent=a working standalone AMD Ryzen 5 3600 desktop CPU (bundles with a motherboard or RAM are welcome)",
+        "10400;50;322/343;waterschade,defect,kapot,defekt,gezocht,onderdelen,lege doos,alleen doos,laptop,notebook,10400h,koeler;slow,min=20,minsave=0,intent=a working standalone Intel Core i5-10400 or 10400F desktop CPU (bundles with a motherboard or RAM are welcome)",
+        "11400;60;322/343;waterschade,defect,kapot,defekt,gezocht,onderdelen,lege doos,alleen doos,laptop,notebook,11400h,koeler;slow,min=25,minsave=0,intent=a working standalone Intel Core i5-11400 or 11400F desktop CPU (bundles with a motherboard or RAM are welcome)",
+        "gtx 1660;100;322/353;waterschade,defect,kapot,defekt,gezocht,onderdelen,lege doos,alleen doos,laptop,notebook,koeler,cooler,waterblok,waterblock;slow,min=35,minsave=0,intent=a working standalone GTX 1660, 1660 Super or 1660 Ti desktop graphics card, not a loose cooler or laptop",
+        "rtx 2060;120;322/353;waterschade,defect,kapot,defekt,gezocht,onderdelen,lege doos,alleen doos,laptop,notebook,koeler,cooler,waterblok,waterblock;slow,min=45,minsave=10,intent=a working standalone RTX 2060 or RTX 2060 Super desktop graphics card, not a loose cooler or laptop",
+        "rx 6600;120;322/353;waterschade,defect,kapot,defekt,gezocht,onderdelen,lege doos,alleen doos,6600 xt,6600xt,laptop,notebook,mxm,koeler,cooler,waterblok,waterblock;slow,min=45,minsave=10,intent=a working standalone RX 6600 or complete PCIe RX 6600M desktop graphics card (not a bare MXM module, loose cooler or laptop)",
+        "5600;150;322/335;waterschade,defect,kapot,defekt,kromme pin,gebogen pin,bent pin,gezocht,onderdelen,lege doos,alleen doos,laptop,notebook,5600 xt,5600xt,rx 5600,5600g,5600h,5600u;slow,min=25,minsave=20,intent=a working AM4 motherboard sold together with an AMD Ryzen 5 5600 or 5600X CPU (optionally with RAM), not a board alone",
+        "bundel laptops;150;322/328;gezocht,tassen,hoezen,laders,opladers,waterschade;slow,bieden,min=15,maxkm=50,intent=a bundle or lot of multiple laptops listed in desktops (322/328), ideally business laptops or fixable units"
+    };
 
     public SearchRule? FindById(int id)
     {
