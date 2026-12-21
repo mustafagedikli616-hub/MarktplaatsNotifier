@@ -130,11 +130,11 @@ public static class VariantClassifier
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly Regex NvmeModelRegex = new Regex(
-        @"\b(990\s*pro|980\s*pro|970\s*evo\s*plus|sn850x|kc3000|p5\s*plus|t500)\b",
+        @"\b(990\s*pro|980\s*pro|970\s*evo\s*plus|sn850x|kc3000|p5\s*plus|t500|pm9a1|pm991a|660p)\b",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
-    private static readonly Regex StorageTbRegex = new Regex(
-        @"\b(1|2|4)\s*tb\b",
+    private static readonly Regex StorageCapacityRegex = new Regex(
+        @"\b(1|2|4|8)\s*tb\b|\b(120|128|240|250|256|480|500|512|960)\s*gb\b",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly Regex Ps5ProInDescRegex = new Regex(
@@ -170,7 +170,7 @@ public static class VariantClassifier
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly Regex KitMultiplierGbRegex = new Regex(
-        @"\b([24])\s*[x×]\s*(4|8|16|24|32|48|64)\s*gb\b",
+        @"\b([2-8])\s*[x×]\s*(4|8|16|24|32|48|64)\s*gb\b",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly string[] LaptopAccessoryTerms =
@@ -273,6 +273,9 @@ public static class VariantClassifier
         {
             return null;
         }
+
+        HardwareLot? lot = HardwareLot.Detect(title, description);
+        if (lot != null) return lot.Variant;
 
         string tLower = title.ToLowerInvariant();
         string qLower = (query ?? "").ToLowerInvariant();
@@ -553,12 +556,17 @@ public static class VariantClassifier
         if (!Filters.IsWholeComputerQuery(qLower) && !IsWholePcTitle(tLower))
         {
             Match rm = RamSpecRegex.Match(tLower);
+            if (!rm.Success && (tLower.Contains("sodimm") || tLower.Contains("so-dimm") || tLower.Contains("so dimm")))
+                rm = RamSpecRegex.Match(descShort);
             if (rm.Success)
             {
                 string gen = rm.Groups[1].Value.ToLowerInvariant();
                 int totalGb = ExtractRamCapacityGb(tLower);
+                if (totalGb == 0 && !KitMultiplierGbRegex.IsMatch(tLower))
+                    totalGb = ExtractRamCapacityGb(descShort);
                 bool sodimm = tLower.Contains("sodimm", StringComparison.Ordinal) ||
                               tLower.Contains("so-dimm", StringComparison.Ordinal) ||
+                              tLower.Contains("so dimm", StringComparison.Ordinal) ||
                               tLower.Contains("laptop geheugen", StringComparison.Ordinal) ||
                               tLower.Contains("laptop-geheugen", StringComparison.Ordinal) ||
                               tLower.Contains("laptop ram", StringComparison.Ordinal) ||
@@ -576,11 +584,11 @@ public static class VariantClassifier
         if (!Filters.IsWholeComputerQuery(qLower) && !IsWholePcTitle(tLower))
         {
             Match ssdm = NvmeModelRegex.Match(tLower);
-            Match tbm = StorageTbRegex.Match(tLower);
+            Match tbm = StorageCapacityRegex.Match(tLower);
             if (ssdm.Success && tbm.Success)
             {
                 string model = WhitespaceCollapseRegex.Replace(ssdm.Groups[1].Value.Trim().ToLowerInvariant(), "-");
-                string cap = tbm.Groups[1].Value + "tb";
+                string cap = tbm.Groups[1].Success ? tbm.Groups[1].Value + "tb" : tbm.Groups[2].Value + "gb";
                 string label = $"{System.Globalization.CultureInfo.InvariantCulture.TextInfo.ToTitleCase(model.Replace('-', ' '))} {cap.ToUpperInvariant()}";
                 return new VariantInfo($"ssd-{model}-{cap}", label, "ssd", StrictIsolation: true);
             }

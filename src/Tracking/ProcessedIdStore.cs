@@ -11,7 +11,7 @@ public class ProcessedIdStore
     public static readonly TimeSpan DefaultTtl = TimeSpan.FromHours(48);
     public const int MaxIdsPerScope = 6000;
 
-    private readonly record struct ProcessedEntry(DateTime SeenAtUtc, double Price);
+    private readonly record struct ProcessedEntry(DateTime SeenAtUtc, double Price, bool? InitiallyOld);
 
     private readonly string? filePath;
     private readonly object syncLock = new object();
@@ -87,7 +87,16 @@ public class ProcessedIdStore
         }
     }
 
-    public void MarkProcessed(string scopeKey, string adId, DateTime? utcNowOverride = null, double price = 0)
+    public bool? InitiallyOld(string scopeKey, string adId)
+    {
+        lock (syncLock)
+        {
+            return scopes.TryGetValue(scopeKey, out var map) && map.TryGetValue(adId, out var entry)
+                ? entry.InitiallyOld : null;
+        }
+    }
+
+    public void MarkProcessed(string scopeKey, string adId, DateTime? utcNowOverride = null, double price = 0, bool? isOld = null)
     {
         if (string.IsNullOrWhiteSpace(scopeKey) || string.IsNullOrWhiteSpace(adId))
         {
@@ -103,10 +112,10 @@ public class ProcessedIdStore
                 scopes[scopeKey] = map;
             }
 
-            double effectivePrice = price > 0
-                ? price
-                : (map.TryGetValue(adId, out ProcessedEntry prev) ? prev.Price : 0);
-            map[adId] = new ProcessedEntry(utcNow, effectivePrice);
+            bool known = map.TryGetValue(adId, out ProcessedEntry prev) && utcNow - prev.SeenAtUtc <= DefaultTtl;
+            double effectivePrice = price > 0 ? price : (known ? prev.Price : 0);
+            // Subsequent polls always label the same ID old. Preserve its first decision.
+            map[adId] = new ProcessedEntry(utcNow, effectivePrice, known ? prev.InitiallyOld : isOld);
             if (map.Count > MaxIdsPerScope)
             {
                 PruneScopeUnlocked(map, utcNow);
@@ -157,6 +166,7 @@ public class ProcessedIdStore
 
                         DateTime parsedUtc = DateTime.MinValue;
                         double parsedPrice = 0;
+                        bool? initiallyOld = null;
 
                         if (entryProp.Value.ValueKind == JsonValueKind.String &&
                             entryProp.Value.TryGetDateTime(out DateTime legacyDt))
@@ -171,6 +181,11 @@ public class ProcessedIdStore
                             {
                                 parsedUtc = objDt.Kind == DateTimeKind.Utc ? objDt : objDt.ToUniversalTime();
                             }
+                            if (entryProp.Value.TryGetProperty("old", out var old) &&
+                                old.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                            {
+                                initiallyOld = old.GetBoolean();
+                            }
                             if (entryProp.Value.TryGetProperty("p", out JsonElement pEl) &&
                                 pEl.ValueKind == JsonValueKind.Number &&
                                 pEl.TryGetDouble(out double pVal) && pVal > 0)
@@ -181,7 +196,7 @@ public class ProcessedIdStore
 
                         if (parsedUtc != DateTime.MinValue && utcNow - parsedUtc <= DefaultTtl)
                         {
-                            clean[entryProp.Name] = new ProcessedEntry(parsedUtc, parsedPrice);
+                            clean[entryProp.Name] = new ProcessedEntry(parsedUtc, parsedPrice, initiallyOld);
                         }
                     }
 
@@ -264,8 +279,8 @@ public class ProcessedIdStore
             Dictionary<string, object> scopeWire = new Dictionary<string, object>(scopeKv.Value.Count, StringComparer.OrdinalIgnoreCase);
             foreach (var entryKv in scopeKv.Value)
             {
-                scopeWire[entryKv.Key] = entryKv.Value.Price > 0
-                    ? new { t = entryKv.Value.SeenAtUtc, p = entryKv.Value.Price }
+                scopeWire[entryKv.Key] = entryKv.Value.Price > 0 || entryKv.Value.InitiallyOld.HasValue
+                    ? new { t = entryKv.Value.SeenAtUtc, p = entryKv.Value.Price, old = entryKv.Value.InitiallyOld }
                     : entryKv.Value.SeenAtUtc;
             }
             wire[scopeKv.Key] = scopeWire;

@@ -179,6 +179,7 @@ public class UserSession
     public SearchScheduler Scheduler { get; } = new SearchScheduler();
     public BotSettings Settings { get; }
     public ListingHistory History { get; }
+    public AlertRetryQueue AlertRetries { get; }
     public Blocklist Blocklist { get; }
     public Watchlist Watchlist { get; }
     public FlipTracker FlipTracker { get; }
@@ -269,6 +270,7 @@ public class UserSession
             }
         }
         History = new ListingHistory(dataDir);
+        AlertRetries = new AlertRetryQueue(dataDir);
         Blocklist = new Blocklist(dataDir);
         Watchlist = new Watchlist(dataDir);
         FlipTracker = new FlipTracker(dataDir);

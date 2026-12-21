@@ -119,6 +119,7 @@ public class ListingHistory
                     };
                     string savedVariantKey = parts.Length > 11 ? parts[11].Trim() : "";
                     VariantInfo? fromTitle = VariantClassifier.Extract(entry.Title, ExtractBaseQuery(entry.Search));
+                    if (fromTitle?.Family == "lot") savedVariantKey = "";
                     if (savedVariantKey != "" && !VariantClassifier.IsAmbiguousKey(savedVariantKey))
                     {
                         entry.VariantKey = savedVariantKey;
@@ -184,7 +185,7 @@ public class ListingHistory
             return;
         }
 
-        bool canUpgrade = entry.VariantKey == "" ||
+        bool canUpgrade = info.Family == "lot" || entry.VariantKey == "" ||
                           (VariantClassifier.IsAmbiguousKey(entry.VariantKey) && !VariantClassifier.IsAmbiguousKey(info.Key));
         if (canUpgrade)
         {
@@ -347,6 +348,7 @@ public class ListingHistory
 
     private static bool EntryMatchesSearch(HistoryEntry entry, string searchKeyOrQuery, string baseQuery, int l2Category, bool includeUncappedSearches)
     {
+        if (HardwareLot.IsLotKey(entry.VariantKey)) return false;
         if (entry.Search.Equals(searchKeyOrQuery, StringComparison.OrdinalIgnoreCase) ||
             entry.Search.Equals(baseQuery, StringComparison.OrdinalIgnoreCase))
         {
@@ -415,7 +417,8 @@ public class ListingHistory
         bool isLaptopCategory = category == 339;
         bool isLaptopVariant = targetVariant != null &&
                                targetVariant.Family.Equals("laptop", StringComparison.OrdinalIgnoreCase);
-        if ((isLaptopVariant && VariantClassifier.IsAmbiguousKey(targetVariant!.Key)) ||
+        if (targetVariant?.Family == "lot" ||
+            (isLaptopVariant && VariantClassifier.IsAmbiguousKey(targetVariant!.Key)) ||
             (isLaptopCategory && !string.IsNullOrWhiteSpace(listingTitle) && targetVariant == null))
         {
             count = 0;
@@ -874,7 +877,7 @@ public class ListingHistory
         {
             foreach (HistoryEntry entry in entries.Values)
             {
-                if (entry.Price <= 0 || Filters.IsNotForSale(entry.Title))
+                if (entry.Price <= 0 || HardwareLot.IsLotKey(entry.VariantKey) || Filters.IsNotForSale(entry.Title))
                 {
                     continue;
                 }

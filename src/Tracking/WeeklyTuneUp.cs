@@ -174,6 +174,37 @@ public class WeeklyTuneUp
         }
     }
 
+    // A prior price or an explicit first-poll decision is stronger evidence
+    // than timing. Overflows and races are correlations only.
+    public static string ClassifySafetyMiss(JsonElement data)
+    {
+        static double? Number(JsonElement obj, string name) =>
+            obj.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number &&
+            value.TryGetDouble(out double n) ? n : null;
+
+        if (!data.TryGetProperty("firehoseSeen", out var seen) ||
+            seen.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            return "unknown";
+
+        double? price = Number(data, "price");
+        double? previous = Number(data, "firehoseSeenPrice");
+        if (seen.GetBoolean() && price > 0 && previous > price) return "price lowered";
+        if (seen.GetBoolean())
+        {
+            if (data.TryGetProperty("firehoseInitiallyOld", out var old) && old.ValueKind == JsonValueKind.True)
+                return "marked old";
+            return "seen, unclear";
+        }
+
+        double? hours = Number(data, "hoursSincePosted");
+        double? overflow = Number(data, "lastOverflowMinAgo");
+        if (hours > 6) return "never seen + old";
+        if (overflow is >= 0 and <= 20 && hours * 60 + 3 >= overflow && Number(data, "idVsWatermark") <= 0)
+            return "possible overflow";
+        if (hours is >= 0 and <= 0.33) return "possible race";
+        return "unknown";
+    }
+
     public async Task<(string Html, string ReplyMarkup)> BuildSundayTuneUpAsync(
         UserSession user,
         bool markWeekSent,
@@ -196,6 +227,7 @@ public class WeeklyTuneUp
         Dictionary<string, List<double>> delaysBySource = new Dictionary<string, List<double>>(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, List<double>> delaysByPath = new Dictionary<string, List<double>>(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, (int Overflows, int Blinds)> feedHealthWeek = new Dictionary<string, (int, int)>(StringComparer.OrdinalIgnoreCase);
+        var safetyCauses = new Dictionary<string, int>();
         int sentTotal = 0;
         int skippedTotal = 0;
         int goodVotes = 0;
@@ -206,6 +238,11 @@ public class WeeklyTuneUp
             if (ev.Type == "sent")
             {
                 sentTotal++;
+                if (EventLog.ReadStr(ev.Data, "foundVia").Equals("safety", StringComparison.OrdinalIgnoreCase))
+                {
+                    string cause = ClassifySafetyMiss(ev.Data);
+                    safetyCauses[cause] = safetyCauses.GetValueOrDefault(cause) + 1;
+                }
                 string src = EventLog.ReadStr(ev.Data, "source");
                 if (src == "") src = "Marktplaats";
                 sentBySource[src] = sentBySource.GetValueOrDefault(src, 0) + 1;
@@ -291,6 +328,13 @@ public class WeeklyTuneUp
                 return $"{kv.Key} {med:0.0}m";
             }));
             sb.AppendLine($"⚡ <b>Median speed:</b> {Encode(speedLine)}");
+        }
+
+        if (safetyCauses.Count > 0)
+        {
+            sb.AppendLine("🔎 <b>Safety misses by cause</b> (7d)");
+            sb.AppendLine(Encode(string.Join(" · ", safetyCauses.OrderByDescending(x => x.Value)
+                .Select(x => $"{x.Key} {x.Value}"))));
         }
 
         if (delaysByPath.Count > 0)

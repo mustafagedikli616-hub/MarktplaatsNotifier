@@ -1945,7 +1945,8 @@ public static class Filters
         for (int i = 0; i < rawWords.Length; i++)
         {
             allHasDigit[i] = HasAnyDigit(rawWords[i]);
-            if (!TitleIgnoredFaultWords.Contains(rawWords[i]))
+            // "zonder SSD" is fault wording, but "SSD" alone is a product search.
+            if (!TitleIgnoredFaultWords.Contains(rawWords[i]) || (rawWords.Length == 1 && rawWords[i] == "ssd"))
             {
                 core.Add(rawWords[i]);
             }
@@ -2000,38 +2001,146 @@ public static class Filters
         return q.CoreWords.Length < q.AllWords.Length;
     }
 
-    // Light title check for Marktplaats: every non-fault word in the search query must appear in the title.
-    public static bool MatchesTitle(string searchText, string title)
+    public static bool MatchesTitle(string searchText, string title) =>
+        MatchCoreWords(searchText, title, null, out _);
+
+    public static bool MatchesListing(string searchText, Listing ad) =>
+        MatchesListing(searchText, ad, out _);
+
+    public static bool MatchesListing(string searchText, Listing ad, out string matchedVia) =>
+        MatchCoreWords(searchText, ad.Title, ad, out matchedVia);
+
+    // Only a truncated trailing token may be cut short. Never infer a model number
+    // from a prefix (e.g. 3070 must not turn a 307 into a match).
+    private static bool IsCutWord(string token, string word) =>
+        token.Length >= 4 && token.Length < word.Length && !HasAnyDigit(word) &&
+        word.StartsWith(token, StringComparison.Ordinal);
+
+    // Reject description mentions that clearly talk about upgrading to, replacing with, or comparing against
+    // another product in the same sentence (e.g. "wegens overstap naar OLED monitor", "vervangen door een SSD").
+    private static readonly Regex DescriptionNonSubjectContextRegex = new Regex(
+        @"\b(?:upgrade(?:d|n)?|ge[uü]pgrade(?:d)?|overstap(?:t|pen)?|overgestapt|vervangen\s+(?:door|met|voor)|aanschaf\s+van|niet\s+geschikt\s+voor|compatibel\s+met)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly char[] SentenceBoundaryChars = { '.', '!', '?', '\n', '\r', ';' };
+
+    private static readonly string[] SsdTitleEvidenceTokens =
     {
+        "nvme", "m2", "sata", "msata", "solid", "opslag", "schijf", "schijven"
+    };
+
+    private static bool DescriptionMentionsWordAsSubject(Listing ad, string word)
+    {
+        if (string.IsNullOrWhiteSpace(ad.Description)) return false;
+        string[] descWords = ad.GetDescriptionTokens(WordSeparators).Words;
+        if (descWords.Length == 0) return false;
+
+        bool matchedToken = false;
+        for (int i = 0; i < descWords.Length; i++)
+        {
+            string token = descWords[i];
+            // Only the final description token may be cut short by a snippet truncation;
+            // never match interior 4-char words like "onder" -> "onderdelen" or "video" -> "videokaart".
+            bool isMatch = token.StartsWith(word, StringComparison.Ordinal) ||
+                           (i == descWords.Length - 1 && IsCutWord(token, word));
+            if (!isMatch) continue;
+
+            matchedToken = true;
+            break;
+        }
+
+        if (!matchedToken) return false;
+
+        string descLower = ad.Description.ToLowerInvariant();
+        string probe = descWords[^1];
+        int pos = descLower.IndexOf(word, StringComparison.Ordinal);
+        if (pos < 0 && IsCutWord(probe, word))
+        {
+            pos = descLower.LastIndexOf(probe, StringComparison.Ordinal);
+        }
+        if (pos > 0)
+        {
+            int start = Math.Max(0, pos - 36);
+            string before = descLower.Substring(start, pos - start);
+            int sentenceBreak = before.LastIndexOfAny(SentenceBoundaryChars);
+            if (sentenceBreak >= 0)
+            {
+                before = before.Substring(sentenceBreak + 1);
+            }
+            if (DescriptionNonSubjectContextRegex.IsMatch(before))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool SuppliesMissingWord(Listing ad, string word, bool hasDigit, out bool fromTitleCut)
+    {
+        fromTitleCut = false;
+        string[] title = ad.GetTitleTokens(WordSeparators).Words;
+        if (title.Length > 0 && IsCutWord(title[^1], word))
+        {
+            fromTitleCut = true;
+            return true;
+        }
+
+        // Model numbers / digit tokens (e.g. 3070, 4070, 13600k, 5490) must appear in the title
+        // so an unrelated item saying "upgrade naar RTX 3070" never matches.
+        if (hasDigit)
+        {
+            return false;
+        }
+
+        return DescriptionMentionsWordAsSubject(ad, word);
+    }
+
+    private static bool HasSingleWordTitleEvidence(string coreWord, string[] titleWords, string squashedTitle)
+    {
+        if (coreWord.Equals("ssd", StringComparison.OrdinalIgnoreCase))
+        {
+            return squashedTitle.Contains("m2", StringComparison.Ordinal) ||
+                   titleWords.Any(tw => SsdTitleEvidenceTokens.Any(ev => tw.StartsWith(ev, StringComparison.Ordinal)));
+        }
+
+        return false;
+    }
+
+    private static bool MatchCoreWords(string searchText, string title, Listing? ad, out string matchedVia)
+    {
+        matchedVia = "title";
         CachedQueryTokens q = GetCachedQuery(searchText);
         if (q.CoreWords.Length == 0)
         {
             return true;
         }
 
-        string[] titleWords = title.ToLowerInvariant().Split(WordSeparators, StringSplitOptions.RemoveEmptyEntries);
-        string squashedTitle = string.Concat(titleWords);
+        var (titleWords, squashedTitle) = ad != null
+            ? ad.GetTitleTokens(WordSeparators)
+            : Listing.SplitTokens(title, WordSeparators);
 
+        int matchedInTitle = 0;
         for (int wi = 0; wi < q.CoreWords.Length; wi++)
         {
             string word = q.CoreWords[wi];
-            bool found = false;
+            bool foundInTitle = false;
             foreach (string tw in titleWords)
             {
                 if (tw.StartsWith(word, StringComparison.Ordinal) ||
                     (HasAnyDigit(tw) && tw.Contains(word, StringComparison.Ordinal)))
                 {
-                    found = true;
+                    foundInTitle = true;
                     break;
                 }
             }
 
-            if (!found && (word.Length >= 5 || q.CoreWordsHasDigit[wi]) && squashedTitle.Contains(word, StringComparison.Ordinal))
+            if (!foundInTitle && (word.Length >= 5 || q.CoreWordsHasDigit[wi]) && squashedTitle.Contains(word, StringComparison.Ordinal))
             {
-                found = true;
+                foundInTitle = true;
             }
 
-            if (!found && q.CoreBuiltInSquashedAliases[wi].Length > 0)
+            if (!foundInTitle && q.CoreBuiltInSquashedAliases[wi].Length > 0)
             {
                 foreach (string alias in q.CoreBuiltInSquashedAliases[wi])
                 {
@@ -2040,13 +2149,13 @@ public static class Filters
                         ? titleWords.Any(tw => tw.Equals(alias, StringComparison.Ordinal))
                         : squashedTitle.Contains(alias, StringComparison.Ordinal))
                     {
-                        found = true;
+                        foundInTitle = true;
                         break;
                     }
                 }
             }
 
-            if (!found)
+            if (!foundInTitle)
             {
                 List<string>? customAliases = null;
                 lock (AliasLock)
@@ -2070,17 +2179,50 @@ public static class Filters
                             ? titleWords.Any(tw => tw.Equals(squashedAlias, StringComparison.Ordinal))
                             : squashedTitle.Contains(squashedAlias, StringComparison.Ordinal))
                         {
-                            found = true;
+                            foundInTitle = true;
                             break;
                         }
                     }
                 }
             }
 
+            bool found = foundInTitle;
+            if (foundInTitle)
+            {
+                matchedInTitle++;
+            }
+            else
+            {
+                bool fromTitleCut = false;
+                if (ad != null)
+                {
+                    found = SuppliesMissingWord(ad, word, q.CoreWordsHasDigit[wi], out fromTitleCut);
+                }
+                else if (titleWords.Length > 0 && IsCutWord(titleWords[^1], word))
+                {
+                    found = true;
+                    fromTitleCut = true;
+                }
+
+                if (found)
+                {
+                    if (fromTitleCut) matchedInTitle++;
+                    matchedVia = "title+desc";
+                }
+            }
             if (!found)
             {
+                matchedVia = "";
                 return false;
             }
+        }
+
+        // Prevent pure description-only matches when ZERO core words (and no close title cue) appeared in the title.
+        if (matchedInTitle == 0 &&
+            !(q.CoreWords.Length == 1 && HasSingleWordTitleEvidence(q.CoreWords[0], titleWords, squashedTitle)))
+        {
+            matchedVia = "";
+            return false;
         }
 
         return true;
@@ -2088,7 +2230,7 @@ public static class Filters
 
     private static readonly char[] WordSeparators =
     {
-        ' ', '.', ',', '!', '?', '\n', '\r', '(', ')', '/', '-', ':', ';', '"', '\'', '+', '&'
+        ' ', '.', '…', ',', '!', '?', '\n', '\r', '(', ')', '/', '-', ':', ';', '"', '\'', '+', '&'
     };
 
     // Matches a search query locally against a listing (used for Category Firehose, eBay.de & Tweakers V&A).
@@ -2146,6 +2288,11 @@ public static class Filters
                 }
             }
 
+            if (!found && searchWord.Length > 4 && !q.AllWordsHasDigit[i] &&
+                ad.Source.Equals("Marktplaats", StringComparison.OrdinalIgnoreCase))
+            {
+                found = SuppliesMissingWord(ad, searchWord, false, out _);
+            }
             if (!found)
             {
                 return false;

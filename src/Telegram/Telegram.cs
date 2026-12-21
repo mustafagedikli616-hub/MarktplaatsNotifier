@@ -586,6 +586,14 @@ public class Telegram : IAlertNotifier, ICommandTransport
 
         sb.Append($"<b>{Encode(ad.Title)}</b>\n");
 
+        if (HardwareLot.Detect(ad.Title, ad.Description) is { } lot)
+        {
+            string lotNotice = lot.Notice(ad, dutch);
+            string formattedLot = lotNotice.StartsWith("📦 ", StringComparison.Ordinal)
+                ? $"📦 {Encode(lotNotice.Substring("📦 ".Length))}"
+                : Encode(lotNotice);
+            sb.Append(formattedLot).Append('\n');
+        }
         if (!string.IsNullOrEmpty(ad.SafetyOldPostNote))
         {
             string oldNote = ad.SafetyOldPostNote.StartsWith("🔁 ", StringComparison.Ordinal)

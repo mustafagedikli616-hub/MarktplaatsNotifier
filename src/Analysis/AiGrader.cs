@@ -1202,6 +1202,9 @@ public class AiGrader
             "Also inspect the text AND attached photos for damage (cracked LCD panels, vertical lines, ink bleed, water damage, bent pins, degraded battery <80%, missing parts).\n" +
             "Ground your resale estimate and verdict in the observed Dutch typical market price, formula maxBuy, shipping, and repair reserve below (do not invent inflated retail prices, and do not say BUY if asking price exceeds formula maxBuy).\n" +
             underBudgetInstruction +
+            (HardwareLot.Detect(ad.Title, ad.Description) is { } lot
+                ? $"{lot.Notice(ad, false)}. Assess each identifiable unit separately. Never compare a lot total with one unit or multiply a guessed single-unit value. If quantity, condition or total cost is unclear, flag it and use MAYBE instead of BUY.\n"
+                : "") +
             auctionInstruction +
             stockInstruction +
             carInstruction +

@@ -284,6 +284,10 @@ public sealed class DiscordWebhookNotifier : IAlertNotifier
                 : $"🚨 **{alert}** 🚨\n");
         }
 
+        if (HardwareLot.Detect(ad.Title, ad.Description) is { } lot)
+        {
+            sb.AppendLine(lot.Notice(ad, dutch));
+        }
         if (!string.IsNullOrEmpty(ad.SafetyOldPostNote))
         {
             sb.Append($"**{ad.SafetyOldPostNote}**\n");

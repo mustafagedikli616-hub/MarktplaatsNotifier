@@ -4953,6 +4953,7 @@ try
         oldTagTg.Contains("🔁 ouder bericht (3 dagen)") &&
         oldTagDisc.Contains("🔁 ouder bericht (3 dagen)"));
 
+    await AlertRegressionTests.Run(simDir, tuUser, Check);
     Console.WriteLine($"\n=== RESULT: {passed} passed, {failed} failed ===");
     Environment.Exit(failed == 0 ? 0 : 1);
 }

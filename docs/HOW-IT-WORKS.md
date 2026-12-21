@@ -35,6 +35,18 @@ Main loop (Program.cs):
 
 ---
 
+## Matching, delivery and the weekly report
+
+For Marktplaats, a missing search word can come from the description or a cut-off final title word. A shortened word needs at least four characters. Model numbers require a full match. The event field `matchedVia` records `title+desc` for these matches. Existing skip-word checks still run.
+
+Computer and SSD lots stay out of single-item price comparisons. When the number of items is clear, fixed-price alerts show the cost per unit assuming a single total. A stated per-piece price disables that calculation. The configured spending limit still applies.
+
+Searches and required checks take priority over optional requests. A waiting background request gets a turn after two foreground requests. The same policy prioritizes new Telegram alerts over queued edits. The normal pacing and backoff still apply.
+
+If no channel accepts an alert, the bot retries after successive delays of 5, 20, 60, 180 and 300 seconds. It keeps up to 256 failures per user across restarts. Pending alerts expire after 15 minutes or at auction close. Delivery on any channel stops retries. If a service accepts a message but loses its response, a retry can produce a duplicate. Use `/status` to see outstanding retries.
+
+The weekly report groups safety hits by evidence. An earlier feed price or the original old-ID decision is stronger evidence than timing. Possible overflow and race labels are estimates. The ID store covers 48 hours, so an unseen ID may have aged out. Missing data stays unclassified.
+
 ## The files
 
 | File | What it does |
@@ -78,7 +90,7 @@ Main loop (Program.cs):
 
 ---
 
-## Data files (all gitignored except `searches.txt`)
+## Local data files
 
 - `secrets.txt` — bot token, owner chat ID, postcode, pickup km (4 lines).
 - `ai_key.txt` — optional AI API key (never included in `/backup`).
@@ -86,6 +98,7 @@ Main loop (Program.cs):
 - `hints.txt` — repair hint rules (auto-created on first run).
 - `seen.txt` — listing IDs already sent (trimmed to 50,000 on startup).
 - `history.txt` — 30-day listing history.
+- `pending_alerts.json` — failed deliveries for this user, removed once the queue empties.
 - `settings.json`, `blocklist.json`, `watchlist.json`, `flips.json`, `stats.json` — saved bot state.
 - `users/<chatId>/` — same files per invited user in multi-user mode.
 

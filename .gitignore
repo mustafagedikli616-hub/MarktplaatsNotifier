@@ -48,3 +48,6 @@ events/
 # Backups
 *.bak
 *.bak2
+
+pending_alerts.json
+pending_alerts.json.tmp

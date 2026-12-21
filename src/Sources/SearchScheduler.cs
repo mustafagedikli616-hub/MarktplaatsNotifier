@@ -978,7 +978,8 @@ public class SearchScheduler
     // so #hi rules never miss cheaper ads below the floor.
     public static int GetEffectiveBucketMinPriceEuros(
         FirehoseBucket bucket,
-        IReadOnlySet<string>? healthyFeedKeys)
+        IReadOnlySet<string>? healthyFeedKeys,
+        int? lowApiCapEuros = null)
     {
         if (!bucket.IsHighBand)
         {
@@ -986,9 +987,12 @@ public class SearchScheduler
         }
 
         string lowFeedKey = $"{bucket.L1Category}/{bucket.L2SubCategory}";
-        return healthyFeedKeys != null && healthyFeedKeys.Contains(lowFeedKey)
-            ? bucket.MinRulePriceEuros
-            : 0;
+        if (healthyFeedKeys == null || !healthyFeedKeys.Contains(lowFeedKey)) return 0;
+        // A healthy low bucket can have an actual API cap below the planned
+        // split. Start the high request at that cap to keep the ranges contiguous.
+        return lowApiCapEuros is >= 0
+            ? Math.Min(bucket.MinRulePriceEuros, lowApiCapEuros.Value)
+            : bucket.MinRulePriceEuros;
     }
 
     // Single source of truth for healthy (non-blind) firehose buckets including each bucket's price-band cap.
@@ -1299,7 +1303,7 @@ public class SearchScheduler
 
                 if (useStore && !string.IsNullOrEmpty(ad.Id))
                 {
-                    processedIds!.MarkProcessed(scopeKey, ad.Id, utcNow, ad.Price);
+                    processedIds!.MarkProcessed(scopeKey, ad.Id, utcNow, ad.Price, isOld);
                 }
 
                 await onNormalAdAsync(ad, pageNumber, isOld);
@@ -2064,7 +2068,7 @@ public class SearchScheduler
             }
 
             bool matches = isMarktplaats
-                ? Filters.MatchesTitle(r.Query, ad.Title)
+                ? Filters.MatchesListing(r.Query, ad)
                 : Filters.MatchesSearch(r.Query, ad);
             if (!matches)
             {
@@ -2103,7 +2107,8 @@ public class SearchScheduler
         double? FirehoseSeenPrice,
         int BucketCapEuros,
         double? LastOverflowMinAgo,
-        double? HoursSincePosted);
+        double? HoursSincePosted,
+        bool? InitiallyOld = null);
 
     public static SafetyMissDiagnostics BuildSafetyMissDiagnostics(
         Listing ad,
@@ -2128,6 +2133,7 @@ public class SearchScheduler
 
         bool firehoseSeen = false;
         double? firehoseSeenPrice = null;
+        bool? initiallyOld = null;
         if (processedIds != null && !string.IsNullOrEmpty(ad.Id))
         {
             if (!string.IsNullOrWhiteSpace(bucketKey) &&
@@ -2135,12 +2141,14 @@ public class SearchScheduler
             {
                 firehoseSeen = true;
                 firehoseSeenPrice = seenP > 0 ? seenP : null;
+                initiallyOld = processedIds.InitiallyOld($"cat:{bucketKey}", ad.Id);
             }
             else if (!string.IsNullOrWhiteSpace(fallbackLowBucketKey) &&
                      processedIds.TryGetSeenInfo($"cat:{fallbackLowBucketKey}", ad.Id, out _, out double lowSeenP, utcNow))
             {
                 firehoseSeen = true;
                 firehoseSeenPrice = lowSeenP > 0 ? lowSeenP : null;
+                initiallyOld = processedIds.InitiallyOld($"cat:{fallbackLowBucketKey}", ad.Id);
             }
         }
 
@@ -2167,8 +2175,15 @@ public class SearchScheduler
             FirehoseSeenPrice: firehoseSeenPrice,
             BucketCapEuros: normalizedCap,
             LastOverflowMinAgo: lastOverflowMinAgo,
-            HoursSincePosted: hoursSincePosted);
+            HoursSincePosted: hoursSincePosted,
+            InitiallyOld: initiallyOld);
     }
+
+    public static bool HasObservedSafetyDrop(Listing ad, SafetyMissDiagnostics diagnostics, int maxPrice) =>
+        diagnostics.FirehoseSeen && diagnostics.FirehoseSeenPrice is double previous &&
+        ad.OldPrice <= 0 && maxPrice > 0 && previous > maxPrice &&
+        ad.Price > 0 && ad.Price <= maxPrice && ad.Price <= previous * 0.90 &&
+        ad.PriceType is "FIXED_PRICE" or "FIXED" && !ad.IsAuction;
 
     // Builds the EventLog "sent" payload. Only adds safety-miss diagnostic fields when safetyDiag is non-null
     // (i.e. foundVia == "safety"); feed, catch-up, keyword, eBay, and Vinted events keep their standard schema.
@@ -2189,6 +2204,7 @@ public class SearchScheduler
             ["id"] = ad.Id,
             ["source"] = ad.Source,
             ["foundVia"] = foundVia,
+            ["matchedVia"] = ad.MatchedVia,
             ["search"] = rule.Query,
             ["searchKey"] = rule.Key,
             ["title"] = ad.Title,
@@ -2211,7 +2227,9 @@ public class SearchScheduler
         {
             data["idVsWatermark"] = safetyDiag.IdVsWatermark;
             data["firehoseSeen"] = safetyDiag.FirehoseSeen;
+            data["firehoseInitiallyOld"] = safetyDiag.InitiallyOld;
             data["firehoseSeenPrice"] = safetyDiag.FirehoseSeenPrice;
+            if (ad.OldPrice > 0) data["oldPrice"] = ad.OldPrice;
             data["bucketCapEuros"] = safetyDiag.BucketCapEuros;
             data["lastOverflowMinAgo"] = safetyDiag.LastOverflowMinAgo;
             data["hoursSincePosted"] = safetyDiag.HoursSincePosted;

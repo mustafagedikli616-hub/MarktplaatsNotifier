@@ -7,6 +7,8 @@ publish/
 data/
 secrets.txt
 seen.txt
+pending_alerts.json
+pending_alerts.json.tmp
 history.txt
 hints.txt
 settings.json

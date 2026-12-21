@@ -79,7 +79,11 @@ public class SoldTracker
                     {
                         if (!string.IsNullOrWhiteSpace(rec.Id) && rec.SoldAt >= cutoff)
                         {
-                            if (string.IsNullOrEmpty(rec.VariantKey) && !string.IsNullOrEmpty(rec.Title))
+                            if (HardwareLot.Detect(rec.Title) is { } lot)
+                            {
+                                rec.VariantKey = lot.Variant.Key;
+                            }
+                            else if (string.IsNullOrEmpty(rec.VariantKey) && !string.IsNullOrEmpty(rec.Title))
                             {
                                 string baseQ = rec.SearchKey.Contains('|')
                                     ? rec.SearchKey.Substring(0, rec.SearchKey.IndexOf('|'))
@@ -364,6 +368,7 @@ public class SoldTracker
             List<double> prices = new List<double>();
             foreach (SoldRecord rec in soldRecords.Values)
             {
+                if (HardwareLot.IsLotKey(rec.VariantKey)) continue;
                 if (rec.SoldAt < cutoff || rec.Price < 15)
                 {
                     continue;
@@ -433,6 +438,7 @@ public class SoldTracker
         {
             foreach (SoldRecord rec in soldRecords.Values)
             {
+                if (HardwareLot.IsLotKey(rec.VariantKey)) continue;
                 if (rec.SoldAt < cutoff || rec.Price < 15)
                 {
                     continue;
@@ -518,6 +524,7 @@ public class SoldTracker
         {
             foreach (SoldRecord rec in soldRecords.Values)
             {
+                if (HardwareLot.IsLotKey(rec.VariantKey)) continue;
                 if (rec.SoldAt < cutoff || rec.MinutesOnline <= 0 || rec.MinutesOnline > 60)
                 {
                     continue;

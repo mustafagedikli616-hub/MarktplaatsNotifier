@@ -343,7 +343,7 @@ void PauseDetailsFor(TimeSpan duration)
 {
     Interlocked.Exchange(ref skipDetailsUntilUtcTicks, DateTime.UtcNow.Add(duration).Ticks);
 }
-ConcurrentDictionary<string, SemaphoreSlim> tgSendGates = new ConcurrentDictionary<string, SemaphoreSlim>(StringComparer.Ordinal);
+ConcurrentDictionary<string, RequestGate> tgSendGates = new(StringComparer.Ordinal);
 ConcurrentDictionary<string, DateTime> lastTgSendUtc = new ConcurrentDictionary<string, DateTime>(StringComparer.Ordinal);
 DateTime lastWatchFetchUtc = DateTime.MinValue;
 DateTime lastUncappedSurveyUtc = DateTime.MinValue;
@@ -447,6 +447,8 @@ string BuildStatusText(UserSession user)
     string ebayStatus = ebaySource.IsConfigured && user.Settings.EnableEbay
         ? $"\n{ebaySource.FormatStatusSummary(user.Settings)}"
         : "";
+    int pendingDeliveries = user.AlertRetries.Count;
+    string retryNote = pendingDeliveries > 0 ? $"\n📬 Awaiting delivery retry · {pendingDeliveries}" : "";
     string pauseNote = DateTime.Now < limiter.PausedUntil
         ? $"\n🛑 Cooling down until {limiter.PausedUntil:HH:mm}"
         : "";
@@ -515,6 +517,7 @@ string BuildStatusText(UserSession user)
         alertAgeLine +
         pathAgeLine +
         feedHealthLine +
+        retryNote +
         pauseNote +
         channelsStatus +
         budgetStatus +
@@ -649,7 +652,7 @@ async Task<string> CheckSearchNow(UserSession user, SearchRule rule)
                 continue;
             }
 
-            if (!Filters.MatchesTitle(rule.Query, ad.Title))
+            if (!Filters.MatchesListing(rule.Query, ad))
             {
                 continue;
             }
@@ -1570,7 +1573,7 @@ async Task<(List<Listing> Ads, bool SkippedDueToPause)> FetchListingsWithStatus(
         }
 
         // Single Marktplaats lane: firehose, searches, surveys, watchlist, and detail pages never overlap
-        using (await limiter.AcquireSingleLaneAsync(domainThrottler.GetDelayMs("Marktplaats")))
+        using (await limiter.AcquireSingleLaneAsync(domainThrottler.GetDelayMs("Marktplaats"), optional: requestKind == "survey"))
         {
             if (DateTime.Now < limiter.PausedUntil)
             {
@@ -1823,7 +1826,7 @@ static string ExtractDescriptionHtml(string html)
     return "";
 }
 
-async Task<(bool Fetched, bool NotFound, bool Reserved)> AddPageDetails(Listing ad, bool alsoParseTitleAndPrice = false)
+async Task<(bool Fetched, bool NotFound, bool Reserved)> AddPageDetails(Listing ad, bool alsoParseTitleAndPrice = false, bool optional = false)
 {
     if (!alsoParseTitleAndPrice && ad.PageDetailsLoaded)
     {
@@ -1841,7 +1844,7 @@ async Task<(bool Fetched, bool NotFound, bool Reserved)> AddPageDetails(Listing 
         Uri? finalUri;
 
         // Share the exact same single Marktplaats lane as firehose & keyword searches
-        using (await limiter.AcquireSingleLaneAsync(domainThrottler.GetDelayMs("Marktplaats")))
+        using (await limiter.AcquireSingleLaneAsync(domainThrottler.GetDelayMs("Marktplaats"), optional: optional))
         {
             if (!alsoParseTitleAndPrice && ad.PageDetailsLoaded)
             {
@@ -2136,7 +2139,7 @@ async Task CheckNextWatchedListing()
         double prevHighestBid = item.HighestBid;
 
         Listing probe = new Listing { Id = itemId, Title = prevTitle, Link = prevLink };
-        var (fetched, notFound, reserved) = await AddPageDetails(probe, alsoParseTitleAndPrice: true);
+        var (fetched, notFound, reserved) = await AddPageDetails(probe, alsoParseTitleAndPrice: true, optional: true);
 
         if (!user.Watchlist.Contains(itemId))
         {
@@ -2311,12 +2314,30 @@ async Task CheckNextWatchedListing()
     }
 }
 
+async Task<ImageAnalysis?> AnalyzeThumbnailAsync(string url)
+{
+    try
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        using var response = await browserOtherClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+        if (!response.IsSuccessStatusCode || response.Content.Headers.ContentLength > 1024 * 1024) return null;
+        await response.Content.LoadIntoBufferAsync(1024 * 1024, timeout.Token);
+        byte[] bytes = await response.Content.ReadAsByteArrayAsync(timeout.Token);
+        if (bytes.Length > 0) return ImageHasher.Analyze(bytes);
+    }
+    catch (Exception)
+    {
+        // Missing thumbnails must never block a text notification.
+    }
+    return null;
+}
+
 async Task<bool> TrySend(
     UserSession user,
     Listing ad,
     string search,
     string forcedAlert = "",
-    List<(string SearchKey, string Query, string Reason, string Category, string? LogLine, double Typical, double Saving)>? deferredSkips = null)
+    List<(string SearchKey, string Query, string Reason, string Category, string? LogLine, double Typical, double Saving, string MatchedVia)>? deferredSkips = null)
 {
     if (!user.SearchList.TryGetRule(search, out SearchRule? rule) || rule == null)
     {
@@ -2390,7 +2411,7 @@ async Task<bool> TrySend(
         double skipSaving = skipTypical > 0 && skipAsk > 0 ? Math.Round(skipTypical - skipAsk, 2) : 0;
         if (deferredSkips != null)
         {
-            deferredSkips.Add((rule.Key, rule.Query, reason, category, logLine, skipTypical, skipSaving));
+            deferredSkips.Add((rule.Key, rule.Query, reason, category, logLine, skipTypical, skipSaving, ad.MatchedVia));
             return false;
         }
         if (!string.IsNullOrEmpty(logLine))
@@ -2413,13 +2434,18 @@ async Task<bool> TrySend(
             category = ad.CategoryId,
             typical = skipTypical,
             saving = skipSaving,
+            matchedVia = ad.MatchedVia,
             reason
         });
         return false;
     }
 
     bool isMarktplaats = ad.Source.Equals("Marktplaats", StringComparison.OrdinalIgnoreCase);
+    Task<ImageAnalysis?>? thumbnail = null;
     string[] globalSkip = user.Blocklist.GetGlobalSkipWordsArray();
+    string via = "search";
+    bool coreMatch = !isMarktplaats || Filters.MatchesListing(rule.Query, ad, out via);
+    ad.MatchedVia = via;
 
     // Cross-search dedupe by ad ID: never send the same ad twice unless it's a >=10% price drop
     if (forcedAlert != "PRICE DROP" && user.HasSeen(ad.Id))
@@ -2448,7 +2474,7 @@ async Task<bool> TrySend(
 
     if (isMarktplaats)
     {
-        if (!Filters.MatchesTitle(rule.Query, ad.Title))
+        if (!coreMatch)
         {
             // Log listings in the right category under max that failed ONLY on title words so Sunday tune-up can suggest aliases
             if (ad.Price > 0 && ad.Price <= effectiveMax &&
@@ -2712,7 +2738,13 @@ async Task<bool> TrySend(
             {
                 return Skip($"Over max price ({Listing.FormatEuro(ad.Price)} > €{effectiveMax})", "price");
             }
-            var (_, pageNotFound, pageReserved) = await AddPageDetails(ad);
+            // The thumbnail comes from the image host. Overlap its timeout with
+            // the existing detail wait and still check the hash before delivery.
+            if (rule.Urgent && ad.Photo != "" && ad.PhotoHash == "")
+                thumbnail = AnalyzeThumbnailAsync(ad.Photo);
+            bool optionalDetail = !rule.Urgent && (isSpeculativeBonusCheck ||
+                !SellerInfoCache.NeedsDetailFetch(ad, rule, sellerCached: true, isSpeculativeBonusCheck: false));
+            var (_, pageNotFound, pageReserved) = await AddPageDetails(ad, optional: optionalDetail);
             if (pageNotFound)
             {
                 return Skip("Listing already sold/removed", "other");
@@ -2881,7 +2913,7 @@ async Task<bool> TrySend(
             user.History.UpdateVariant(ad.Id, adVariant);
         }
         bool unknownLaptopVariant = isWindowsLaptop && (adVariant == null || VariantClassifier.IsAmbiguousKey(adVariant.Key));
-        if (!unknownLaptopVariant)
+        if (!unknownLaptopVariant && adVariant?.Family != "lot")
         {
             string adCondBand = VariantClassifier.ClassifyConditionBand(ad.Condition, ad.Title, ad.Description);
             List<double> soldPrices = user.SoldTracker.GetRecentSoldPrices(
@@ -2950,31 +2982,15 @@ async Task<bool> TrySend(
     ad.ScamWarning = Filters.FindScamSigns(ad);
     ad.RedFlagLine = Filters.GetRedFlagChecklist(ad, rule, user.Settings.IsDutch);
 
-    // Compute perceptual thumbnail hash (repost detection) + pure-white studio stock-photo check (3s cap so a hung image host never delays urgent alerts)
-    if (ad.Photo != "" && ad.PhotoHash == "")
+    if (ad.Photo != "" && ad.PhotoHash == "" &&
+        await (thumbnail ?? AnalyzeThumbnailAsync(ad.Photo)) is ImageAnalysis analysis)
     {
-        try
+        ad.PhotoHash = analysis.Hash;
+        user.History.SetPhotoHash(ad.Id, ad.PhotoHash);
+        if (!isRetailOutlet && analysis.LooksLikeStockPhoto)
         {
-            using CancellationTokenSource imgCts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-            using HttpResponseMessage imgResp = await browserOtherClient.GetAsync(ad.Photo, imgCts.Token);
-            if (imgResp.IsSuccessStatusCode)
-            {
-                byte[] imgBytes = await imgResp.Content.ReadAsByteArrayAsync(imgCts.Token);
-                if (imgBytes.Length > 0 && imgBytes.Length <= 1024 * 1024)
-                {
-                    ImageAnalysis imgAnalysis = ImageHasher.Analyze(imgBytes);
-                    ad.PhotoHash = imgAnalysis.Hash;
-                    user.History.SetPhotoHash(ad.Id, ad.PhotoHash);
-                    if (!isRetailOutlet && imgAnalysis.LooksLikeStockPhoto)
-                    {
-                        ad.IsStockPhoto = true;
-                        ad.StockPhotoWarning = imgAnalysis.StockReason;
-                    }
-                }
-            }
-        }
-        catch
-        {
+            ad.IsStockPhoto = true;
+            ad.StockPhotoWarning = analysis.StockReason;
         }
     }
 
@@ -3216,75 +3232,7 @@ async Task<bool> TrySend(
         }
     }
 
-    ad.SafetyOldPostNote = Filters.FormatSafetyOldPostNotice(ad);
-
-    bool night = Filters.IsNight(user.Settings);
-    bool isWatched = user.Watchlist.Contains(ad.Id);
-    AlertSendResult sendResult;
-    SemaphoreSlim userTgGate = tgSendGates.GetOrAdd(user.ChatId, _ => new SemaphoreSlim(1, 1));
-    await userTgGate.WaitAsync();
-    try
-    {
-        if (user.Channels.HasTelegram && lastTgSendUtc.TryGetValue(user.ChatId, out DateTime prevSendUtc))
-        {
-            double remainingMs = 1000.0 - (DateTime.UtcNow - prevSendUtc).TotalMilliseconds;
-            if (remainingMs > 10)
-            {
-                await Task.Delay((int)remainingMs);
-            }
-        }
-
-        sendResult = await user.Notifier.SendListingAlertAsync(
-            ad, night, alert, isWatched, user.Settings.IsDutch, aiPending: instantUrgentAi);
-        if (user.Channels.HasTelegram)
-        {
-            lastTgSendUtc[user.ChatId] = DateTime.UtcNow;
-        }
-    }
-    catch (Exception ex)
-    {
-        BotLog.Write($"Couldn't send '{ad.Title}' ({user.Name} / {user.Notifier.ChannelName}): {ex.Message}");
-        return false;
-    }
-    finally
-    {
-        userTgGate.Release();
-    }
-
-    if (!sendResult.AnySucceeded)
-    {
-        BotLog.Write($"Couldn't send '{ad.Title}' ({user.Name}): no active notification channel succeeded.");
-        return false;
-    }
-
-    long sentMessageId = sendResult.TelegramMessageId;
-
     string foundVia = !string.IsNullOrWhiteSpace(ad.FoundVia) ? ad.FoundVia : ad.Source;
-    double delayMin = ad.PostedAtUtc != DateTime.MinValue
-        ? Math.Round(Math.Max(0, (DateTime.UtcNow - ad.PostedAtUtc).TotalMinutes), 1)
-        : (ad.PostedAt != DateTime.MinValue
-            ? Math.Round(Math.Max(0, (DateTime.Now - ad.PostedAt).TotalMinutes), 1)
-            : -1);
-    // Measure alert age on genuine new listings only (price drops, bumped Dagtoppers, pushed-up old ads, and multi-day eBay auctions carry old PostedAt timestamps)
-    if (delayMin >= 0 && delayMin <= 1440 && forcedAlert != "PRICE DROP" && !ad.IsBumped && !ad.IsPushedUp && !ad.IsAuction)
-    {
-        user.Stats.RecordAlertSpeed(ad.Source, delayMin);
-        user.Stats.RecordPathSpeed(foundVia, delayMin);
-    }
-
-    user.MarkSeen(ad.Id);
-    user.RememberSentMessage(ad, sentMessageId);
-    if (long.TryParse(sendResult.DiscordMessageId, out long discSentMsgId) && discSentMsgId > 0)
-    {
-        user.RememberMessageAlias(ad, discSentMsgId);
-    }
-    if (ad.IsAuction && ad.AuctionEndsAtUtc > DateTime.UtcNow)
-    {
-        ebaySource.TrackAuctionReminder(user.ChatId, ad);
-    }
-    user.History.MarkPriceAlerted(ad.Id, ad.Price);
-    user.Digest.RecordSent(ad, alert, wasSilent: night && Telegram.ShouldSendSilently(ad, night, alert));
-    user.Feed.RecordSent(ad, alert);
     SearchScheduler.SafetyMissDiagnostics? safetyDiag = null;
     if (foundVia.Equals("safety", StringComparison.OrdinalIgnoreCase))
     {
@@ -3316,6 +3264,67 @@ async Task<bool> TrySend(
             fallbackLowBucketKey: lowSiblingKey);
     }
 
+    // A feed price can predate the first matching history entry. Display that
+    // confirmed reduction without re-alerting seen listings or changing sound policy.
+    if (safetyDiag != null && SearchScheduler.HasObservedSafetyDrop(ad, safetyDiag, effectiveMax))
+    {
+        ad.OldPrice = safetyDiag.FirehoseSeenPrice!.Value;
+    }
+    ad.SafetyOldPostNote = Filters.FormatSafetyOldPostNotice(ad);
+
+    bool night = Filters.IsNight(user.Settings);
+    bool isWatched = user.Watchlist.Contains(ad.Id);
+    AlertSendResult sendResult;
+    RequestGate userTgGate = tgSendGates.GetOrAdd(user.ChatId, _ => new RequestGate());
+    await userTgGate.WaitAsync(optional: false);
+    try
+    {
+        if (user.Channels.HasTelegram && lastTgSendUtc.TryGetValue(user.ChatId, out DateTime prevSendUtc))
+        {
+            double remainingMs = 1000.0 - (DateTime.UtcNow - prevSendUtc).TotalMilliseconds;
+            if (remainingMs > 10)
+            {
+                await Task.Delay((int)remainingMs);
+            }
+        }
+
+        sendResult = await user.AlertRetries.DeliverAsync(ad, rule.Key, forcedAlert,
+            () => user.Notifier.SendListingAlertAsync(
+                ad, night, alert, isWatched, user.Settings.IsDutch, aiPending: instantUrgentAi));
+    }
+    finally
+    {
+        if (user.Channels.HasTelegram) lastTgSendUtc[user.ChatId] = DateTime.UtcNow;
+        userTgGate.Release();
+    }
+
+    long sentMessageId = sendResult.TelegramMessageId;
+
+    double delayMin = ad.PostedAtUtc != DateTime.MinValue
+        ? Math.Round(Math.Max(0, (DateTime.UtcNow - ad.PostedAtUtc).TotalMinutes), 1)
+        : (ad.PostedAt != DateTime.MinValue
+            ? Math.Round(Math.Max(0, (DateTime.Now - ad.PostedAt).TotalMinutes), 1)
+            : -1);
+    // Measure alert age on genuine new listings only (price drops, bumped Dagtoppers, pushed-up old ads, and multi-day eBay auctions carry old PostedAt timestamps)
+    if (delayMin >= 0 && delayMin <= 1440 && forcedAlert != "PRICE DROP" && !ad.IsBumped && !ad.IsPushedUp && !ad.IsAuction)
+    {
+        user.Stats.RecordAlertSpeed(ad.Source, delayMin);
+        user.Stats.RecordPathSpeed(foundVia, delayMin);
+    }
+
+    user.MarkSeen(ad.Id);
+    user.RememberSentMessage(ad, sentMessageId);
+    if (long.TryParse(sendResult.DiscordMessageId, out long discSentMsgId) && discSentMsgId > 0)
+    {
+        user.RememberMessageAlias(ad, discSentMsgId);
+    }
+    if (ad.IsAuction && ad.AuctionEndsAtUtc > DateTime.UtcNow)
+    {
+        ebaySource.TrackAuctionReminder(user.ChatId, ad);
+    }
+    user.History.MarkPriceAlerted(ad.Id, ad.Price);
+    user.Digest.RecordSent(ad, alert, wasSilent: night && Telegram.ShouldSendSilently(ad, night, alert));
+    user.Feed.RecordSent(ad, alert);
     EventLog.Write("sent", SearchScheduler.BuildSentEventData(
         EventLog.HashUser(user.ChatId),
         ad,
@@ -3422,7 +3431,7 @@ async Task<bool> TrySend(
                     ad.AiLimitNote = bgLimitNote;
                 }
 
-                await userTgGate.WaitAsync();
+                await userTgGate.WaitAsync(optional: true);
                 try
                 {
                     if (user.Channels.HasTelegram && lastTgSendUtc.TryGetValue(user.ChatId, out DateTime prevEditUtc))
@@ -3506,7 +3515,7 @@ bool IsListingEligibleForRuleAlert(UserSession u, Listing ad, SearchRule rule)
         return false;
     }
 
-    if (!Filters.MatchesTitle(rule.Query, ad.Title))
+    if (!Filters.MatchesListing(rule.Query, ad))
     {
         return false;
     }
@@ -3612,9 +3621,9 @@ bool IsListingEligibleForRuleAlert(UserSession u, Listing ad, SearchRule rule)
 }
 
 // Bounded async alert pipeline so AI grading, thumbnail hashing, RDW lookups, Vinted country checks,
-// and Telegram delivery run in parallel (3 workers) without ever stalling Marktplaats or eBay polling.
-Channel<(UserSession User, Listing Ad, List<string> RuleKeys, string ForcedAlert, bool MarkDropCheckedOnSkip)> alertQueue =
-    Channel.CreateBounded<(UserSession, Listing, List<string>, string, bool)>(new BoundedChannelOptions(256)
+// and Telegram delivery run in parallel (3 workers). A full queue applies backpressure to polling.
+Channel<(UserSession User, Listing Ad, List<string> RuleKeys, string ForcedAlert, bool MarkDropCheckedOnSkip, PendingAlert? Retry)> alertQueue =
+    Channel.CreateBounded<(UserSession, Listing, List<string>, string, bool, PendingAlert?)>(new BoundedChannelOptions(256)
     {
         FullMode = BoundedChannelFullMode.Wait,
         SingleReader = false,
@@ -3628,7 +3637,8 @@ async ValueTask EnqueueAlert(
     List<string> ruleKeys,
     string forcedAlert = "",
     bool markDropCheckedOnSkip = false,
-    double oldPrice = 0)
+    double oldPrice = 0,
+    PendingAlert? retry = null)
 {
     if (ruleKeys.Count == 0)
     {
@@ -3653,11 +3663,43 @@ async ValueTask EnqueueAlert(
         {
             cloned.OldPrice = oldPrice;
         }
-        await alertQueue.Writer.WriteAsync((user, cloned, ruleKeys, forcedAlert, markDropCheckedOnSkip));
+        await alertQueue.Writer.WriteAsync((user, cloned, ruleKeys, forcedAlert, markDropCheckedOnSkip, retry));
     }
     catch
     {
         inFlightAlerts.TryRemove(flightKey, out _);
+    }
+}
+
+async Task RunDeliveryRetriesAsync()
+{
+    while (true)
+    {
+        await Task.Delay(TimeSpan.FromSeconds(1));
+        try
+        {
+            foreach (var u in userManager.AllUsers)
+            {
+                var due = u.AlertRetries.Due(DateTime.UtcNow);
+                if (due.Count == 0 || u.GetPauseState().IsPaused || !u.OnboardingComplete) continue;
+                foreach (var retry in due)
+                {
+                    if ((retry.ForcedAlert != "PRICE DROP" && u.HasSeen(retry.Ad.Id)) ||
+                        !u.SearchList.TryGetRule(retry.RuleKey, out _))
+                    {
+                        u.AlertRetries.Complete(retry.Ad.Id, retry);
+                        continue;
+                    }
+                    if (!u.HasRuleWarmupNeeded(retry.RuleKey))
+                        await EnqueueAlert(u, retry.Ad, [retry.RuleKey], retry.ForcedAlert,
+                            markDropCheckedOnSkip: retry.ForcedAlert == "PRICE DROP", retry: retry);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            BotLog.Write($"Delivery retry loop error: {ex.Message}");
+        }
     }
 }
 
@@ -3668,17 +3710,23 @@ async Task RunAlertWorkerAsync(int workerId)
         string flightKey = $"{item.User.ChatId}|{item.Ad.Id}";
         try
         {
+            if (item.Retry is { } retry && (!item.User.AlertRetries.IsCurrent(retry) ||
+                retry.ExpiresUtc <= DateTime.UtcNow || item.User.GetPauseState().IsPaused ||
+                !item.User.OnboardingComplete || item.User.HasRuleWarmupNeeded(retry.RuleKey) ||
+                !userManager.AllUsers.Contains(item.User)))
+                continue;
+
             // Multi-rule matching: expand across all matching rules in the user's search list
             // (ordered most-specific & accepting-price first, e.g. "macbook air m1; 450" before "macbook air; 250"),
             // and send the ad if ANY matching rule accepts it without polluting the skip feed.
-            List<string> candidateKeys = SearchScheduler.OrderCandidateRulesForListing(
+            List<string> candidateKeys = item.Retry != null ? item.RuleKeys : SearchScheduler.OrderCandidateRulesForListing(
                 item.Ad,
                 item.User.SearchList.GetRulesSnapshot(),
                 item.RuleKeys,
                 r => item.User.AutoPrices.GetEffectiveMaxPrice(r),
                 isRuleExcluded: key => item.User.HasRuleWarmupNeeded(key));
 
-            List<(string SearchKey, string Query, string Reason, string Category, string? LogLine, double Typical, double Saving)> deferredSkips = new();
+            List<(string SearchKey, string Query, string Reason, string Category, string? LogLine, double Typical, double Saving, string MatchedVia)> deferredSkips = new();
             bool anySent = false;
             Listing sharedAd = item.Ad;
 
@@ -3735,6 +3783,10 @@ async Task RunAlertWorkerAsync(int workerId)
                 }
             }
 
+            // Delivery exceptions bypass this point. A retry rejected by the
+            // current rules is terminal, even when the rules changed while queued.
+            if (item.Retry != null) item.User.AlertRetries.Complete(sharedAd.Id, item.Retry);
+
             // Only emit ONE deduped skip entry when ALL matching candidate rules rejected the listing
             if (!anySent && deferredSkips.Count > 0)
             {
@@ -3759,9 +3811,15 @@ async Task RunAlertWorkerAsync(int workerId)
                     category = sharedAd.CategoryId,
                     typical = primary.Typical,
                     saving = primary.Saving,
+                    matchedVia = primary.MatchedVia,
                     reason = primary.Reason
                 });
             }
+        }
+        catch (AlertDeliveryFailedException ex)
+        {
+            // Do not immediately resend via an overlapping rule or mark a price drop as checked.
+            BotLog.Write(ex.Message);
         }
         catch (Exception ex)
         {
@@ -3897,7 +3955,16 @@ async Task<bool> CheckCategoryFirehose()
         bool catchUpOverflowed = false;
         bool catchUpIncomplete = false;
 
-        int bucketMinEuros = SearchScheduler.GetEffectiveBucketMinPriceEuros(bucket, healthyFeedKeys);
+        int? lowApiCap = null;
+        if (bucket.IsHighBand)
+        {
+            string lowKey = $"{bucket.L1Category}/{bucket.L2SubCategory}";
+            var low = preparedBuckets.FirstOrDefault(p => p.Bucket.FeedKey.Equals(lowKey, StringComparison.OrdinalIgnoreCase));
+            if (low.Bucket != null)
+                lowApiCap = SearchScheduler.ComputeApiMaxPriceEuros(
+                    low.CatUsers.SelectMany(cu => cu.Rules.Select(r => (r, cu.User.AutoPrices.GetEffectiveMaxPrice(r)))));
+        }
+        int bucketMinEuros = SearchScheduler.GetEffectiveBucketMinPriceEuros(bucket, healthyFeedKeys, lowApiCap);
         int bucketMaxEuros = bucket.IsHighBand
             ? bucket.MaxRulePriceEuros
             : SearchScheduler.ComputeApiMaxPriceEuros(
@@ -3990,7 +4057,7 @@ async Task<bool> CheckCategoryFirehose()
 
                         bool matchesRule = Filters.MatchesSearch(rule.Query, ad) ||
                                            ((rule.Defect || !Filters.QueryHasFaultWords(rule.Query)) &&
-                                            Filters.MatchesTitle(rule.Query, ad.Title));
+                                            Filters.MatchesListing(rule.Query, ad));
                         if (!matchesRule)
                         {
                             continue;
@@ -4109,7 +4176,7 @@ async Task<bool> CheckCategoryFirehose()
                     allFetchedAds,
                     resolveSearchKey: item => catRules.FirstOrDefault(r =>
                         (r.SubCategory == 0 || item.CategoryId == 0 || item.CategoryId == r.SubCategory) &&
-                        (Filters.MatchesSearch(r.Query, item) || Filters.MatchesTitle(r.Query, item.Title)))?.Key ?? "",
+                        (Filters.MatchesSearch(r.Query, item) || Filters.MatchesListing(r.Query, item)))?.Key ?? "",
                     wasAlertedCheck: id => u.HasSeen(id),
                     uncapped: !bucketIsPriceCapped,
                     isEligibleForAlert: (item, matchedRuleKey) =>
@@ -4348,7 +4415,7 @@ async Task CheckDailyUncappedSurvey()
             if (ad.Price >= 15 &&
                 !Filters.IsNotForSale(ad.Title) &&
                 (targetRule.SubCategory == 0 || ad.CategoryId == 0 || ad.CategoryId == targetRule.SubCategory) &&
-                Filters.MatchesTitle(targetRule.Query, ad.Title))
+                Filters.MatchesListing(targetRule.Query, ad))
             {
                 targetUser.History.Remember(ad, targetRule.Key, uncapped: true);
             }
@@ -4878,7 +4945,7 @@ Task marktplaatsLoop = Task.Run(async () =>
                             ads,
                             item => sub.Rules.FirstOrDefault(r =>
                                 (r.SubCategory == 0 || item.CategoryId == 0 || item.CategoryId == r.SubCategory) &&
-                                (Filters.MatchesSearch(r.Query, item) || Filters.MatchesTitle(r.Query, item.Title)))?.Key ?? "",
+                                (Filters.MatchesSearch(r.Query, item) || Filters.MatchesListing(r.Query, item)))?.Key ?? "",
                             id => subUser.HasSeen(id),
                             uncapped: slotMaxEuros < 0,
                             isEligibleForAlert: (item, matchedKey) =>
@@ -4893,7 +4960,7 @@ Task marktplaatsLoop = Task.Run(async () =>
                             $"search:{singleKey}",
                             ads,
                             item => (singleRule.SubCategory == 0 || item.CategoryId == 0 || item.CategoryId == singleRule.SubCategory) &&
-                                    Filters.MatchesTitle(singleRule.Query, item.Title)
+                                    Filters.MatchesListing(singleRule.Query, item)
                                 ? singleKey
                                 : "",
                             id => subUser.HasSeen(id),
@@ -4963,7 +5030,7 @@ Task marktplaatsLoop = Task.Run(async () =>
                             bool eligibleForHistory = !ad.IsBumped &&
                                                       (rule.SubCategory == 0 || ad.CategoryId == 0 || ad.CategoryId == rule.SubCategory) &&
                                                       !Filters.IsNotForSale(ad.Title) &&
-                                                      Filters.MatchesTitle(rule.Query, ad.Title);
+                                                      Filters.MatchesListing(rule.Query, ad);
                             if (eligibleForHistory)
                             {
                                 double oldPrice = subUser.History.Remember(ad, rule.Key);
@@ -4997,7 +5064,7 @@ Task marktplaatsLoop = Task.Run(async () =>
 
                                 bool matchesMember = Filters.MatchesSearch(memberRule.Query, ad) ||
                                                      ((memberRule.Defect || !Filters.QueryHasFaultWords(memberRule.Query)) &&
-                                                      Filters.MatchesTitle(memberRule.Query, ad.Title));
+                                                      Filters.MatchesListing(memberRule.Query, ad));
                                 if (!matchesMember)
                                 {
                                     continue;
@@ -5159,4 +5226,4 @@ Task discordBotLoop = discordBotService != null
     : Task.CompletedTask;
 
 Task[] alertWorkers = Enumerable.Range(1, 3).Select(RunAlertWorkerAsync).ToArray();
-await Task.WhenAll(alertWorkers.Concat(new[] { telegramLoop, discordBotLoop, maintenanceLoop, ebayLoop, extraSourcesLoop, marktplaatsLoop }));
+await Task.WhenAll(alertWorkers.Concat(new[] { RunDeliveryRetriesAsync(), telegramLoop, discordBotLoop, maintenanceLoop, ebayLoop, extraSourcesLoop, marktplaatsLoop }));

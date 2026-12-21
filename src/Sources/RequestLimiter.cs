@@ -14,7 +14,7 @@ public class RequestLimiter
     private const int MinPostCompletionCooldownMs = 500;
 
     private readonly object statsLock = new object();
-    private readonly SemaphoreSlim singleLane = new SemaphoreSlim(1, 1);
+    private readonly RequestGate singleLane = new();
     private readonly Queue<DateTime> recentRequests = new Queue<DateTime>();
     private readonly Queue<(DateTime Utc, string Kind)> recentRequestsByKind = new Queue<(DateTime, string)>();
     private readonly Queue<DateTime> recentBonusChecks = new Queue<DateTime>();
@@ -184,9 +184,9 @@ public class RequestLimiter
     // Single Marktplaats request lane: acquires exclusive access (strictly 1 request in flight),
     // paces from when the previous request started (so HTTP latency doesn't silently eat ~80 req/hr),
     // and still keeps a short cooldown after completion if the previous request hung unusually long.
-    public async Task<IDisposable> AcquireSingleLaneAsync(int extraMinDelayMs = 0, CancellationToken ct = default)
+    public async Task<IDisposable> AcquireSingleLaneAsync(int extraMinDelayMs = 0, CancellationToken ct = default, bool optional = false)
     {
-        await singleLane.WaitAsync(ct);
+        await singleLane.WaitAsync(optional, ct);
         try
         {
             DateTime lastStart;

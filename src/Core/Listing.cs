@@ -56,6 +56,7 @@ public class Listing
     public bool SellerVerificationKnown { get; set; } = false;
     public bool SellerProfileCached { get; set; } = false;
     public int PhotoCount { get; set; } = 0;
+    public string MatchedVia { get; set; } = "";
     public string MatchedSearch { get; set; } = "";
     public string MatchedSearchKey { get; set; } = "";
     public string PriceType { get; set; } = "";
@@ -479,6 +480,33 @@ public class Listing
     // Cached tokenized Title+Description so matching 150 searches against 1 listing doesn't re-split 150 times
     private sealed record SearchTokenCache(string Title, string Desc, char[] Separators, string[] Words, string Squashed);
     private SearchTokenCache? tokenCache;
+    private SearchTokenCache? titleCache;
+    private SearchTokenCache? descriptionCache;
+
+    internal static (string[] Words, string Squashed) SplitTokens(string text, char[] separators)
+    {
+        string[] words = text.ToLowerInvariant().Split(separators, StringSplitOptions.RemoveEmptyEntries);
+        return (words, string.Concat(words));
+    }
+
+    private static (string[] Words, string Squashed) FieldTokens(
+        ref SearchTokenCache? field, string text, char[] separators)
+    {
+        SearchTokenCache? current = Volatile.Read(ref field);
+        if (current == null || !ReferenceEquals(current.Title, text) || !ReferenceEquals(current.Separators, separators))
+        {
+            var (words, squashed) = SplitTokens(text, separators);
+            current = new SearchTokenCache(text, "", separators, words, squashed);
+            Volatile.Write(ref field, current);
+        }
+        return (current.Words, current.Squashed);
+    }
+
+    internal (string[] Words, string Squashed) GetTitleTokens(char[] separators) =>
+        FieldTokens(ref titleCache, Title ?? "", separators);
+
+    internal (string[] Words, string Squashed) GetDescriptionTokens(char[] separators) =>
+        FieldTokens(ref descriptionCache, Description ?? "", separators);
 
     public (string[] Words, string Squashed) GetSearchTokens(char[] separators)
     {
@@ -491,10 +519,10 @@ public class Listing
             return (cached.Words, cached.Squashed);
         }
 
-        string[] words = (t + " " + d)
-            .ToLowerInvariant()
-            .Split(separators, StringSplitOptions.RemoveEmptyEntries);
-        string squashed = string.Concat(words);
+        var (titleWords, titleText) = GetTitleTokens(separators);
+        var (descWords, descText) = GetDescriptionTokens(separators);
+        string[] words = descWords.Length == 0 ? titleWords : [.. titleWords, .. descWords];
+        string squashed = titleText + descText;
         Volatile.Write(ref tokenCache, new SearchTokenCache(t, d, separators, words, squashed));
         return (words, squashed);
     }
